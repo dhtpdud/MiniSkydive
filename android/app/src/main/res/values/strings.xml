@@ -1,6 +1,56 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MiniSkydive</string>
+    <string name="app_name" translatable="false">MiniSkydive</string>
     <string name="accessibility_service_label">MiniSkydive 实时语音控屏</string>
     <string name="accessibility_service_description">允许 MiniSkydive 在您说话或下达指令时实时查看当前屏幕并执行点击、滑动与输入操作（仅在您主动开启悬浮助手时运行）。</string>
+    <string name="stop_running">停止运行</string>
+    <string name="section_permissions">系统权限</string>
+    <string name="perm_accessibility">无障碍服务</string>
+    <string name="perm_accessibility_desc">授权查看当前屏幕并执行触控操作</string>
+    <string name="perm_enable">去开启</string>
+    <string name="perm_restricted_tip">若开关无法点击：打开应用信息 → 右上角 ⋮ → 允许受限设置</string>
+    <string name="perm_overlay">悬浮窗</string>
+    <string name="perm_overlay_desc">在其他应用上方显示语音胶囊与屏幕标注</string>
+    <string name="perm_mic">麦克风</string>
+    <string name="perm_mic_desc">实时语音输入与随时打断</string>
+    <string name="perm_grant">去授权</string>
+    <string name="section_model">模型配置</string>
+    <string name="model_hint">输入视觉模型名称</string>
+    <string name="section_asr">语音识别</string>
+    <string name="asr_local">本地语音识别</string>
+    <string name="asr_remote">自定义语音接口</string>
+    <string name="asr_key_hint">独立 ASR Key (留空则复用 LLM Key)</string>
+    <string name="save_and_start">保存并启动</string>
+    <string name="toast_need_overlay">请先开启「悬浮窗权限」</string>
+    <string name="toast_need_accessibility">已保存配置！请开启「MiniSkydive 无障碍服务」以便控屏</string>
+    <string name="toast_started">MiniSkydive 悬浮胶囊已启动！点击胶囊右侧 ✕ 可随时退出</string>
+    <string name="toast_stopped">已停止运行并退出悬浮窗</string>
+    <string name="status_on">已开启</string>
+    <string name="status_off">未开启</string>
+    <string name="bubble_voice">语音: %1$s</string>
+    <string name="notification_channel">MiniSkydive 实时语音助手</string>
+    <string name="notification_text">悬浮胶囊运行中 · 点击可随时停止或退出</string>
+    <string name="notification_stop">停止操作</string>
+    <string name="notification_exit">退出悬浮窗</string>
+    <string name="bubble_need_mic">请先在 MiniSkydive 主界面授予麦克风权限</string>
+    <string name="state_listening">● 聆听中</string>
+    <string name="capsule_stop">■ 停止</string>
+    <string name="prompt_hint">输入指令…</string>
+    <string name="prompt_send">发送</string>
+    <string name="state_working">● 执行中</string>
+    <string name="state_planning">● 验证中</string>
+    <string name="state_paused">● 已暂停</string>
+    <string name="state_idle">● 就绪</string>
+    <string name="voice_model_load_failed">离线语音模型加载失败: %1$s</string>
+    <string name="voice_engine_init_failed">离线语音引擎初始化异常: %1$s</string>
+    <string name="voice_mic_init_failed">麦克风初始化失败，请检查录音权限</string>
+    <string name="voice_mic_open_failed">无法打开麦克风: %1$s</string>
+    <string name="voice_asr_error">语音识别出错: %1$s</string>
+    <string name="brain_stopped">已停止当前操作</string>
+    <string name="brain_ink_cleared">已清除屏幕标注</string>
+    <string name="brain_request_failed">请求失败</string>
+    <string name="brain_model_error">调用模型出错：%1$s</string>
+    <string name="brain_model_not_configured">请先在 MiniSkydive 设置中填写模型 Base URL 与 API Key</string>
+    <string name="brain_capture_failed">无法截取当前屏幕，请先开启 MiniSkydive 无障碍控屏服务</string>
+    <string name="brain_done">已完成：%1$s</string>
 </resources>

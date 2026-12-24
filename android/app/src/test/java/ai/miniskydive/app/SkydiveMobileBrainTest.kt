@@ -242,6 +242,8 @@ class SkydiveMobileBrainTest {
         val states = mutableListOf<BrainState>()
 
         val fakeBridge = object : ExecutorBridge {
+            override fun getString(resId: Int, vararg formatArgs: Any?): String = "res:$resId"
+
             var seq = 0
             override suspend fun captureScreen(): ScreenSnapshot = ScreenSnapshot(
                 jpegBytes = byteArrayOf(1, 2, 3, 4),
@@ -329,7 +331,7 @@ class SkydiveMobileBrainTest {
         brain.onUserUtterance("清除墨迹")
         assertTrue(overlays.contains("clear"))
         brain.onUserUtterance("停下")
-        assertTrue(spoken.last().contains("已停止"))
+        assertEquals("res:${R.string.brain_stopped}", spoken.last())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -340,6 +342,8 @@ class SkydiveMobileBrainTest {
         val spoken = mutableListOf<String>()
 
         val fakeBridge = object : ExecutorBridge {
+            override fun getString(resId: Int, vararg formatArgs: Any?): String = "res:$resId"
+
             override suspend fun captureScreen(): ScreenSnapshot = ScreenSnapshot(
                 jpegBytes = byteArrayOf(1, 2, 3, 4),
                 width = 576,
@@ -428,6 +432,8 @@ class SkydiveMobileBrainTest {
         var exitRequestedCount = 0
 
         val fakeBridge = object : ExecutorBridge {
+            override fun getString(resId: Int, vararg formatArgs: Any?): String = "res:$resId"
+
             var seq = 0
             override suspend fun captureScreen(): ScreenSnapshot = ScreenSnapshot(
                 jpegBytes = byteArrayOf(1, 2, 3, 4),

@@ -1,5 +1,6 @@
 package ai.miniskydive.app.brain
 
+import ai.miniskydive.app.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,9 @@ interface ExecutorBridge {
     fun onStateChanged(state: BrainState, detail: String)
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
+
+    /** Implemented by [android.content.Context.getString] in the service. */
+    fun getString(resId: Int, vararg formatArgs: Any?): String
 }
 
 class SkydiveMobileBrain(
@@ -115,7 +119,7 @@ class SkydiveMobileBrain(
         if (ActionParser.matchInstantStop(text)) {
             interrupt(reason = "voice_stop")
             if (!isPartial) {
-                bridge.onAssistantSay("已停止当前操作")
+                bridge.onAssistantSay(bridge.getString(R.string.brain_stopped))
             }
             return null
         }
@@ -124,7 +128,7 @@ class SkydiveMobileBrain(
         ActionParser.matchInstantClear(text)?.let { clearCmd ->
             bridge.onOverlayCommand(clearCmd, null)
             if (!isPartial) {
-                bridge.onAssistantSay("已清除屏幕标注")
+                bridge.onAssistantSay(bridge.getString(R.string.brain_ink_cleared))
             }
             return null
         }
@@ -162,8 +166,8 @@ class SkydiveMobileBrain(
                 if (!coroutineContext.isActive || runGeneration.get() != myGen || isShutdown.get()) {
                     return@launch
                 }
-                val msg = (e.message ?: "请求失败").take(140)
-                bridge.onAssistantSay("调用模型出错：$msg")
+                val msg = (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140)
+                bridge.onAssistantSay(bridge.getString(R.string.brain_model_error, msg))
                 bridge.onStateChanged(
                     if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE,
                     "错误"
@@ -181,7 +185,7 @@ class SkydiveMobileBrain(
     private suspend fun runClosedLoop(goal: String, myGen: Long) {
         val settings = settingsProvider()
         if (settings.llmBaseUrl.isBlank()) {
-            bridge.onAssistantSay("请先在 MiniSkydive 设置中填写模型 Base URL 与 API Key")
+            bridge.onAssistantSay(bridge.getString(R.string.brain_model_not_configured))
             bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "未配置模型")
             return
         }
@@ -201,7 +205,7 @@ class SkydiveMobileBrain(
             val rawSnap = bridge.captureScreen()
             if (runGeneration.get() != myGen || isShutdown.get()) return
             if (rawSnap == null) {
-                bridge.onAssistantSay("无法截取当前屏幕，请先开启 MiniSkydive 无障碍控屏服务")
+                bridge.onAssistantSay(bridge.getString(R.string.brain_capture_failed))
                 bridge.onStateChanged(if (liveListening.get()) BrainState.LISTENING else BrainState.IDLE, "需要无障碍权限")
                 return
             }
@@ -431,7 +435,7 @@ class SkydiveMobileBrain(
                 if (decision.taskCompleted) {
                     if (spokenTextsInTurn.isEmpty()) {
                         val doneText = sawDoneCmd?.text?.trim().orEmpty()
-                        bridge.onAssistantSay(doneText.ifEmpty { "已完成：$goal" })
+                        bridge.onAssistantSay(doneText.ifEmpty { bridge.getString(R.string.brain_done, goal) })
                     }
                     break
                 }

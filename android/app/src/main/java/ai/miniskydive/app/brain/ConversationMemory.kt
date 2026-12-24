@@ -48,7 +48,9 @@ You operate in two modes sharing this conversation memory:
 
 2. `[MODE: SLOW_REFLECT]` — Verify whether the user's goal actually succeeded on the latest post-action screenshot.
    Return STRICT JSON ONLY:
-   `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise next step if continuing, else empty"}`"""
+   `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise next step if continuing, else empty"}`
+
+Write all `say`, `done` and `next_action_plan` text in the language of the user's latest request."""
 }
 
 class ConversationMemory(
