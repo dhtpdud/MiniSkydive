@@ -224,6 +224,7 @@ def test_reconnect_ends_stale_tasks_and_keeps_sessions_apart():
     client.stop_flag = threading.Event()
     client.root, client.canvas = Mock(), Mock()
     client._ink_items, client._caption_ids, client._cursor_item_ids = [], [], []
+    client._ink_layers = []
     client._caption_expiry = client._cursor_expiry = client._reply_expiry = 0.0
     client._cursor_pos = client._cursor_target = (0.0, 0.0)
     for name in ("_redraw_rich_bar", "_tick_rich_waveform", "_fold_when_left", "_refresh_overlay_platform_mask",

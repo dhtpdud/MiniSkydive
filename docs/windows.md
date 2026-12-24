@@ -4,6 +4,8 @@ MiniSkydive runs natively on Windows 10 & Windows 11 (x64) with a lightweight na
 
 The agent can also place text anywhere on the screen, next to what it is about, instead of always answering above the bar. Ask for the look you want (“show it huge in the center, gold with a glow”): font, size, weight, italic/underline/strike, letter spacing, alignment, rotation, opacity, color or gradient, outline, shadow, glow, background plate, entry animation, and how long it stays.
 
+It draws on the screen with a full set of art tools: pen, marker, pencil, charcoal, crayon, brush, oil, calligraphy, neon, highlighter, watercolor, and airbrush, each with its own texture and transparency. Shapes can be filled, and any stroke can take a gradient and an opacity. Ask for a simple mark (“highlight this sentence”) or a whole picture (“paint a sunset over the mountains in oil”); say “clear ink” to remove it. These textures are drawn on Windows only: macOS shows the same commands as plain pen and marker outlines, and the Linux and Android apps do not have the art tools.
+
 ## Option 1 · Standalone Installer (`.exe`)
 
 1. Download [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) (or portable [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)) from [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest).

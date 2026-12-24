@@ -36,7 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
+from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
@@ -160,8 +160,10 @@ def _ink_payload(
     else:
         params["points"] = [[_scaled_px(x, w, src_w), _scaled_px(y, h, src_h)] for x, y in args["points"]]
         params["norm_points"] = [[norm(x, src_w), norm(y, src_h)] for x, y in args["points"]]
+        params.update({k: args[k] for k in INK_STYLE_KEYS if k in args})
         if "width" in args:
             params["width"] = args["width"]
+            params["nwidth"] = float(args["width"]) / (src_h if coord_space == "pixel" else 1000.0)
     return payload
 
 
@@ -204,6 +206,8 @@ def translate_command_to_skydive(
             parts.append(f"color={args['color']}")
         if "width" in args:
             parts.append(f"width={args['width']:g}")
+        if verb in ("pen", "marker"):
+            parts.extend(f"{key}={args[key]}" for key in INK_STYLE_KEYS if key in args)
         if verb == "label":
             parts.append(f"bg={args.get('bg_color') or ('on' if args.get('bg', True) else 'off')}")
             for key in TEXT_STYLE_KEYS:
