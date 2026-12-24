@@ -1027,7 +1027,7 @@ class RichWindowsUIMixin:
         canvas.configure(yscrollcommand=thumb)
         for seq in ("<Button-1>", "<B1-Motion>"):
             rail.bind(seq, lambda e: canvas.yview_moveto(e.y / max(1, rail.winfo_height())))
-        parent.winfo_toplevel().bind("<MouseWheel>", wheel)
+        parent.wheel = wheel
         return inner
 
     def _open_history_window(self):
@@ -1076,6 +1076,7 @@ class RichWindowsUIMixin:
             self._label(center, t("hist_empty_desc"), 13, color="secondary", wraplength=sp(340)).pack(pady=sp(7))
             return
         body = self._scroll_body(win)
+        win.bind("<MouseWheel>", win.wheel)
         group = self._panel(body, top=4, inset=14)
         for index, item in enumerate(self.tasks_history):
             if index:
@@ -1537,6 +1538,7 @@ class RichWindowsUIMixin:
             self._label(row, t(self._notice), 11, color=color, wraplength=sp(255), justify="left").pack(side="left")
 
     def _close_settings(self):
+        self._settings_win.withdraw()  # at once, as destroying every tab takes a moment
         self._settings_win.destroy()
         self._settings_win = self._form = None
 
@@ -1559,10 +1561,13 @@ class RichWindowsUIMixin:
             for paint in win.nav_painters.values():
                 paint()
             self._update_connection()
-            self._draw_detail(win.detail)
+            self._show_tab()
             return
         win.style_key = style
         win.nav_painters = {}
+        win.pages = {}
+        if hasattr(win, "detail"):
+            win.detail.pack_forget()  # hidden widgets are destroyed several times faster
         for child in win.winfo_children():
             child.destroy()
         win.title(t("settings_title"))
@@ -1578,10 +1583,26 @@ class RichWindowsUIMixin:
         logo.pack(side="left", padx=(0, sp(9)))
         self._label(brand, "MiniSkydive", 14, bold=True).pack(side="left")
 
-        def choose(tab):
+        def choose(tab, nav):
             if tab != self._settings_tab:
                 self._settings_tab = tab
-                self._draw_settings()
+                nav.focus_set()  # typing must not reach a field on the covered tab
+                for paint in win.nav_painters.values():
+                    paint()
+                self._show_tab()
+
+        def traverse(event, step):
+            """Tk still counts covered tabs as visible, so skip their fields."""
+            widget = getattr(event.widget, step)()
+            page = win.pages[self._settings_tab]
+            while str(widget).startswith(f"{win.detail}.") and not str(widget).startswith(f"{page}."):
+                widget = getattr(widget, step)()
+            win.tk.call("tk::TabToWindow", widget)
+            return "break"
+
+        win.bind("<<NextWindow>>", lambda e: traverse(e, "tk_focusNext"))
+        win.bind("<<PrevWindow>>", lambda e: traverse(e, "tk_focusPrev"))
+        win.bind("<MouseWheel>", lambda e: win.pages[self._settings_tab].wheel(e))
 
         for tab, glyph, badge in (("api", "key", "#0DAAC4"), ("general", "gear", "#81818A"),
                                   ("permissions", "lock", "#10B981"), ("shortcuts", "keyboard", "#85858E")):
@@ -1617,31 +1638,87 @@ class RichWindowsUIMixin:
             paint()
             for widget in (nav, bg, icon, label):
                 widget.configure(cursor="hand2")
-                widget.bind("<Button-1>", lambda _e, k=tab: choose(k))
+                widget.bind("<Button-1>", lambda _e, k=tab, n=nav: choose(k, n))
             nav.bind("<Enter>", lambda _e, draw=paint: draw(True))
             nav.bind("<Leave>", lambda _e, draw=paint: draw())
-            nav.bind("<Return>", lambda _e, k=tab: choose(k))
+            nav.bind("<Return>", lambda _e, k=tab, n=nav: choose(k, n))
         self._connection = self._frame(sidebar)
         self._connection.pack(side="bottom", fill="x", padx=sp(18), pady=sp(18))
         self._update_connection()
 
         win.detail = self._frame(win)
         win.detail.pack(fill="both", expand=True)
-        self._draw_detail(win.detail)
+        self._show_tab()
 
-    def _draw_detail(self, detail):
+    def _tab_state(self, tab):
+        """What a tab shows that can change after it is drawn. A tab drawn from another state is stale."""
+        f = self._form
+        if tab == "api":
+            # The fields follow their variables by themselves, apart from the hint in a blank one.
+            return ([f[k].get() for k in ("url", "dialect", "effort", "asr_mode")],
+                    [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
+                    dict(self._has_secret), self._token_saved(), self._models,
+                    self._probe_message(), self._notice, self._saving, self.voice_enrolled)
+        if tab == "general":
+            return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
+                    self.virtual_cursor_enabled, self.route_replies_to_captions)
+        return ()
+
+    def _is_stale(self, tab):
+        page = self._settings_win.pages.get(tab)
+        return page is None or page.state != self._tab_state(tab)
+
+    def _show_tab(self):
+        """Creating and destroying widgets is slow on Windows, so keep every tab and only raise the chosen one."""
+        win, tab = self._settings_win, self._settings_tab
+        if self._is_stale(tab):
+            self._build_tab(tab)
+        for name, page in win.pages.items():
+            if name == tab:
+                page.place(relwidth=1, relheight=1, width=0, height=0)
+            else:  # keep the size, or resizing the window would lay out every covered tab too
+                page.place(relwidth=0, relheight=0, width=page.winfo_width(), height=page.winfo_height())
+        win.update_idletasks()
+        win.pages[tab].lift()
+        self.root.after(200, self._prebuild_tab, win)
+
+    def _build_tab(self, tab):
+        """Lay the tab out below the current one, so that no half-drawn page is ever visible."""
+        win = self._settings_win
+        old, page = win.pages.get(tab), self._frame(win.detail)
+        page.state = self._tab_state(tab)
+        page.lower()
+        page.place(width=win.detail.winfo_width(), height=win.detail.winfo_height())
+        self._draw_detail(page, tab)
+        win.update_idletasks()
+        win.pages[tab] = page
+        if tab == self._settings_tab:
+            page.lift()
+        if old:
+            old.place_forget()
+            old.destroy()
+
+    def _prebuild_tab(self, win):
+        """Draw the other tabs one at a time while idle, so that their first click is quick too."""
+        if self._settings_win is not win:
+            return
+        for tab in win.nav_painters:
+            if tab != self._settings_tab and self._is_stale(tab):
+                self._build_tab(tab)
+                self.root.after(50, self._prebuild_tab, win)
+                return
+
+    def _draw_detail(self, detail, tab):
         sp, t = self._sp, self._t
-        for child in detail.winfo_children():
-            child.destroy()
-        if self._settings_tab == "api":
+        if tab == "api":
             self._form_footer(detail)
         body = self._scroll_body(detail)
-        self._label(body, t("tab_" + self._settings_tab), 19, bold=True).pack(anchor="w", pady=(sp(16), 0))
-        if self._settings_tab == "api":
+        self._label(body, t("tab_" + tab), 19, bold=True).pack(anchor="w", pady=(sp(16), 0))
+        if tab == "api":
             self._api_fields(body)
-        elif self._settings_tab == "general":
+        elif tab == "general":
             self._general_fields(body)
-        elif self._settings_tab == "permissions":
+        elif tab == "permissions":
             self._permissions(body)
         else:
             self._shortcuts(body)
@@ -1717,11 +1794,15 @@ class RichWindowsUIMixin:
             else:
                 notice.configure(text=t("uac_failed"))
 
+        def refresh():
+            self._build_tab("permissions")
+            self._show_tab()
+
         if elevated:
             self._label(admin, t("st_elevated"), 12, color="emerald").pack(side="right")
         elif sys.platform == "win32":
             self._button(admin, t("btn_restart_admin"), restart).pack(side="right")
-        self._button(body, t("btn_refresh"), self._draw_settings).pack(anchor="e", pady=sp(12))
+        self._button(body, t("btn_refresh"), refresh).pack(anchor="e", pady=sp(12))
         notice = self._label(body, "", 12, color="amber")
         notice.pack(anchor="w")
 
