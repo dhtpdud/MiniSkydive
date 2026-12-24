@@ -94,18 +94,19 @@ class _WS:
         return [m["data"] for m in self.sent if m["type"] == kind]
 
 
-def _session(tmp_path, *, wake=True, **agent):
+def _session(tmp_path, *, wake=True, early_action_on_partial=False, **agent):
     cfg = AppConfig(
         vad=VADConfig(backend="energy", hangover_ms=90),
         voice=VoiceConfig(wake_enabled=wake, wake_words=WORDS, idle_timeout_s=30.0),
-        agent=AgentConfig(dry_run=True, **agent),
+        agent=AgentConfig(dry_run=True, early_action_on_partial=early_action_on_partial, **agent),
     )
     cfg.context.runs_dir = str(tmp_path)
     rt = SkyDiveRuntime(cfg, llm=object(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="wake"))
     session = SkydiveAppSession(_WS(), rt)
+    session._frame_ready.set()  # do not wait for a screenshot
     started: list[str] = []
 
-    async def submit_text(goal, *, source, wait):
+    async def submit_text(goal, *, source, wait, continued=False):
         started.append(goal)
 
     session.runtime.submit_text = submit_text
@@ -117,8 +118,11 @@ async def _say(session, text, seconds=0.3):
     session.runtime.asr.text = text
     t = np.arange(int(24000 * seconds)) / 24000
     speech = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
-    for pcm in (speech, bytes(24000 * 2 * 3 // 10)):
-        await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + pcm)
+    pcm = speech + bytes(24000 * 2 * 3 // 10)
+    for i in range(0, len(pcm), 1920):
+        await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + pcm[i : i + 1920])
+        if session._partial_asr_task is not None:
+            await asyncio.wait({session._partial_asr_task})
     while pending := [t for t in session._asr_tasks if t is not session._enroll_task]:
         await asyncio.gather(*pending)
         await asyncio.sleep(0)
@@ -164,6 +168,88 @@ def test_wakes_on_wake_word_keeps_listening_while_working_then_sleeps(tmp_path):
         assert len(started) == 2 and session._awake and session.status_label == "Listening"
         await _say(session, "메모장에 헤이 스카이라고 적어줘")
         assert started[2:] == ["메모장에 헤이 스카이라고 적어줘"]
+
+    asyncio.run(run())
+
+
+def test_a_sentence_spoken_with_pauses_is_one_command(tmp_path):
+    parts = ["그럼 카톡 열어서.", "저.", "음.", "전병준이라는 친구한테.", "네 자기소개 한번 해볼래."]
+    whole = "그럼 카톡 열어서 저 전병준이라는 친구한테 네 자기소개 한번 해볼래."
+    prompts = []
+
+    class LLM:
+        last_usage, last_ttft_ms = {}, 1.0
+
+        async def stream_fast_action(self, messages):
+            prompts.append(json.dumps(messages, ensure_ascii=False))
+            if len(prompts) == 1:
+                yield 'open_app "KakaoTalk"\n'
+            await asyncio.sleep(30)
+            yield "noop\n"
+
+    async def run():
+        session, _ = _session(tmp_path, wake=False)
+        del session.runtime.submit_text  # the real one
+        session.runtime.llm = LLM()
+        for part, heard in zip(parts, (1, 2, 2, 3, 4)):  # the filler starts nothing
+            await _say(session, part)
+            async with asyncio.timeout(5):
+                while len(prompts) < heard:  # let the model start on this part before the next one
+                    await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        # One entry in the activity list, extended as the sentence goes on and never reported as stopped
+        updates = session.ws.of("task.updated")
+        assert {u["task_id"] for u in updates} == {"1"} and {u["state"] for u in updates} == {"active"}
+        assert updates[-1]["title"] == whole
+        # The model gets the whole request and what it already did for it
+        assert whole in prompts[-1] and "do NOT repeat actions already executed" in prompts[-1]
+        assert "open_app" in prompts[-1] and "do NOT repeat" not in prompts[0]
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_only_speech_that_follows_closely_continues_a_command(tmp_path):
+    async def run():
+        session, started = _session(tmp_path, wake=False)
+        await _say(session, "크롬 열어줘.")
+        for stop in ("멈춰.", "아니, 취소해줘.", "Stop it!", "停下。"):
+            await _say(session, stop)
+            assert started[-1] == stop  # ends the command before it instead of extending it
+        await _say(session, "크롬 열어줘.")
+        session._voice_ended_at -= 3.0
+        await _say(session, "메모장 열어줘.")
+        assert started[-1] == "메모장 열어줘."
+        assert len({u["task_id"] for u in session.ws.of("task.updated")}) == 7
+
+        # Typing or stopping in between ends the sentence as well
+        await session._start_task("계산기 열어줘", source="text")
+        await _say(session, "창 닫아줘.")
+        assert started[-1] == "창 닫아줘."
+        session._discard_pending_speech()
+        await _say(session, "취소 버튼 눌러줘.")
+        assert started[-1] == "취소 버튼 눌러줘."
+        await _say(session, "취소 버튼도 눌러줘.")
+        assert started[-1] == "취소 버튼 눌러줘 취소 버튼도 눌러줘."
+
+    asyncio.run(run())
+
+
+def test_early_action_sees_the_whole_sentence_so_far(tmp_path):
+    async def run():
+        session, _ = _session(tmp_path, wake=False, early_action_on_partial=True)
+        early = []
+
+        async def submit_partial_speech(text, *, wait, allow_instant_match):
+            early.append((text, allow_instant_match))
+            return {}
+
+        session.runtime.submit_partial_speech = submit_partial_speech
+        await _say(session, "전병준이라는 친구한테.", seconds=0.9)
+        await _say(session, "네 자기소개 한번 해볼래.", seconds=0.9)
+        await asyncio.sleep(0)
+        assert early[0] == ("전병준이라는 친구한테.", True)
+        assert early[-1] == ("전병준이라는 친구한테 네 자기소개 한번 해볼래.", False)
 
     asyncio.run(run())
 
@@ -231,10 +317,10 @@ def test_realtime_provider_hears_nothing_before_the_wake_word(tmp_path):
 
 def test_other_voices_neither_wake_nor_interrupt_nor_act_early(tmp_path):
     async def run():
-        session, started = _session(tmp_path)
+        session, started = _session(tmp_path, early_action_on_partial=True)
         early = []
 
-        async def submit_partial_speech(text, wait):
+        async def submit_partial_speech(text, **_kw):
             early.append(text)
             return {}
 
@@ -248,10 +334,18 @@ def test_other_voices_neither_wake_nor_interrupt_nor_act_early(tmp_path):
         await _say(session, "헤이 스카이 크롬 열어줘")
         assert started == ["크롬 열어줘"]
 
+        # Other voices get no early action either; the same words from the enrolled voice do
         session.speaker.score = lambda _pcm: 0.2
-        session.runtime._state = "running"
         await _say(session, "유튜브에서 음악 틀어줘", seconds=0.9)
         assert started == ["크롬 열어줘"] and early == []
+        session.speaker.score = lambda _pcm: 0.8
+        await _say(session, "유튜브에서 음악 틀어줘", seconds=0.9)
+        assert len(started) == 2 and early
+
+        session.speaker.score = lambda _pcm: 0.2
+        session.runtime._state = "running"
+        await _say(session, "메모장 열어줘", seconds=0.9)
+        assert len(started) == 2
         assert session.runtime._resume_event.is_set() and session.status_label == "Working"
 
     asyncio.run(run())
