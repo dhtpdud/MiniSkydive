@@ -219,6 +219,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                         rt.cfg.voice.wake_words,
                         key=lambda w: bool(re.search("[\uac00-\ud7a3]", w)) != (rt.cfg.asr.language == "ko"),
                     ),
+                    "idle_timeout_s": rt.cfg.voice.idle_timeout_s,
                     "enrolled": rt.speaker.enrolled,
                 },
                 "capture": {
@@ -275,6 +276,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
 
+        voice_in = dict(body.get("voice")) if isinstance(body.get("voice"), dict) else {}
+        words_in = voice_in.get("wake_words")
+        wake_words = [w.strip() for w in (words_in if isinstance(words_in, list) else [])
+                      if isinstance(w, str) and re.search(r"\w", w)]
+
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):
@@ -287,6 +293,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             if cap_in.get("jpeg_quality") is not None:
                 try:
                     r.cfg.agent.jpeg_quality = max(30, min(95, int(cap_in["jpeg_quality"])))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(voice_in.get("wake_enabled"), bool):
+                r.cfg.voice.wake_enabled = voice_in["wake_enabled"]
+            if wake_words:  # without a word nothing could ever wake it
+                r.cfg.voice.wake_words = wake_words
+            if voice_in.get("idle_timeout_s") is not None:
+                try:
+                    r.cfg.voice.idle_timeout_s = max(5.0, min(3600.0, float(voice_in["idle_timeout_s"])))
                 except (TypeError, ValueError):
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():

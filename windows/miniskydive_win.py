@@ -1344,6 +1344,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cap_sec["jpeg_quality"] = saved["capture_jpeg_quality"]
         if cap_sec:
             cfg_payload["capture"] = cap_sec
+        if saved.get("voice"):
+            cfg_payload["voice"] = saved["voice"]
         try:
             if cfg_payload:
                 req1 = urllib.request.Request(
