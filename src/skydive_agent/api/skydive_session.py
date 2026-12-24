@@ -362,6 +362,10 @@ class _SkydiveWireExecutor:
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
 
+        if verb == "standby":
+            await self._session.go_standby()
+            return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
+
         # Visual-only commands never wait for an OS command acknowledgement,
         # even in dry-run or before the first ScreenCaptureKit frame.
         if verb in _OVERLAY_VERBS:
@@ -669,6 +673,7 @@ class SkydiveAppSession:
         self._enroll_task: asyncio.Task[Any] | None = None
         self._awake: bool = not cfg.voice.wake_enabled
         self._awake_until: float = 0.0
+        self._standby_at: float = 0.0
         if not self._awake:
             self.status_label = "Idle"
 
@@ -688,6 +693,9 @@ class SkydiveAppSession:
 
     def _ensure_realtime_bridge(self) -> RealtimeSessionBridge:
         if self._realtime is None:
+            async def _set_rt_label(label: str, detail: str | None = None) -> None:
+                await self.set_label("Idle" if label == "Listening" and not self._awake else label, detail)
+
             async def _open_rt_task(title: str) -> None:
                 await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
                 self._task_serial += 1
@@ -712,7 +720,7 @@ class SkydiveAppSession:
                 fresh_frame_capturer=self._capture_fresh_frame,
                 action_executor=self._wire_executor.execute,
                 event_emitter=self.emit,
-                label_setter=self.set_label,
+                label_setter=_set_rt_label,
                 on_task_open=_open_rt_task,
                 on_task_close=_close_rt_task,
                 pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
@@ -877,6 +885,32 @@ class SkydiveAppSession:
             await self.set_label("Working", detail="Action")
         else:
             await self.set_label(off if not self.live_on else "Listening" if self._awake else "Idle")
+
+    async def go_standby(self) -> None:
+        """Require the wake word from now on, also while the current task goes on (the model's `standby`)."""
+        if not self._awake or not self.runtime.cfg.voice.wake_enabled:
+            return  # without a wake word nothing could wake us again
+        self._awake = False
+        self._standby_at = time.monotonic()
+        print("[WAKE] Standby -> waiting for the wake word", flush=True)
+        self._cancel_partial_asr()
+        self.runtime.set_soft_pause(False)  # speech being heard right now no longer holds the task
+        if self.runtime.vad.in_speech:
+            await self.emit("live.activity", who="user", active=False)
+        await self._settle_label()
+
+    def _finishes_command(self, started_at: float) -> bool:
+        """Speech from before `standby` is the rest of the command being worked on, not the sound that command starts.
+
+        shortcut: if media was already playing, one of its utterances can still slip in per standby; an enrolled
+        voice prevents that.
+        """
+        return (
+            started_at < self._standby_at
+            and self._active_task_id is not None
+            and bool(self._voice_goal)
+            and started_at - self._voice_ended_at <= _CONTINUE_S
+        )
 
     async def _sleep_if_idle(self) -> None:
         """Require the wake word again once no task has run for `idle_timeout_s`."""
@@ -1270,7 +1304,7 @@ class SkydiveAppSession:
                 voice_cfg = self.runtime.cfg.voice
                 if live and voice_cfg.wake_enabled:
                     heard = split_wake_word(transcript, voice_cfg.wake_words)
-                    if heard is None and not self._awake:
+                    if heard is None and not self._awake and not self._finishes_command(started_at):
                         return  # not addressed to us: neither acted on nor logged
                     if heard is not None and (not self._awake or not heard[0]):
                         self._awake = True
