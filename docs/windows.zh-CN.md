@@ -11,7 +11,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
    - 自动解压安装至 `%LOCALAPPDATA%\Programs\MiniSkydive` 并创建桌面与开始菜单快捷方式；
    - 首次启动自动准备独立 Python 3.12 运行环境（无需提前安装 Python），并内置离线 `silero_vad.onnx` 与 `SenseVoice-Small int8`；
    - 自动拉起无黑框原生 `MiniSkydive.exe` 悬浮栏。
-3. 点击屏幕底部的状态按钮展开悬浮栏（点击其他位置会自动收起），再点击右侧 **`⚙`** 设置按钮：
+3. 将鼠标移到屏幕底部的状态按钮上展开悬浮栏（移开鼠标会自动收起，输入时则在点击其他位置后收起；拖动双线手柄可移动位置），再点击右侧 **`⚙`** 设置按钮：
    - 一键选择 **`HTTP VLM`**、**`OpenAI Realtime`**（自动填充 `wss://api.openai.com/v1/realtime` 与 `gpt-4o-realtime-preview`）或 **`Gemini Live`**（自动填充 `BidiGenerateContent` 与 `gemini-2.0-flash-live-001`），填入对应 API Key；
    - 按需开启或关闭 **`↖ Virtual AI Cursor ON / OFF`** 虚拟鼠标平滑滑行指示器；
    - 可按需设置 **`Capture max edge`**（640–3840）与 **`Capture JPEG quality`**（30–95）调整抓帧分辨率 / JPEG 质量（同一组值保存在 `config.toml` 的 `[agent] watch_max_edge` / `jpeg_quality`，Windows 客户端每次连接 / 重连会从 `/v1/config` 同步）；

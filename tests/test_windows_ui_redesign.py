@@ -226,7 +226,7 @@ def test_reconnect_ends_stale_tasks_and_keeps_sessions_apart():
     client._ink_items, client._caption_ids, client._cursor_item_ids = [], [], []
     client._caption_expiry = client._cursor_expiry = client._reply_expiry = 0.0
     client._cursor_pos = client._cursor_target = (0.0, 0.0)
-    for name in ("_redraw_rich_bar", "_tick_rich_waveform", "_fold_when_left", "_refresh_overlay_platform_mask",
+    for name in ("_redraw_rich_bar", "_tick_rich_waveform", "_follow_pointer", "_refresh_overlay_platform_mask",
                  "_render_virtual_cursor_step", "_clear_rich_caption"):
         setattr(client, name, Mock())
 
@@ -379,7 +379,9 @@ def test_glass_lifecycle_hides_native_window_and_falls_back_on_error(monkeypatch
     handlers["<Map>"](event)
     handlers["<Configure>"](event)
     assert factory.call_count == 1
-    factory.return_value.sync.assert_called_with(0, 0, 560, 52)
+    factory.return_value.sync.assert_called_with(0, 0, 560, 52, 560)
+    ui_glass.fit(win, 120)  # folding must not resize the native window
+    factory.return_value.sync.assert_called_with(0, 0, 120, 52, 560)
     win.attributes.assert_called_with("-alpha", .7)
     handlers["<Unmap>"](event)
     factory.return_value.close.assert_called_once()
@@ -407,21 +409,21 @@ def test_tool_motion_settles_and_reverses_without_leaving_a_timer_running():
     assert spring.value == 2. and spring.speed == 0.
 
 
-def test_bar_stays_folded_until_clicked_and_folds_after_a_click_elsewhere():
+def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_leave():
+    from types import SimpleNamespace
     from unittest.mock import Mock
     from windows.ui_components import _Spring
 
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
-    for name in ("root", "entry", "_redraw_rich_bar", "_toggle_mic", "_on_stop_clicked"):
+    for name in ("root", "entry", "_pill", "_mic", "_send", "_redraw_rich_bar", "_show_tip", "_toggle_mic",
+                 "_on_stop_clicked", "_position_cards"):
         setattr(client, name, Mock())
-    client._area, client._bar_w, client._bar_h = (0, 0, 1000, 800), 560, 52
+    client._area, client._bar_w, client._bar_h, client.dpi_scale = (0, 0, 1000, 800), 560, 58, 1.
     client._dock_x, client._bar_xy = 850, (850, 700)  # parked at the right edge
-    client._shown_w, client._unfold, client._focus_seen = 0, _Spring(), 0.
-    client._active_drawer, client.task_active = None, False
+    client._shown_w, client._unfold, client._in_use, client._tools = 0, _Spring(), 0., {}
+    client._active_drawer, client.task_active, client.live_on = None, False, True
+    client._motion, client._dragging, client._drag_origin = False, False, (60, 50)
     assert client._fit_bar(120) == 120 and client._bar_xy == (850, 700)
-
-    client._press_pill()
-    client._press_pill()  # a double click must not fold it again
 
     def widths():
         result = []
@@ -430,32 +432,59 @@ def test_bar_stays_folded_until_clicked_and_folds_after_a_click_elsewhere():
             assert 120 <= result[-1] <= 560 and client._bar_xy[0] + result[-1] <= 1000
         return result
 
-    opening = widths()
-    assert opening == sorted(opening) and 120 < opening[2] < opening[-1] == 560
-    client.task_active = True  # the pill reads Stop, folded or not
+    def tick(pointer, focus="", idle=0.):
+        client.root.winfo_pointerxy.return_value = pointer
+        client.root.tk.call.return_value = focus
+        client._in_use -= idle
+        client._hovered_at -= idle
+        client._follow_pointer()
+        return client._unfold.target
+
+    pill, outside = (900, 720), (100, 100)
+    client._hover_control(client._pill)
+    assert tick(pill) == 0  # just passing over
+    client.task_active = True
+    assert tick(pill, idle=1) == 0  # opening leftwards would move Stop away from the pointer
     client._press_pill()
     client._on_stop_clicked.assert_called_once()
-    assert client._unfold.target == 1
-    client.task_active = False
+    client._bar_w = 150
+    assert tick(pill) == 1  # there is room, so the pill stays put
+    client._bar_w, client.task_active = 560, False
+    opening = widths()
+    assert opening == sorted(opening) and 120 < opening[2] < opening[-1] == 560
+    client.root.focus_force.assert_not_called()  # another app may be typing
+    client.entry.focus_force.assert_not_called()
+
+    client._hover_control(None)
+    assert tick((500, 720), idle=1) == 1
+    assert tick(outside) == 1  # a short slip off the edge
+    client._active_drawer = "api"  # copying a key from the browser must not strand the open drawer
+    assert tick(outside, idle=1) == 1
+    client._active_drawer = None
+    assert tick(outside, focus=".", idle=1) == 0  # an activated window is not typing
+    assert widths()[-1] == 120 and client._bar_xy == (850, 700)
+
     client._press_pill()
-    assert client._unfold.target == 0
-    client._set_unfolded(True)
+    client._press_pill()  # a double click must not fold it again
+    client.entry.focus_force.assert_called()
     widths()
+    assert tick(outside, focus=str(client.entry), idle=1) == 1
+    assert tick(outside, idle=1) == 0  # the click elsewhere took the focus
     client._toggle_mic.assert_not_called()
 
-    client.root.tk.call.return_value = ".!entry"
-    client._fold_when_left()
-    client.root.tk.call.return_value = ""  # focus moves between our own windows
-    client._fold_when_left()
-    assert client._unfold.target == 1
-    client._focus_seen -= 1
-    client._active_drawer = "api"  # copying a key from the browser must not strand the open drawer
-    client._fold_when_left()
-    assert client._unfold.target == 1
-    client._active_drawer = None
-    client._fold_when_left()
-    assert client._unfold.target == 0
-    assert widths()[-1] == 120 and client._bar_xy == (850, 700)
+    client._set_unfolded(True)
+    client.root.focus_set.reset_mock()
+    client.root.tk.call.side_effect = lambda *args: ".!toplevel" if args[0] == "winfo" else ".!toplevel.!entry"
+    assert tick(outside, idle=1) == 0
+    client.root.focus_set.assert_not_called()  # typing in Settings goes on
+    client.root.tk.call.side_effect = None
+
+    client._set_unfolded(True)
+    widths()
+    client._rich_on_drag_move(SimpleNamespace(x_root=2000, y_root=450))  # an open bar can still be parked right
+    assert client._bar_xy == (440, 400) and client._dock_x == 880
+    client._set_unfolded(False)
+    assert widths()[-1] == 120 and client._bar_xy == (880, 400)
 
 
 def test_glass_corner_matches_native_clip_and_center_stays_flat():
