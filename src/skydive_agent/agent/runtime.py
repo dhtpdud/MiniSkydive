@@ -46,7 +46,8 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
 })
 _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
-    'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
+    'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done` '
+    "(never output `noop` to a direct user request). No thinking or prose."
 )
 
 
@@ -1507,7 +1508,7 @@ class SkyDiveRuntime:
                     spoken_lines = [
                         str(r.command.args.get("text", "")).strip()
                         for r in step_results
-                        if r.command.verb == "say" and str(r.command.args.get("text", "")).strip()
+                        if r.command.verb in ("say", "label") and str(r.command.args.get("text", "")).strip()
                     ]
                     if spoken_lines and self._user_request_count > 0 and not self._cancel_event.is_set():
                         cleanup = await self.reflector.cleanup_proactive_state(
@@ -1783,9 +1784,9 @@ class SkyDiveRuntime:
                     plan_txt = (decision.next_action_plan or "").strip()
                     if plan_txt:
                         say_cmd = parse_action_line(plan_txt.splitlines()[0])
-                        if say_cmd is not None and say_cmd.verb == "say" and say_cmd.args.get("text"):
-                            say_text = str(say_cmd.args["text"])
-                            await self._emit("assistant.reply", step=step, text=say_text)
+                        if say_cmd is not None and say_cmd.verb in ("say", "label") and say_cmd.args.get("text"):
+                            if say_cmd.verb == "say":
+                                await self._emit("assistant.reply", step=step, text=str(say_cmd.args["text"]))
                             await self._emit("action.emit", step=step, raw=say_cmd.raw, verb=say_cmd.verb, args=say_cmd.args)
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())

@@ -229,7 +229,12 @@ function drawInk(data) {
     const ny = (p.ny != null ? p.ny : (p.y || 0) / fh) * 1000;
     el = document.createElementNS("http://www.w3.org/2000/svg", "text");
     el.setAttribute("x", nx); el.setAttribute("y", ny);
-    el.setAttribute("fill", col); el.setAttribute("font-size", "26"); el.setAttribute("font-weight", "bold");
+    el.setAttribute("fill", col); el.setAttribute("font-size", p.nsize ? p.nsize * 1000 : 26);
+    el.setAttribute("font-weight", p.weight || "bold"); el.setAttribute("opacity", p.opacity || 1);
+    if (p.font) el.setAttribute("font-family", p.font);
+    if (p.italic) el.setAttribute("font-style", "italic");
+    const side = p.anchor === "center" ? "" : (p.anchor || "nw");
+    el.setAttribute("text-anchor", side.includes("w") ? "start" : side.includes("e") ? "end" : "middle");
     el.textContent = p.text || "";
   } else {
     const rawPts = (p.norm_points && p.norm_points.length)

@@ -7,6 +7,8 @@ import re
 import shlex
 import sys
 
+from PIL import ImageColor
+
 from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
@@ -21,10 +23,23 @@ _OVERLAY_ALIASES = {
     "annotate": "label", "subtitle": "caption",
     "clear_ink": "clear", "clear_overlay": "clear", "clear_draw": "clear",
 }
+_ON_OFF = {"on": True, "true": True, "off": False, "false": False, "none": False, "transparent": False}
+_NUMERIC_STYLE = {
+    "size": (4, 10_000), "wrap": (10, 10_000), "spacing": (-200, 1000),
+    "weight": (100, 900), "opacity": (0.05, 1), "rotate": (-360, 360),
+}
+_CHOICE_STYLE = {
+    "align": {"left", "center", "right"},
+    "anchor": {"nw", "n", "ne", "w", "center", "e", "sw", "s", "se"},
+    "anim": {"none", "fade", "pop", "slide", "pulse", "shake"},
+}
+_FLAG_STYLE = {"italic", "underline", "strike"}
+_COLOR_STYLE = {"gradient", "outline", "shadow", "glow"}
+TEXT_STYLE_KEYS = ("font", *_NUMERIC_STYLE, *_CHOICE_STYLE, *sorted(_FLAG_STYLE), *sorted(_COLOR_STYLE), "bg_color")
 _OVERLAY_OPTIONS = {
     "pen": {"color", "width", "ttl"},
     "marker": {"color", "width", "ttl"},
-    "label": {"color", "bg", "ttl"},
+    "label": {"color", "bg", "ttl", *TEXT_STYLE_KEYS},
     "caption": {"ttl"},
     "clear": set(),
 }
@@ -35,6 +50,48 @@ _INK_COLORS = {
     "cyan", "teal", "indigo", "navy", "brown", "chocolate", "tan", "beige", "cream",
     "gray", "grey", "silver", "black",
 }
+
+
+# ` key=value` at the end of a line, where the value may be quoted (`font="Malgun Gothic"`).
+_OPTION_TAIL_RE = re.compile(r"""(?:^|\s+)([A-Za-z_]+)=("[^"]*"|'[^']*'|[^\s"']+)$""")
+
+
+# An unquoted font name with spaces, in the options after the text: `font=Malgun Gothic size=30`
+_BARE_FONT_RE = re.compile(r"""\bfont=([^"'=\s][^"'=]*?)(?=(?:\s+[A-Za-z_]+=[^"']*)?$)""")
+# Options written before the text: `size=40 "text"`
+_LEADING_OPTIONS_RE = re.compile(r"""((?:[A-Za-z_]+=(?:"[^"]*"|'[^']*'|[^\s"']+)\s+)+)((["']).*\3)""", re.DOTALL)
+
+
+def _ink_color(value: str) -> str | None:
+    name = value.lower()
+    if name in _INK_COLORS:
+        return name
+    if name in ImageColor.colormap:  # Other CSS names travel as hex, which every client can draw
+        return "#%02x%02x%02x" % ImageColor.getrgb(name)
+    return value if re.fullmatch(r"#[0-9a-fA-F]{6}", value) else None
+
+
+def text_style(key: str, raw: object) -> object | None:
+    """Validate one `label` styling option. None means unusable: the caller then skips the option,
+    because a styling typo must not cost the user the text itself."""
+    value = str(raw).strip()
+    if key in _NUMERIC_STYLE:
+        low, high = _NUMERIC_STYLE[key]
+        if key == "weight":
+            value = {"normal": "400", "bold": "700"}.get(value.lower(), value)
+        try:
+            number = float(re.sub(r"(?:px|pt|deg|°)$", "", value))
+        except ValueError:
+            return None
+        return max(low, min(high, number)) if math.isfinite(number) else None
+    if key in _CHOICE_STYLE:
+        return value.lower() if value.lower() in _CHOICE_STYLE[key] else None
+    if key in _FLAG_STYLE:
+        return _ON_OFF.get(value.lower())
+    if key == "font":
+        return value[:64] or None
+    color = _ink_color(value)
+    return _ON_OFF.get(value.lower()) if color is None and key in ("outline", "shadow", "glow") else color
 
 
 def _clamp(raw: str) -> int:
@@ -96,24 +153,27 @@ def _strip_inline_comment(body: str) -> str:
 
 
 def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | None:
-    """Peel trailing key=value overlay options from the right (stops at closing quotes)."""
+    """Peel trailing key=value overlay options from the right (stops at the text's closing quote)."""
     body = _strip_inline_comment(body)
     args: dict = {}
-    while body and not body.endswith(('"', "'")):
-        pieces = body.rsplit(None, 1)
-        key, sep, value = pieces[-1].partition("=")
-        key = key.lower()
-        if not sep or key not in allowed:
+    while m := _OPTION_TAIL_RE.search(body):
+        key, value, rest = m[1].lower(), m[2].strip("\"'"), body[:m.start()]
+        if key not in allowed:
+            if re.search(r"""["'](?:\s|$)""", rest):
+                body = rest  # An option we do not know, after quoted text: never show it as text
+                continue
             break
-        if len(pieces) < 2 or key in args:
+        if not rest or (key in args and key not in TEXT_STYLE_KEYS):
             return None
-        body = pieces[0]
-        if key == "color":
-            if value.lower() in _INK_COLORS:
-                value = value.lower()
-            elif not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        body = rest
+        if key in TEXT_STYLE_KEYS:
+            if (style := text_style(key, value)) is not None:
+                args.setdefault(key, style)
+        elif key == "color":
+            if (color := _ink_color(value)) is not None:
+                args[key] = color
+            elif "font" not in allowed:  # Text is worth showing without its color, a stroke is not
                 return None
-            args[key] = value
         elif key == "width":
             raw_w = value.lower().removesuffix("px")
             width = float(raw_w)
@@ -127,9 +187,11 @@ def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | N
                 return None
             args[key] = ttl
         elif key == "bg":
-            if value.lower() not in ("on", "off"):
+            if (color := _ink_color(value)) is not None:
+                args["bg_color"] = color
+            elif value.lower() not in _ON_OFF:
                 return None
-            args[key] = value.lower() == "on"
+            args[key] = _ON_OFF.get(value.lower(), True)
     return body, args
 
 
@@ -188,6 +250,8 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
 
     # Peel options from the right. Stop at the closing quote so even literal
     # "ttl=500" inside a subtitle survives, along with spaces and contractions.
+    if verb == "label":
+        body = _BARE_FONT_RE.sub(r'font="\1"', _strip_inline_comment(body))
     parsed = _parse_overlay_options(body, _OVERLAY_OPTIONS[verb])
     if parsed is None:
         return None
@@ -212,6 +276,10 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
         if verb == "label":
             x, y, body = re.split(r"[\s,;，]+", body, maxsplit=2)
             args["x"], args["y"] = _parse_xy(x, y)
+            if m := _LEADING_OPTIONS_RE.fullmatch(body):
+                body = m[2]
+                leading = _parse_overlay_options(f"{x} {m[1].strip()}", _OVERLAY_OPTIONS[verb])
+                args = {**(leading[1] if leading else {}), **args}
             args.setdefault("bg", True)
         text = _unquote(body)
         if not text.strip():
@@ -229,7 +297,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
-                return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
+                args = {k: v for k, v in obj.items() if k != "verb"}
+                if verb == "label":
+                    styles = {k: text_style(k, args.pop(k)) for k in TEXT_STYLE_KEYS if k in args}
+                    args.update({k: v for k, v in styles.items() if v is not None})
+                return ActionCommand(verb=verb, args=args, raw=line)
         except json.JSONDecodeError:
             pass
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 # === test_kv_cache_memory.py ===
+import pytest
 import asyncio
 import copy
 import json
@@ -735,9 +736,10 @@ def test_fast_escalate_hands_project_inspection_directly_to_slow_bash(tmp_path: 
     assert any(t == "assistant.reply" and "DemoWidget" in d["text"] for t, d in events)
 
 
-def test_slow_task_completed_with_say_plan_still_delivers_reply_and_noop_triggers_slow(tmp_path: Path) -> None:
+@pytest.mark.parametrize("verb", ["say", "label 40 60"])
+def test_slow_task_completed_with_say_plan_still_delivers_reply_and_noop_triggers_slow(tmp_path: Path, verb: str) -> None:
     """1) Fast `noop` on a real user task must still invoke slow verifier;
-    2) If slow sets `task_completed=true` with `say "..."` in `next_action_plan`, the reply is delivered."""
+    2) If slow sets `task_completed=true` with `say "..."` (or a placed `label`) in `next_action_plan`, the reply is delivered."""
 
     class _NoopThenSlowSayLLM:
         def __init__(self) -> None:
@@ -754,7 +756,7 @@ def test_slow_task_completed_with_say_plan_still_delivers_reply_and_noop_trigger
                 content=json.dumps({
                     "task_completed": True,
                     "should_continue": False,
-                    "next_action_plan": 'say "Your earliest request was opening the browser."',
+                    "next_action_plan": f'{verb} "Your earliest request was opening the browser."',
                 })
             )
 
@@ -770,12 +772,15 @@ def test_slow_task_completed_with_say_plan_still_delivers_reply_and_noop_trigger
     llm = _NoopThenSlowSayLLM()
     rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR())
     replies: list[str] = []
+    shown: list[str] = []
     rt.on_event(lambda ev: replies.append(ev.data["text"]) if ev.type == "assistant.reply" else None)
+    rt.on_event(lambda ev: shown.append(ev.data["args"]["text"]) if ev.type == "action.emit" and "text" in ev.data["args"] else None)
 
     res = asyncio.run(rt.submit_text("What did I ask first?", source="voice", wait=True))
     assert res["status"] == "completed"
     assert llm.slow_n == 1
-    assert replies == ["Your earliest request was opening the browser."]
+    assert shown == ["Your earliest request was opening the browser."]
+    assert replies == (shown if verb == "say" else [])
 
 
 # === test_persistent_memory.py ===

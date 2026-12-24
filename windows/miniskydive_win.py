@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageColor
 
 from skydive_agent.actions.parser import parse_action_line
 from skydive_agent.actions.windows_executor import (
@@ -43,14 +43,18 @@ from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
 
 if __package__:
+    from . import ui_text
     from .ui_components import RichWindowsUIMixin
+    from .ui_glass import motion_enabled
     from .ui_i18n import resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
     if _WIN_DIR not in sys.path:
         sys.path.insert(0, _WIN_DIR)
+    import ui_text
     from ui_components import RichWindowsUIMixin
+    from ui_glass import motion_enabled
     from ui_i18n import resolve_language, tr
     from ui_theme import is_rich_tk
 
@@ -171,6 +175,8 @@ INK_PALETTE: dict[str, str] = {
     "gray": "#94A3B8",
     "grey": "#94A3B8",
     "brown": "#92400E",
+    "peach": "#FFCBA4",
+    "cream": "#FFF5DC",
 }
 
 TRANSPARENT_KEY = "#010203"
@@ -182,7 +188,12 @@ def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
     s = name.strip()
     if s.startswith("#") and len(s) == 7:
         return s
-    return INK_PALETTE.get(s.lower(), default)
+    if s.lower() in INK_PALETTE:
+        return INK_PALETTE[s.lower()]
+    try:
+        return "#%02X%02X%02X" % ImageColor.getrgb(s)[:3]  # navy, teal, crimson...
+    except ValueError:
+        return default
 
 
 def _make_win32_click_through(hwnd: int) -> None:
@@ -411,6 +422,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._build_overlay_window()
 
         self._ink_items: list[tuple[list[int], float]] = []
+        self._text_layers: list[tuple[ui_text.TextLayer, tuple[int, int, int, int]]] = []
         self._caption_expiry: float = 0.0
         self._caption_ids: list[int] = []
         self._cursor_item_ids: list[int] = []
@@ -671,6 +683,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.stop_flag.set()
         self._wake_live_event()
         self._request_owned_backend_shutdown()
+        self._clear_text_layers()
         self.root.destroy()
 
     def _http_base(self) -> str:
@@ -922,7 +935,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         if callable(getattr(win, "lift", None)):
             win.lift()
 
+    def _clear_text_layers(self) -> None:
+        for layer, _box in self._text_layers:
+            layer.close()
+        self._text_layers.clear()
+
     def clear_ink(self) -> None:
+        self._clear_text_layers()
         self.canvas.delete("all")
         self._ink_items.clear()
         self._caption_ids.clear()
@@ -1027,6 +1046,68 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._caption_ids = [rid, tid]
         self._caption_expiry = time.monotonic() + max(2.0, min(20.0, ttl_ms / 1000.0))
 
+    def _show_label(self, text: str, x: int, y: int, color: str | None, params: dict[str, Any], ttl_s: float) -> None:
+        """Put styled text at (x, y): in its own per-pixel window, or on the ink canvas where that is unavailable."""
+        dark, light = "#111824", "#F8FAFC"
+        plate = _resolve_hex_color(params.get("bg_color"), "") if params.get("bg", True) else None
+        fill = _resolve_hex_color(color, dark if plate and not ui_text.is_dark(plate) else light)
+        contrast = light if ui_text.is_dark(fill) else dark
+        style = {key: params.get(key) for key in (
+            "font", "weight", "italic", "underline", "strike", "align", "rotate")}
+        style.update(color=fill, bg=contrast if plate == "" else plate)
+        for key in ("gradient", "outline", "shadow", "glow"):
+            value = params.get(key)
+            style[key] = contrast if value is True else _resolve_hex_color(value, contrast) if value else None
+        if params.get("shadow") is None and not (style["bg"] or style["outline"] or style["glow"]):
+            style["shadow"] = contrast  # Bare letters must stay readable on any background
+        px = min(28 * self.dpi_scale, max(17 * self.dpi_scale, self.screen_w / 83))
+        if params.get("nsize"):
+            px = max(8.0, min(float(self.screen_h), params["nsize"] * self.screen_h))
+        style["wrap"] = params.get("nwrap") and params["nwrap"] * self.screen_w
+        style["spacing"] = params.get("nspacing") and params["nspacing"] * self.screen_h
+        anchor = params.get("anchor") or "nw"
+        side = "" if anchor == "center" else anchor
+
+        if sys.platform == "win32" and getattr(self, "_rich_ui", False):
+            try:
+                image, pad = ui_text.render(text, px, (self.screen_w, self.screen_h), style)
+                w, h = image.width - 2 * pad, image.height - 2 * pad
+                left = x - w * (0 if "w" in side else 1 if "e" in side else .5)
+                top = y - h * (0 if "n" in side else 1 if "s" in side else .5)
+                # A label repeated on the spot, or a new one at the same point (a countdown), replaces the old one.
+                for old, box in self._text_layers:
+                    overlaps = left < box[2] and left + w > box[0] and top < box[3] and top + h > box[1]
+                    if old.point == (x, y) or (old.text == text and overlaps):
+                        old.close()
+                self._text_layers = [(layer, box) for layer, box in self._text_layers if layer.hwnd]
+                bar_x, bar_y = self._bar_xy
+                bx, by = ui_text.place(left, top, w, h, (self.screen_w, self.screen_h), [
+                    (bar_x, bar_y, bar_x + self._bar_w, bar_y + self._bar_h), *(box for _, box in self._text_layers)])
+                layer = ui_text.TextLayer(
+                    self.root, image, bx - pad, by - pad, opacity=params.get("opacity") or 1.0,
+                    anim=(params.get("anim") or "fade") if motion_enabled() else "none", ttl=ttl_s)
+                layer.text, layer.point = text, (x, y)
+                self._text_layers.append((layer, (bx, by, bx + w, by + h)))
+                self._extend_and_record([], time.monotonic() + min(20.0, ttl_s))
+                return
+            except Exception as exc:  # Plain text beats no text
+                print(f"[WIN-LABEL] Falling back to the ink canvas: {exc}", flush=True)
+
+        faces = [name for name, on in (("bold", (style["weight"] or 600) >= 600), ("italic", style["italic"]),
+                                       ("underline", style["underline"]), ("overstrike", style["strike"])) if on]
+        tid = self.canvas.create_text(
+            x, y, text=text, fill=fill, font=(style["font"] or "Segoe UI", -round(px), " ".join(faces) or "normal"),
+            anchor=anchor, justify=style["align"] or "left", width=round(style["wrap"] or self.screen_w * .9))
+        ids = [tid]
+        if style["bg"]:
+            bbox = self.canvas.bbox(tid) or (x, y, x + 80, y + 24)
+            rid = self.canvas.create_rectangle(
+                bbox[0] - 10, bbox[1] - 5, bbox[2] + 10, bbox[3] + 5, fill=style["bg"], outline=fill, width=1)
+            self.canvas.tag_lower(rid, tid)
+            ids.insert(0, rid)
+        self._extend_and_record([], time.monotonic() + min(20.0, ttl_s))
+        self._ink_items.append((ids, time.monotonic() + ttl_s))
+
     def _apply_ink(self, data: dict[str, Any]) -> None:
         shape = str(data.get("shape", "")).lower()
         if shape == "clear":
@@ -1056,13 +1137,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             else:
                 lx = int(float(params.get("x", 0)) / max(1.0, fw) * self.screen_w)
                 ly = int(float(params.get("y", 0)) / max(1.0, fh) * self.screen_h)
-            tid = self.canvas.create_text(lx, ly, text=txt, fill="#FFFFFF", font=("Segoe UI", 12, "bold"), anchor="nw")
-            bbox = self.canvas.bbox(tid) or (lx, ly, lx + 80, ly + 24)
-            rid = self.canvas.create_rectangle(
-                bbox[0] - 10, bbox[1] - 5, bbox[2] + 10, bbox[3] + 5, fill="#111827", outline=color, width=2
-            )
-            self.canvas.tag_lower(rid, tid)
-            self._extend_and_record([rid, tid], expiry)
+            # Text needs time to be read, and the agent may ask for up to ten minutes.
+            ttl_s = max(2.0, min(600.0, raw_ttl / 1000)) if data.get("ttl_ms") else max(10.0, min(40.0, len(txt) / 10))
+            self._show_label(txt, lx, ly, data.get("color"), params, ttl_s)
             return
 
         npts = params.get("norm_points") or []
@@ -1111,7 +1188,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 else:
                     self._apply_live_state(bool(payload), status_hint="Listening" if payload else "Paused")
             elif kind == "ink":
-                self._apply_ink(payload)
+                try:
+                    self._apply_ink(payload)
+                except Exception as exc:  # One bad drawing must not stop this loop, and the whole bar with it
+                    print(f"[WIN-INK] {exc!r}", flush=True)
             elif kind == "say":
                 say_txt = str(payload)
                 if getattr(self, "_rich_ui", False) and not getattr(self, "route_replies_to_captions", True):

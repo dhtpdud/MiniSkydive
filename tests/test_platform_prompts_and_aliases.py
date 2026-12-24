@@ -70,6 +70,8 @@ def test_build_system_prompt_platform_profiles_and_no_macos_leaks() -> None:
         assert "__PLATFORM_TIPS__" not in prompt
         assert "__OVERLAY_SURFACE_RULE__" not in prompt
         assert "__CANVAS_APP_EXAMPLE__" not in prompt
+        assert "__LABEL_" not in prompt
+        assert ("size=PX" in prompt) == (prompt is win_prompt)  # Only the Windows client draws styled labels
         assert "[MODE: FAST_ACTION]" in prompt
         assert "[MODE: LOW_THINK_REFLECT]" in prompt
 

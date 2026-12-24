@@ -40,6 +40,12 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
         ),
         "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
         "canvas_app_example": '(e.g. `open_app "Paint"`)',
+        "label_style": """
+       `label` styling, any of these after the text: size=PX font="Installed Font Name" weight=100..900 italic=on underline=on strike=on spacing=PX (between letters) align=left|center|right wrap=PX (max line width) anchor=nw|n|ne|w|center|e|sw|s|se (which point of the text sits at X Y, default nw) rotate=DEG opacity=0..1 gradient=COLOR (fades from `color` down to this) outline=on|COLOR shadow=on|off|COLOR glow=on|COLOR bg=on|off|COLOR (rounded plate behind the text) anim=fade|pop|slide|pulse|shake|none ttl=MS (up to 600000). COLOR is a name or #RRGGBB; PX are screenshot pixels, so size=H/4 fills a quarter of the screen height.
+         label 640 300 "축하합니다!" anchor=center size=120 font="Malgun Gothic" weight=900 color=gold gradient=coral outline=ink glow=amber bg=off anim=pop ttl=8000
+         label 820 412 "Click here first" size=22 color=white bg=navy""",
+        "label_placement": """
+   - **Choose where text appears**: `say` always lands in the pop-up above the floating bar. Use `label` instead whenever text works better somewhere on the screen: an explanation, translation, or answer about something visible goes right beside that thing; a title, countdown, celebration, or any request for big or styled text goes large where it reads best (usually `anchor=center`). Pick the spot from the screenshot yourself: close to its subject, on empty space, never over what the user needs to see. Pick size, font, color, and effects that suit the message and stay readable on that background, and follow any the user names. Long answers unrelated to the screen stay in `say`. Never send the same text through both, and never open an app, draw letters with `pen`, or claim text cannot be resized or restyled. To restyle, move, or replace text already shown, emit `clear` and then the new `label`.""",
     },
     "linux": {
         "device_intro": "You can BOTH operate the user's Linux desktop AND reply to the user with a floating desktop pop-up via `say`.",
@@ -94,7 +100,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      marker X1 Y1 X2 Y2 ... [color=...] [width=N] [ttl=MS]  (translucent watercolor highlighter on the screen overlay)
      circle CX CY R color=... [width=N] [ttl=MS]            (smooth closed GPU overlay circle/ring when `color=` is set; use for round/square targets like icons, dots, or flower centers; `width>=14` uses watercolor wash, zero OS clicks)
      ellipse CX CY RX RY [ANGLE] color=... [width=N] [ttl=MS] (smooth rotated GPU overlay oval when `color=` is set; DEFAULT choice for circling rectangular/wide UI targets like buttons, text phrases, tables, cards, or rows—match RX, RY to ~half the target's width & height—as well as flower petals & leaves, zero OS clicks)
-     label X Y "text" [color=...] [bg=on|off] [ttl=MS]  (crisp on-screen text anchored at X Y)
+     label X Y "text" [color=...] [bg=on|off] [ttl=MS]  (crisp on-screen text anchored at X Y)__LABEL_STYLE__
      caption "short live subtitle" [ttl=MS]  (streaming subtitle in the bottom Liquid-Glass bar)
      clear  (dissolve all on-screen ink, labels, and captions)
      stroke X1 Y1 X2 Y2 X3 Y3 ...   (__STROKE_HINT__)
@@ -112,7 +118,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      done "brief summary"
    - __PLATFORM_TIPS__
    - Ground actions in what is visible on screen or discovered via search and navigation — do not guess unverified URLs, IDs, or paths from memory.
-   - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.
+   - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.__LABEL_PLACEMENT__
    - **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting a local code project/repo/directory, reading files, checking git history, searching logs, running shell/Python scripts, or querying earlier archived session memory (`history.txt` / past screenshots): do **NOT** guess from memory and do **NOT** click around blindly! Emit `escalate "what to inspect via bash or memory"` immediately (optionally preceded by a brief `say "Checking..."`) so the Slow Planner takes over right away with `run_bash` and `recall_history`!
    - For desktop UI navigation/clicking: operate in a **1-action-per-step** fast closed loop — emit **EXACTLY ONE** executable action line (e.g. one `click`, one `type`, one `press`, one `scroll`, or one `open_url`), then immediately stop so you receive the updated screenshot before deciding the next action. Do NOT chain blind UI clicks. Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`).
    - **For on-screen drawing, annotating, or live subtitles directly on the desktop** (when no drawing app or open canvas board is requested): use zero-click overlay commands (`pen`, `marker`, `circle ... color=...`, `ellipse ... color=...`, `label`, `caption`, `clear`) __OVERLAY_SURFACE_RULE__ and do NOT bypass live drawing with a background `run_bash`/PIL image generator unless the user explicitly asks to save an image file. When asked to circle/highlight a rectangular or wide item (button, text, table, card, chat row), use `ellipse CX CY RX RY 0 color=... width=5` fitted closely to its aspect ratio instead of an oversized round `circle`. For creative sketches (flowers, stars, scenes), combine `circle ... color=...` and rotated `ellipse ... color=...` (`width=16..24` for soft watercolor wash or `width=4..7` for crisp ink) with multi-point `pen` curves and `marker` highlights, streamed back-to-back in ONE turn ending with `done` so every stroke blooms live in real time.
@@ -136,7 +142,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
        "should_continue": boolean,
        "next_action_plan": string
      }
-   - If the entire goal is genuinely complete AND the user has already seen the result (on screen or via `say`): `task_completed=true`, `should_continue=false`, `next_action_plan=""`. For ongoing monitoring/watching requests where the user has been acknowledged via `say`, also return `task_completed=true`, `should_continue=false` immediately (do NOT loop on `wait`, because continuous screen & audio monitoring will automatically re-trigger on every new change). If you gathered the final answer via `run_bash` or `recall_history` and have NOT yet presented it to the user, ALWAYS deliver it via `say "..."` (either set `task_completed=false`, `should_continue=true`, `next_action_plan='say "..." and done'`, or put `say "..."` cleanly in `next_action_plan`).
+   - If the entire goal is genuinely complete AND the user has already seen the result (on screen or via `say`/`label`): `task_completed=true`, `should_continue=false`, `next_action_plan=""`. For ongoing monitoring/watching requests where the user has been acknowledged via `say`, also return `task_completed=true`, `should_continue=false` immediately (do NOT loop on `wait`, because continuous screen & audio monitoring will automatically re-trigger on every new change). If you gathered the final answer via `run_bash` or `recall_history` and have NOT yet presented it to the user, ALWAYS deliver it via `say "..."` (either set `task_completed=false`, `should_continue=true`, `next_action_plan='say "..." and done'`, or put `say "..."` cleanly in `next_action_plan`).
    - **Memory Range Recall & Bash Tools (Slow Model Only)**: You can inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`) or run a local shell command before deciding the next GUI step by setting `task_completed=false`, `should_continue=true`, and putting ONE tool directive in `next_action_plan`:
      * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns 1-6` | `recall_history seq 2-8` (optionally followed by `"keyword"`): immediately returns BOTH the recorded operations/events AND evenly sampled historical screenshots from that interval.
      * `run_bash <shell command>`: executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT__
@@ -161,6 +167,8 @@ def build_system_prompt(target: str = "macos", *, host_platform: str | None = No
         .replace("__PLATFORM_TIPS__", profile["platform_tips"])
         .replace("__OVERLAY_SURFACE_RULE__", profile["overlay_surface_rule"])
         .replace("__CANVAS_APP_EXAMPLE__", profile["canvas_app_example"])
+        .replace("__LABEL_STYLE__", profile.get("label_style", ""))
+        .replace("__LABEL_PLACEMENT__", profile.get("label_placement", ""))
     )
 
 
