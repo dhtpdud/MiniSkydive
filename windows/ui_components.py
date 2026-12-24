@@ -389,6 +389,9 @@ class RichWindowsUIMixin:
             widget.bind("<Leave>", lambda _e: self._hover_control(None))
             widget.bind("<FocusIn>", lambda _e: self._redraw_rich_bar())
             widget.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
+        for widget in (self.entry, self._placeholder, self._send, self._mic, *(w for w, _ in self._tools.values())):
+            # A screen capture during the motion swallows the first paint of a control, leaving a hole.
+            widget.bind("<Map>", lambda e: e.widget.event_generate("<Expose>"))
         self._redraw_rich_bar()
 
     def _press_pill(self):
