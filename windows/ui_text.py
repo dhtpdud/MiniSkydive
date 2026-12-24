@@ -283,8 +283,10 @@ class TextLayer:
         except OSError:
             self.close()
             return
-        moving = t < .7 or left <= _FADE_OUT or self.anim == "pulse"
-        self.job = self.root.after(16 if moving else max(16, int((left - _FADE_OUT) * 1000)), self._tick)
+        if t < .7 or left <= _FADE_OUT or self.anim == "pulse":
+            self.job = self.root.after(33 if t >= .7 and self.ttl == math.inf else 16, self._tick)
+        elif left < math.inf:  # A label that stays has nothing left to do
+            self.job = self.root.after(max(16, int((left - _FADE_OUT) * 1000)), self._tick)
 
     def close(self) -> None:
         if self.job:
