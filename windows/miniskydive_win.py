@@ -1198,6 +1198,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
                     self._show_caption(say_txt, 7000)
+            elif kind == "voice_enroll":
+                if getattr(self, "_rich_ui", False):  # only that UI can start an enrollment
+                    self._on_enroll_state(payload)
             elif kind == "uipi_warn":
                 if getattr(self, "_rich_ui", False):
                     self._show_reply_card(str(payload), is_warning=True)
@@ -1330,6 +1333,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             return
         if isinstance(cfg.get("virtual_cursor"), bool):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
+        voice = cfg.get("voice")
+        if isinstance(voice, dict):
+            words = voice.get("wake_words") or []
+            self.wake_word = str(words[0]) if voice.get("wake_enabled") and words else ""
+            self.voice_enrolled = bool(voice.get("enrolled"))
         cap = cfg.get("capture")
         if not isinstance(cap, dict):
             return
@@ -1549,6 +1557,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif etype == "live.activity":
                                 if d.get("active"):
                                     self.ui_queue.put(("status", "Hearing"))
+                            elif etype == "voice.enroll.state":
+                                self.ui_queue.put(("voice_enroll", d))
                             elif etype == "live.transcript":
                                 t_txt = str(d.get("text") or "").strip()
                                 if t_txt:

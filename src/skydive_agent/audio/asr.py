@@ -12,7 +12,7 @@ import urllib.request
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Callable, Iterable, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
 import httpx
@@ -74,6 +74,26 @@ def resolve_sensevoice_dir(configured: str = "") -> Path:
     return candidates[0] if configured else default_local_asr_dir()
 
 
+def download_first(urls: Iterable[str], dst: Path, what: str) -> None:
+    """Download `dst` from the first mirror that works; a partial file never ends up at `dst`."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.part")
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            print(f"[ASR] Downloading {what} -> {dst} ...", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "MiniSkydive/0.2"})
+            with urllib.request.urlopen(req, timeout=15) as resp, tmp.open("wb") as out:
+                while chunk := resp.read(256 * 1024):
+                    out.write(chunk)
+            tmp.replace(dst)
+            return
+        except Exception as exc:
+            last_err = exc
+            tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"Failed to download {what}: {last_err}") from last_err
+
+
 def ensure_sensevoice_model(model_dir: Path) -> Path:
     """Ensure `model.int8.onnx` and `tokens.txt` exist locally, downloading on first run if needed."""
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -81,25 +101,8 @@ def ensure_sensevoice_model(model_dir: Path) -> Path:
     if not missing:
         return model_dir
     for fname in missing:
-        dst = model_dir / fname
-        tmp = model_dir / f".{fname}.part"
-        last_err: Exception | None = None
-        for base in _SENSEVOICE_MIRRORS:
-            url = f"{base}/{fname}"
-            try:
-                print(f"[ASR] Downloading built-in SenseVoice-Small ({fname}) -> {dst} ...", flush=True)
-                req = urllib.request.Request(url, headers={"User-Agent": "MiniSkydive/0.2"})
-                with urllib.request.urlopen(req, timeout=15) as resp, tmp.open("wb") as out:
-                    while chunk := resp.read(256 * 1024):
-                        out.write(chunk)
-                tmp.replace(dst)
-                last_err = None
-                break
-            except Exception as exc:
-                last_err = exc
-                tmp.unlink(missing_ok=True)
-        if last_err is not None:
-            raise RuntimeError(f"Failed to download built-in SenseVoice model ({fname}): {last_err}") from last_err
+        urls = [f"{base}/{fname}" for base in _SENSEVOICE_MIRRORS]
+        download_first(urls, model_dir / fname, f"built-in SenseVoice model ({fname})")
     return model_dir
 
 

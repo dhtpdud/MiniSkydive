@@ -73,6 +73,9 @@ class _Spring:
 
 
 class RichWindowsUIMixin:
+    wake_word = ""  # shown in hints; empty when the brain needs no wake word
+    voice_enrolled = False
+
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
         # Keep a white center over dark desktops, with refraction at the perimeter.
@@ -596,11 +599,14 @@ class RichWindowsUIMixin:
         if self._draft.get() or focused:
             self._placeholder.place_forget()
         else:
-            hint = "bar_placeholder_busy" if busy else "bar_placeholder" if self.live_on else "bar_placeholder_paused"
-            self._placeholder.configure(text=self._t(hint), bg=p["bar_bg"], fg=p["muted"])
-            prompt = self._type(self._t(hint), 15, p["muted"])
+            asleep = self.live_on and self.wake_word and self.status_label.lower() == "idle"
+            hint = self._t(
+                "bar_placeholder_busy" if busy else "bar_placeholder_asleep" if asleep
+                else "bar_placeholder" if self.live_on else "bar_placeholder_paused", word=self.wake_word)
+            self._placeholder.configure(text=hint, bg=p["bar_bg"], fg=p["muted"])
+            prompt = self._type(hint, 15, p["muted"])
             if prompt.width > position["width"]:
-                prompt = self._type(self._t(hint), 14, p["muted"])
+                prompt = self._type(hint, 14, p["muted"])
             _set_image(self._placeholder, prompt)
             reveal(self._placeholder, end, **position)
             self._placeholder.lift()
@@ -1484,6 +1490,12 @@ class RichWindowsUIMixin:
             field(asr, "lbl_asr_key", "asr_api_key", t("lbl_key_placeholder"))
         if quick:
             return
+        row = self._row(asr, "lbl_my_voice", 42)
+        if self.voice_enrolled:
+            self._button(row, t("btn_clear"), lambda: self._enroll_voice("delete"), kind="danger").pack(side="right")
+        self._button(row, t("btn_enroll_again" if self.voice_enrolled else "btn_enroll"),
+                     lambda: self._enroll_voice("start")).pack(side="right", padx=(0, sp(7)))
+        self._label(asr, t("desc_my_voice"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
         row = self._row(self._group(parent, "grp_capture"), height=42)
         for name, key, unit in (("lbl_cap_edge", "capture_max_edge", "px"), ("lbl_cap_quality", "capture_jpeg_quality", "%")):
             part = self._frame(row)
@@ -1491,6 +1503,19 @@ class RichWindowsUIMixin:
             self._label(part, t(name), 12).pack(side="left")
             self._label(part, unit, 12, color="secondary").pack(side="right", padx=(sp(5), sp(4)))
             self._entry(part, key, width=63)
+
+    def _enroll_voice(self, action):
+        if action == "start" and not self.live_on:
+            self._toggle_mic()
+        if not self._post_net("json", {"type": "voice.enroll", "data": {"action": action}}):
+            self._show_reply_card(self._t("msg_not_sent"), is_warning=True)
+
+    def _on_enroll_state(self, state):
+        self._show_reply_card(self._t("enroll_" + str(state.get("status")), step=state.get("step"),
+                                      total=state.get("total"), word=self.wake_word or "MiniSkydive"))
+        if "enrolled" in state:
+            self.voice_enrolled = bool(state["enrolled"])
+            self._refresh_form()
 
     def _form_footer(self, parent, *, quick=False):
         sp, t = self._sp, self._t

@@ -212,6 +212,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "model": rt.cfg.asr.model,
                     "has_api_key": bool(rt.cfg.asr.api_key()),
                 },
+                "voice": {
+                    "wake_enabled": bool(rt.cfg.voice.wake_enabled),
+                    # Clients show the first one: Korean for Korean users, else one without Hangul
+                    "wake_words": sorted(
+                        rt.cfg.voice.wake_words,
+                        key=lambda w: bool(re.search("[\uac00-\ud7a3]", w)) != (rt.cfg.asr.language == "ko"),
+                    ),
+                    "enrolled": rt.speaker.enrolled,
+                },
                 "capture": {
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
