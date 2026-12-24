@@ -407,6 +407,53 @@ def test_glass_lifecycle_hides_native_window_and_falls_back_on_error(monkeypatch
     assert win.glass_surface is None
 
 
+def test_settings_tabs_are_kept_until_what_they_show_changes():
+    from unittest.mock import MagicMock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.root = MagicMock()
+    client._frame = lambda _parent: MagicMock()
+    client._settings_win = win = MagicMock(pages={}, nav_painters=dict.fromkeys(("api", "general", "shortcuts")))
+    client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
+        "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
+        "wake_enabled", "wake_idle")}
+    client._clean_ascii_fn = str
+    client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
+    client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
+    client.theme_pref, client.ui_language_pref = "dark", "ko"
+    client.virtual_cursor_enabled = client.route_replies_to_captions = True
+    drawn = []
+    client._draw_detail = lambda _page, tab: drawn.append(tab)
+
+    def show(tab):
+        client._settings_tab = tab
+        client._show_tab()
+
+    show("api")
+    for _ in range(3):
+        client._prebuild_tab(win)
+    assert drawn == ["api", "general", "shortcuts"]
+    for tab in ("general", "shortcuts", "api"):
+        show(tab)
+    client._form["model"].get.return_value = "typed"  # its field shows this without a redraw
+    client._prebuild_tab(win)
+    show("api")
+    assert len(drawn) == 3
+
+    drawn.clear()
+    client._has_secret["token"] = True  # changed in place, by the reply of the backend
+    client.virtual_cursor_enabled = False  # toggled in the ink drawer
+    stale = win.pages["general"]
+    client._prebuild_tab(win)
+    assert drawn == ["general"]  # never the open tab, where the user may be typing
+    stale.destroy.assert_called_once()
+    show("shortcuts")
+    show("api")
+    assert drawn == ["general", "api"]
+    client._settings_win = None
+    client._prebuild_tab(win)  # a timer that outlives the window
+
+
 def test_tool_motion_settles_and_reverses_without_leaving_a_timer_running():
     from windows.ui_components import _Spring
 
