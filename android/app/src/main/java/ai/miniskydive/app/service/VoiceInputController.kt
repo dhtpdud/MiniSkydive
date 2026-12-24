@@ -1,5 +1,6 @@
 package ai.miniskydive.app.service
 
+import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.LlmTransport
 import ai.miniskydive.app.brain.LocalSpeechEngine
@@ -52,7 +53,7 @@ class VoiceInputController(
             try {
                 localSpeech.ensureInitialized()
             } catch (e: Throwable) {
-                onStatusError("离线语音模型加载失败: ${e.message ?: "unknown"}")
+                onStatusError(appContext.getString(R.string.voice_model_load_failed, e.message ?: "unknown"))
             }
         }
     }
@@ -70,7 +71,7 @@ class VoiceInputController(
                 localSpeech.ensureInitialized()
                 localSpeech.resetVad()
             } catch (e: Throwable) {
-                onStatusError("离线语音引擎初始化异常: ${e.message ?: "unknown"}")
+                onStatusError(appContext.getString(R.string.voice_engine_init_failed, e.message ?: "unknown"))
                 return@launch
             }
 
@@ -81,7 +82,7 @@ class VoiceInputController(
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
-                onStatusError("麦克风初始化失败，请检查录音权限")
+                onStatusError(appContext.getString(R.string.voice_mic_init_failed))
                 return@launch
             }
             val shortWin = ShortArray(512)
@@ -100,7 +101,7 @@ class VoiceInputController(
                         (minBuf * 2).coerceAtLeast(sampleRate * 2)
                     )
                 } catch (e: Exception) {
-                    onStatusError("无法打开麦克风: ${e.message}")
+                    onStatusError(appContext.getString(R.string.voice_mic_open_failed, e.message))
                     delay(reopenBackoffMs)
                     reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2500L)
                     continue
@@ -261,7 +262,7 @@ class VoiceInputController(
                 }
             } catch (e: Exception) {
                 if (listeningEnabled.get() && isActive) {
-                    onStatusError("语音识别出错: ${(e.message ?: "unknown").take(90)}")
+                    onStatusError(appContext.getString(R.string.voice_asr_error, (e.message ?: "unknown").take(90)))
                 }
             }
         }
