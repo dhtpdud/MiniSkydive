@@ -120,7 +120,8 @@ def apply_win32_window_chrome(hwnd: int, *, dark: bool = True, round_corners: bo
 
 
 @lru_cache(maxsize=48)
-def load_pil_font(size: int, *, bold: bool = False, mono: bool = False, latin: bool = False) -> ImageFont.ImageFont:
+def load_pil_font(size: int, *, bold: bool = False, mono: bool = False, latin: bool = False,
+                  hangul: bool = False) -> ImageFont.ImageFont:
     candidates: list[str]
     if mono:
         candidates = [
@@ -135,6 +136,8 @@ def load_pil_font(size: int, *, bold: bool = False, mono: bool = False, latin: b
         ]
     if latin and not mono:
         candidates.reverse()
+    if hangul:
+        candidates.insert(0, r"C:\Windows\Fonts\malgunbd.ttf" if bold else r"C:\Windows\Fonts\malgun.ttf")
     for path in candidates:
         if Path(path).is_file():
             try:
@@ -145,20 +148,20 @@ def load_pil_font(size: int, *, bold: bool = False, mono: bool = False, latin: b
 
 
 @lru_cache(maxsize=64)
-def _text_face(size: int, weight: int, latin: bool, mono: bool):
+def _text_face(size: int, weight: int, latin: bool, mono: bool, hangul: bool = False):
     """Keep separate instances for each weight. FreeType variation axes are mutable."""
     if mono:
         filename, axes = "CascadiaMono.ttf", [weight]
     elif latin:
         filename, axes = "SegUIVar.ttf", [weight, 11]
     else:
-        filename, axes = "NotoSansSC-VF.ttf", [weight]
+        filename, axes = "NotoSansKR-VF.ttf" if hangul else "NotoSansSC-VF.ttf", [weight]  # SC has no Hangul
     try:
         face = ImageFont.truetype(str(Path(r"C:\Windows\Fonts") / filename), size)
         face.set_variation_by_axes(axes)
         return face
     except (OSError, ValueError, AttributeError):
-        return load_pil_font(size, bold=weight >= 580, mono=mono, latin=latin)
+        return load_pil_font(size, bold=weight >= 580, mono=mono, latin=latin, hangul=hangul)
 
 
 def _caption_lines(text: str, font, limit: int) -> list[str]:
@@ -212,7 +215,7 @@ def typography(text: str, px: int, color: str, *, bold: bool = False, mono: bool
     weight = emphasis if bold else regular
     if px <= 13:
         weight += 15
-    font = _text_face(px * ss, weight, latin, mono and latin)
+    font = _text_face(px * ss, weight, latin, mono and latin, any("\uac00" <= c <= "\ud7a3" for c in text))
     lines = _caption_lines(text, font, max(1, max_width - 2) * ss) if max_width else [text]
     bounds = [font.getbbox(line) for line in lines]
     width = max(math.ceil((right - min(0, left)) / ss) for left, _, right, _ in bounds) + 2
