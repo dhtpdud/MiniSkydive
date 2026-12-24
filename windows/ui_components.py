@@ -412,8 +412,10 @@ class RichWindowsUIMixin:
     def _set_unfolded(self, on):
         self._unfold.target = float(on)
         self._in_use = time.monotonic()
-        if not on:
-            self.root.focus_set()  # the entry is out of sight, so it must not collect keystrokes
+        focus = str(self.root.tk.call("focus"))
+        # The entry is out of sight now, so it must not collect keystrokes. Leave Settings its focus.
+        if not on and (not focus or str(self.root.tk.call("winfo", "toplevel", focus)) == "."):
+            self.root.focus_set()
         self._redraw_rich_bar()
 
     def _open_to_type(self):

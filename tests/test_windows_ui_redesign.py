@@ -379,6 +379,13 @@ def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_lea
     client._toggle_mic.assert_not_called()
 
     client._set_unfolded(True)
+    client.root.focus_set.reset_mock()
+    client.root.tk.call.side_effect = lambda *args: ".!toplevel" if args[0] == "winfo" else ".!toplevel.!entry"
+    assert tick(outside, idle=1) == 0
+    client.root.focus_set.assert_not_called()  # typing in Settings goes on
+    client.root.tk.call.side_effect = None
+
+    client._set_unfolded(True)
     widths()
     client._rich_on_drag_move(SimpleNamespace(x_root=2000, y_root=450))  # an open bar can still be parked right
     assert client._bar_xy == (440, 400) and client._dock_x == 880
