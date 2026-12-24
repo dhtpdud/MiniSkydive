@@ -44,7 +44,7 @@ from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
 
 if __package__:
-    from . import ui_text
+    from . import ui_ink, ui_text
     from .ui_components import RichWindowsUIMixin
     from .ui_glass import motion_enabled
     from .ui_i18n import resolve_language, tr
@@ -53,6 +53,7 @@ else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
     if _WIN_DIR not in sys.path:
         sys.path.insert(0, _WIN_DIR)
+    import ui_ink
     import ui_text
     from ui_components import RichWindowsUIMixin
     from ui_glass import motion_enabled
@@ -423,6 +424,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._build_overlay_window()
 
         self._ink_items: list[tuple[list[int], float]] = []
+        self._ink_layers: list[ui_text.TextLayer] = []
         self._text_layers: list[tuple[ui_text.TextLayer, tuple[int, int, int, int]]] = []
         self._caption_expiry: float = 0.0
         self._caption_ids: list[int] = []
@@ -684,7 +686,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.stop_flag.set()
         self._wake_live_event()
         self._request_owned_backend_shutdown()
-        self._clear_text_layers()
+        self._clear_layers()
         self.root.destroy()
 
     def _http_base(self) -> str:
@@ -936,16 +938,19 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         if callable(getattr(win, "lift", None)):
             win.lift()
 
-    def _clear_text_layers(self, keep_pinned: bool = False) -> None:
-        kept = [(layer, box) for layer, box in self._text_layers if keep_pinned and layer.ttl == math.inf]
-        for item in self._text_layers:
-            if item not in kept:
-                item[0].close()
-        self._text_layers = kept
+    def _clear_layers(self, keep_pinned: bool = False) -> None:
+        def keep(layer: ui_text.TextLayer) -> bool:
+            if keep_pinned and layer.ttl == math.inf:
+                return True
+            layer.close()
+            return False
+
+        self._ink_layers = [layer for layer in self._ink_layers if keep(layer)]
+        self._text_layers = [(layer, box) for layer, box in self._text_layers if keep(layer)]
 
     def clear_ink(self, keep_pinned: bool = False) -> None:
         """Wipe the overlay. `keep_pinned` spares what the user asked to keep on screen (ttl=forever)."""
-        self._clear_text_layers(keep_pinned)
+        self._clear_layers(keep_pinned)
         self._ink_items = [item for item in self._ink_items if keep_pinned and item[1] == math.inf]
         pinned = {cid for ids, _expiry in self._ink_items for cid in ids}
         for cid in self.canvas.find_all():
@@ -1164,7 +1169,32 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         int(float(pair[1]) / max(1.0, fh) * self.screen_h),
                     ))
         if len(pts) >= 4:
+            fill = _resolve_hex_color(params["fill"], color) if params.get("fill") else None
+            if sys.platform == "win32" and getattr(self, "_rich_ui", False):
+                try:
+                    image, left, top = ui_ink.render(list(zip(pts[::2], pts[1::2])), (self.screen_w, self.screen_h), {
+                        "tool": params.get("tool") or shape, "color": color, "fill": fill,
+                        "gradient": params.get("gradient") and _resolve_hex_color(params["gradient"], color),
+                        "width": float(params["nwidth"]) * self.screen_h if params.get("nwidth") else None})
+                    # Under the bar and its glass, so a picture never hides the Stop button
+                    glass = getattr(self.root, "glass_surface", None)
+                    bar = glass and glass.hwnd or ctypes.windll.user32.GetParent(self.root.winfo_id())
+                    layer = ui_text.TextLayer(
+                        self.root, image, left, top, below=bar, opacity=float(params.get("opacity") or 1),
+                        anim="fade" if motion_enabled() else "none", ttl=ttl_s)
+                    self._ink_layers = [old for old in self._ink_layers if old.hwnd]
+                    layer.lasting = 20 < ttl_s < math.inf
+                    for old in self._ink_layers:  # A picture stays whole, however long it took to paint
+                        if layer.lasting and old.lasting:
+                            old.ttl = max(old.ttl, layer.born + ttl_s - old.born)
+                    self._ink_layers.append(layer)
+                    self._extend_and_record([], ttl_s)
+                    return
+                except Exception as exc:  # A plain line beats no line
+                    print(f"[WIN-INK] Falling back to the ink canvas: {exc!r}", flush=True)
             width = max(2, int(round(float(params.get("width") or (22 if shape == "marker" else 5)))))
+            if fill:
+                self._extend_and_record([self.canvas.create_polygon(*pts, fill=fill, smooth=True)], ttl_s)
             lid = self.canvas.create_line(*pts, fill=color, width=width, capstyle="round", joinstyle="round", smooth=True)
             self._extend_and_record([lid], ttl_s)
 
@@ -1173,6 +1203,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         # Strokes of one drawing fade together, but a long-lived one must not hold the others on screen.
         together = now + min(20.0, ttl_s)
         self._ink_items = [(old_ids, max(old_exp, together)) for old_ids, old_exp in self._ink_items]
+        for layer in self._ink_layers:
+            layer.ttl = max(layer.ttl, together - layer.born)
         if ids:
             self._ink_items.append((ids, now + ttl_s))
 

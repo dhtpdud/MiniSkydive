@@ -197,6 +197,9 @@ def build_realtime_system_prompt() -> str:
         '[outline=COLOR] [shadow=on] [glow=COLOR] [bg=on|off|COLOR] [anchor=center] [rotate=DEG] '
         '[anim=pop|slide|pulse|shake] [ttl=MS|forever]  (text shown at that spot; size on the same grid, 1000 = screen height; '
         'forever only when the user wants it to stay)\n'
+        "  pen X1 Y1 X2 Y2 X3 Y3 ... [color=NAME|#RRGGBB] [width=N] [fill=COLOR] [gradient=COLOR] [opacity=0..1] [ttl=MS|forever]  "
+        "(draws on the screen overlay without the mouse; width on the same grid, 1000 = screen height; art tools with the same options: pencil, charcoal, crayon, brush, oil, "
+        "calligraphy, neon, highlighter, watercolor, airbrush)\n"
         "  clear  (removes all on-screen text and drawings, forever ones too)\n"
         "  wait 400\n"
         '  done "brief summary"\n'
@@ -249,7 +252,7 @@ def _convert_norm1000_cmd_to_session_space(
             args["rx"] = max(2, int(round(float(args["rx"]) / 1000.0 * w)))
         if "ry" in args:
             args["ry"] = max(2, int(round(float(args["ry"]) / 1000.0 * h)))
-    for key, scale in (("size", h), ("wrap", w), ("spacing", h)):
+    for key, scale in (("size", h), ("wrap", w), ("spacing", h), ("width", h)):
         if key in args:
             args[key] = float(args[key]) / 1000.0 * scale
     if "points" in args and isinstance(args["points"], list):

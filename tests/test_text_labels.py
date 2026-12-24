@@ -108,6 +108,7 @@ def _client(**extra):
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client._rich_ui, client.dpi_scale, client.screen_w, client.screen_h = False, 1.0, 1000, 500
     client._ink_items, client._text_layers, client._caption_ids, client._cursor_item_ids = [], [], [], []
+    client._ink_layers = []
     client.canvas = Mock()
     client.canvas.bbox.return_value = (0, 0, 100, 20)
     client.canvas.create_text.return_value, client.canvas.create_rectangle.return_value = 1, 2

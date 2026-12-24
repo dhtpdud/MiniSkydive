@@ -4,6 +4,8 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 
 智能体也可以把文字直接显示在屏幕上最合适的位置，而不再总是出现在悬浮条上方。直接说出想要的效果即可（“在屏幕中间用金色发光大字显示”）：字体、字号、粗细、斜体 / 下划线 / 删除线、字间距、对齐、旋转、不透明度、颜色或渐变、描边、阴影、发光、底板、入场动画与停留时长。文字和绘图最长可停留 10 分钟，也可以一直保留到您移除为止（“一直显示在那里”）：让智能体清除屏幕，或在画笔面板中点击 **清除标注**。新的请求和“停止”不会移除它们，退出应用则会。
 
+智能体还可以用整套绘画工具直接在屏幕上作画：钢笔、马克笔、铅笔、炭笔、蜡笔、画笔、油画、书法笔、霓虹、荧光笔、水彩与喷枪，各自具有真实的质感与透明度；图形可以填色，任何笔触都可以设置渐变和不透明度。既可以做简单标注（“把这句话用荧光笔标出来”），也可以画完整的画（“用油画画一幅群山日落”）；说“清除画笔”即可清除。这些质感目前仅在 Windows 上绘制：macOS 会把同样的命令画成普通的钢笔 / 马克笔轮廓，Linux 与 Android 应用暂不支持这些绘画工具。
+
 ## 方式一 · 单文件安装包（`.exe`）
 
 1. 前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest) 下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)）。

@@ -891,6 +891,23 @@ def _jpeg():
     return buf.getvalue()
 
 
+def test_a_long_picture_arrives_whole_and_in_order(tmp_path):
+    lines = [f"oil {i} 10 {i} 90 300 200 color=sky width=9 ttl=60000\n" for i in range(45)]
+    rt = _runtime(tmp_path, "".join(lines) + 'done "painted"')
+    drawn = []
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+        ws.send_json({"type": "session.create", "data": {"mode": "dry-run"}})
+        ws.send_json({"type": "input.text.append", "data": {"text": "그림을 그려줘"}})
+        while True:
+            event = ws.receive_json()
+            if event["type"] == "ink.draw":
+                drawn.append(event["data"]["params"]["points"][0][0])
+            if event["type"] == "task.updated" and event["data"]["state"] != "active":
+                break
+    assert len(drawn) == 45 and drawn == sorted(drawn)
+    assert rt.llm.calls == ["fast"]
+
+
 @pytest.mark.parametrize("has_frame", [True, False])
 @pytest.mark.parametrize("mode", ["drive", "dry-run"])
 @pytest.mark.parametrize("coord_space", ["pixel", "normalized"])
@@ -928,14 +945,15 @@ def test_session_streams_ink_without_mouse_or_ack(tmp_path, monkeypatch, has_fra
     assert [e.get("ttl_ms", 0) for e in events[:4]] == [1200, 0, 780, 2400]
     w, h = (800, 500) if has_frame or mode == "drive" else (896, 560)
     dims = {"frame_w": w, "frame_h": h}
+    grid = h if coord_space == "pixel" else 1000
     if coord_space == "pixel":
         a, b = [200, 120], [400, 300]
         na, nb = [200 / w, 120 / h], [400 / w, 300 / h]
     else:
         na, nb = [0.2, 0.12], [0.4, 0.3]
         a, b = ([160, 60], [320, 150]) if w == 800 else ([179, 67], [358, 168])
-    assert marker["params"] == {**dims, "points": [[0, 0], a], "norm_points": [[0, 0], na], "width": 18}
-    assert pen["params"] == {**dims, "points": [a, b], "norm_points": [na, nb], "width": 4.5}
+    assert marker["params"] == {**dims, "points": [[0, 0], a], "norm_points": [[0, 0], na], "width": 18, "nwidth": 18 / grid}
+    assert pen["params"] == {**dims, "points": [a, b], "norm_points": [na, nb], "width": 4.5, "nwidth": 4.5 / grid}
     assert label["params"] == {
         **dims, "x": b[0], "y": b[1], "nx": nb[0], "ny": nb[1], "text": "It's 花瓣", "bg": False,
     }
