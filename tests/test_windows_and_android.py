@@ -1808,7 +1808,7 @@ def test_active_backend_phase_keeps_stop_visible(phase):
     client.task_active = False
     client.stop_flag = Event()
     client.stop_flag.set()
-    client._ink_items, client._caption_ids = [], []
+    client._ink_items, client._ink_layers, client._caption_ids = [], [], []
 
     client.ui_queue.put(("status", ("Working", phase)))
     client._ui_tick()

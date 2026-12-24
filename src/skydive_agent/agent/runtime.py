@@ -46,8 +46,10 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
-    'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done` '
+    "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
+    "or stream the full sequence of screen overlay lines followed by done, "
+    'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done`, '
+    "or `standby` + `done` when the user wants you to stop or rest "
     "(never output `noop` to a direct user request). No thinking or prose."
 )
 
@@ -1227,7 +1229,8 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
-                        if not self._resume_event.is_set():
+                        # `standby` must not wait for speech to end: that speech may be the very video it is for
+                        if not self._resume_event.is_set() and cmd.verb != "standby":
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
                             except TimeoutError:
@@ -1388,7 +1391,7 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 had_gui_action = any(
-                    r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
+                    r.command.verb not in ("say", "done", "noop", "standby", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
@@ -1445,11 +1448,13 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                # `standby` on its own announces the action that starts the sound, so go on and get that action
+                only_standby = bool(step_results) and not proactive_watch and all(r.command.verb == "standby" for r in step_results)
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
                     or fast_escalated
-                    or (not had_gui_action)
+                    or (not had_gui_action and not only_standby)
                     or repeated_same_action
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (step >= self.cfg.agent.max_steps_per_task)
@@ -1494,8 +1499,10 @@ class SkyDiveRuntime:
                 )
 
                 # ScreenCaptureKit excludes our HUD, so the reflector cannot verify it visually.
+                # Going on standby because the user said so shows nothing on screen either.
+                rested = fast_emitted_done and any(r.command.verb == "standby" for r in step_results)
                 if (
-                    any_overlay_executed_in_task
+                    (any_overlay_executed_in_task or rested)
                     and not any_gui_executed_in_task
                     and not had_error
                     and not fast_escalated

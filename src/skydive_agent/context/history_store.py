@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..actions.parser import INK_TOOLS
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 _LINE_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
@@ -564,7 +565,9 @@ class HistoryStore:
                         says.append(m_say.group(1).strip()[:100])
                     elif "-> OK" in sub and "noop ->" not in sub and "done " not in sub:
                         raw_act = sub.split("]", 1)[-1].split("->")[0].strip()
-                        if raw_act and not raw_act.startswith(("clear", "circle ", "ellipse ", "pen ", "marker ")):
+                        if raw_act and not raw_act.startswith(
+                            ("clear", "circle ", "ellipse ", "pen ", "marker ", *(f"{tool} " for tool in INK_TOOLS))
+                        ):
                             acts.append(raw_act[:60])
                 note = ""
                 if says:

@@ -777,7 +777,7 @@ class LinuxExecutor:
         v = cmd.verb.lower()
         a = cmd.args
         try:
-            if v in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
+            if v in ("noop", "standby", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if v == "wait":

@@ -195,17 +195,25 @@ def build_realtime_system_prompt() -> str:
         "  circle CX CY R\n"
         '  label X Y "text" [size=N] [font="Font Name"] [weight=100..900] [color=NAME|#RRGGBB] [gradient=COLOR] '
         '[outline=COLOR] [shadow=on] [glow=COLOR] [bg=on|off|COLOR] [anchor=center] [rotate=DEG] '
-        '[anim=pop|slide|pulse|shake] [ttl=MS]  (text shown at that spot; size on the same grid, 1000 = screen height)\n'
-        "  clear\n"
+        '[anim=pop|slide|pulse|shake] [ttl=MS|forever]  (text shown at that spot; size on the same grid, 1000 = screen height; '
+        'forever only when the user wants it to stay)\n'
+        "  pen X1 Y1 X2 Y2 X3 Y3 ... [color=NAME|#RRGGBB] [width=N] [fill=COLOR] [gradient=COLOR] [opacity=0..1] [ttl=MS|forever]  "
+        "(draws on the screen overlay without the mouse; width on the same grid, 1000 = screen height; art tools with the same options: pencil, charcoal, crayon, brush, oil, "
+        "calligraphy, neon, highlighter, watercolor, airbrush)\n"
+        "  clear  (removes all on-screen text and drawings, forever ones too)\n"
         "  wait 400\n"
         '  done "brief summary"\n'
+        "  standby  (stop listening until the user says the wake word)\n"
         "  noop\n"
         "Rules:\n"
         "1. When answering a question or greeting without needing GUI clicks, emit `say \"...\"` followed by `done \"answered\"`.\n"
         "   `say` always appears above the floating bar. When the text is about something visible, or should be big or "
         "styled, use `label` at the spot you judge best instead (never both with the same text).\n"
         "2. When performing GUI steps that change the screen (e.g. open_app, click), emit the immediate safe action(s) and stop so you can verify the updated screenshot on the next turn before emitting `done`.\n"
-        "3. Always put horizontal X first and vertical Y second (`click X Y left`)."
+        "3. Always put horizontal X first and vertical Y second (`click X Y left`).\n"
+        "4. The microphone also hears the speakers: emit `standby` on the line right before an action that starts sound "
+        "(video, music, call), or first if media is playing and will keep playing. When the user tells YOU to stop, wait, "
+        "rest, or be quiet, in any wording or language, emit `standby` and `done \"resting\"`; pausing a video is a normal GUI request."
     )
 
 
@@ -248,7 +256,7 @@ def _convert_norm1000_cmd_to_session_space(
             args["rx"] = max(2, int(round(float(args["rx"]) / 1000.0 * w)))
         if "ry" in args:
             args["ry"] = max(2, int(round(float(args["ry"]) / 1000.0 * h)))
-    for key, scale in (("size", h), ("wrap", w), ("spacing", h)):
+    for key, scale in (("size", h), ("wrap", w), ("spacing", h), ("width", h)):
         if key in args:
             args[key] = float(args[key]) / 1000.0 * scale
     if "points" in args and isinstance(args["points"], list):
@@ -256,7 +264,7 @@ def _convert_norm1000_cmd_to_session_space(
     return ActionCommand(verb=cmd.verb, args=args, raw=cmd.raw)
 
 
-_NON_GUI_VERBS = {"say", "done", "noop", "clear", "pen", "marker", "label", "caption"}
+_NON_GUI_VERBS = {"say", "done", "noop", "standby", "clear", "pen", "marker", "label", "caption"}
 
 
 class RealtimeSessionBridge:

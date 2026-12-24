@@ -229,7 +229,7 @@ class TextLayer:
     """One label on screen. It animates, expires and frees its window by itself. Use it on the Tk thread only."""
 
     def __init__(self, root: Any, image: Image.Image, x: int, y: int, *, opacity: float = 1.0, anim: str = "fade",
-                 ttl: float = 10.0, hide_from_capture: bool = True) -> None:
+                 ttl: float = 10.0, hide_from_capture: bool = True, below: int | None = None) -> None:
         user, _ = _api()
         self.root, self.image, self.x, self.y = root, image, x, y
         self.opacity, self.anim, self.ttl = opacity, anim, ttl
@@ -246,7 +246,7 @@ class TextLayer:
         except OSError:
             self.close()
             raise
-        user.SetWindowPos(P(self.hwnd), P(-1), 0, 0, 0, 0, 0x53)  # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+        user.SetWindowPos(P(self.hwnd), P(below or -1), 0, 0, 0, 0, 0x53)  # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
         self.job = root.after(16, self._tick)
 
     def _show(self, scale: float, dx: float, dy: float, opacity: float) -> None:
@@ -283,8 +283,10 @@ class TextLayer:
         except OSError:
             self.close()
             return
-        moving = t < .7 or left <= _FADE_OUT or self.anim == "pulse"
-        self.job = self.root.after(16 if moving else max(16, int((left - _FADE_OUT) * 1000)), self._tick)
+        if t < .7 or left <= _FADE_OUT or self.anim == "pulse":
+            self.job = self.root.after(33 if t >= .7 and self.ttl == math.inf else 16, self._tick)
+        elif left < math.inf:  # A label that stays has nothing left to do
+            self.job = self.root.after(max(16, int((left - _FADE_OUT) * 1000)), self._tick)
 
     def close(self) -> None:
         if self.job:
