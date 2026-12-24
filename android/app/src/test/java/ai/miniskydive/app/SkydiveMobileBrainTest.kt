@@ -413,10 +413,11 @@ class SkydiveMobileBrainTest {
         assertFalse(VoiceInputController.isVoiceFiller("打开微信"))
         assertFalse(VoiceInputController.isVoiceFiller("你看到什么了"))
         assertFalse(VoiceInputController.isVoiceFiller("停下"))
-        assertFalse(VoiceInputController.isVoiceFiller("카카오톡 열어줘"))
-        assertFalse(VoiceInputController.isVoiceFiller("멈춰"))
         assertTrue(VoiceInputController.isVoiceFiller("음..."))
         assertTrue(VoiceInputController.isVoiceFiller("네."))
+        assertFalse(VoiceInputController.isVoiceFiller("멈춰"))
+        assertFalse(VoiceInputController.isVoiceFiller("크롬 열어줘"))
+        assertFalse(VoiceInputController.isVoiceFiller("카카오톡 열어줘"))
 
         val quietSamples = FloatArray(512) { 0.0005f } // ~ -66 dBFS
         val loudSamples = FloatArray(512) { 0.12f }    // ~ -18.4 dBFS
