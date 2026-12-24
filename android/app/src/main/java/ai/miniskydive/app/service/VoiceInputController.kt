@@ -285,10 +285,11 @@ class VoiceInputController(
     companion object {
         private val FILLER_WORDS = setOf(
             "嗯", "啊", "呃", "哦", "唉", "喂", "哈", "嗯哼", "好", "好的", "行", "是", "对", "嗯嗯",
-            "uh", "um", "hm", "hmm", "ah", "oh", "ok", "okay", "yeah", "yep", "yes", "no", "hi"
+            "uh", "um", "hm", "hmm", "ah", "oh", "ok", "okay", "yeah", "yep", "yes", "no", "hi",
+            "음", "어", "아", "오", "흠", "네", "예", "응", "그래"
         )
         private val PUNCT_STRIP = Regex("[\\s。，！？,.!?…~～、\"'“”‘’()（）\\[\\]【】]+")
-        private val CJK_OR_LATIN = Regex("[A-Za-z0-9\\u4e00-\\u9fff]")
+        private val CJK_OR_LATIN = Regex("[A-Za-z0-9\\u4e00-\\u9fff\\uac00-\\ud7a3]")
 
         fun isVoiceFiller(text: String): Boolean {
             val cleaned = PUNCT_STRIP.replace(text.trim(), "")

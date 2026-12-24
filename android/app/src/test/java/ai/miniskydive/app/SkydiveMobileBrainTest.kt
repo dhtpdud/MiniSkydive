@@ -413,6 +413,10 @@ class SkydiveMobileBrainTest {
         assertFalse(VoiceInputController.isVoiceFiller("打开微信"))
         assertFalse(VoiceInputController.isVoiceFiller("你看到什么了"))
         assertFalse(VoiceInputController.isVoiceFiller("停下"))
+        assertFalse(VoiceInputController.isVoiceFiller("카카오톡 열어줘"))
+        assertFalse(VoiceInputController.isVoiceFiller("멈춰"))
+        assertTrue(VoiceInputController.isVoiceFiller("음..."))
+        assertTrue(VoiceInputController.isVoiceFiller("네."))
 
         val quietSamples = FloatArray(512) { 0.0005f } // ~ -66 dBFS
         val loudSamples = FloatArray(512) { 0.12f }    // ~ -18.4 dBFS
@@ -424,10 +428,18 @@ class SkydiveMobileBrainTest {
         assertTrue(ActionParser.matchInstantStop("别乱动"))
         assertTrue(ActionParser.matchInstantStop("结束"))
         assertFalse(ActionParser.matchInstantStop("停止音乐播放"))
+        assertTrue(ActionParser.matchInstantStop("멈춰!"))
+        assertTrue(ActionParser.matchInstantStop("그만 해"))
+        assertFalse(ActionParser.matchInstantStop("음악 멈춰줘"))
 
         assertTrue(ActionParser.matchInstantExit("退出"))
         assertTrue(ActionParser.matchInstantExit("关闭悬浮窗！"))
         assertTrue(ActionParser.matchInstantExit("exit"))
+        assertTrue(ActionParser.matchInstantExit("종료해 줘."))
+        assertTrue(ActionParser.matchInstantExit("캡슐 종료"))
+        assertFalse(ActionParser.matchInstantExit("카카오톡 종료해줘"))
+        assertFalse(ActionParser.matchInstantExit("작업 종료"))
+        assertTrue(ActionParser.matchInstantStop("작업 종료"))
         assertFalse(ActionParser.matchInstantExit("退出微信"))
         assertFalse(ActionParser.matchInstantExit("关闭广告弹窗"))
     }
