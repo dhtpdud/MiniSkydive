@@ -17,15 +17,22 @@ from windows import miniskydive_win, ui_glass, ui_i18n, ui_theme
 
 
 def test_i18n_key_parity_and_resolution() -> None:
-    en_keys = set(ui_i18n.STRINGS["en"].keys())
-    zh_keys = set(ui_i18n.STRINGS["zh-CN"].keys())
-    assert en_keys == zh_keys, f"i18n key mismatch: only_en={en_keys - zh_keys}, only_zh={zh_keys - en_keys}"
+    from string import Formatter
+
+    english = ui_i18n.STRINGS["en"]
+    for lang in ("zh-CN", "ko"):
+        table = ui_i18n.STRINGS[lang]
+        assert english.keys() == table.keys(), f"{lang}: {english.keys() ^ table.keys()}"
+        for key, text in table.items():  # tr() shows the raw template if a placeholder is misspelled
+            fields, expected = ({f[1] for f in Formatter().parse(s) if f[1]} for s in (text, english[key]))
+            assert fields == expected, f"{lang}: {key}"
 
     assert ui_i18n.resolve_language("en") == "en"
     assert ui_i18n.resolve_language("zh-CN") == "zh-CN"
     assert ui_i18n.resolve_language("zh") == "zh-CN"
     assert ui_i18n.resolve_language("unknown") == "en"
-    assert ui_i18n.resolve_language("auto") in ("en", "zh-CN")
+    assert ui_i18n.resolve_language("ko") == ui_i18n.resolve_language("ko-KR") == "ko"
+    assert ui_i18n.resolve_language("auto") in ("en", "ko", "zh-CN")
 
     assert ui_i18n.tr("en", "tab_general") == "General"
     assert ui_i18n.tr("zh-CN", "tab_general") == "通用"
@@ -33,6 +40,20 @@ def test_i18n_key_parity_and_resolution() -> None:
     assert ui_i18n.status_label_text("zh-CN", "Listening") == "监听中"
     assert ui_i18n.status_label_text("en", "working") == "ACTION"
     assert ui_i18n.status_label_text("zh-CN", "Reconnecting") == "重连中"
+    assert ui_i18n.status_label_text("ko", "Listening") == "듣는 중"
+
+
+@pytest.mark.parametrize(("lang_id", "loc", "expected"), [
+    (0x412, "ko_KR", "ko"), (0x804, "zh_CN", "zh-CN"), (0x409, "en_US", "en"), (0x411, None, "en")])
+def test_system_language_detection(monkeypatch, lang_id, loc, expected) -> None:
+    from types import SimpleNamespace
+
+    kernel32 = SimpleNamespace(GetUserDefaultUILanguage=lambda: lang_id)
+    monkeypatch.setattr(ui_i18n, "ctypes", SimpleNamespace(windll=SimpleNamespace(kernel32=kernel32)))
+    monkeypatch.setattr(ui_i18n, "locale", SimpleNamespace(getdefaultlocale=lambda: (loc, "UTF-8")))
+    for platform in ("win32", "linux"):
+        monkeypatch.setattr(ui_i18n, "sys", SimpleNamespace(platform=platform))
+        assert ui_i18n.resolve_language("auto") == expected
 
 
 def test_theme_palettes_and_supersampled_renderers() -> None:

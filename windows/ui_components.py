@@ -99,6 +99,8 @@ class RichWindowsUIMixin:
             face = "Cascadia Mono"
         elif self._lang() == "zh-CN":
             face = self._chinese_medium if self._clear_glass and not bold else self._chinese_face
+        elif self._lang() == "ko":
+            face = self._korean_face
         else:
             face = "Segoe UI Semibold" if bold else "Segoe UI"
             bold = False
@@ -311,6 +313,7 @@ class RichWindowsUIMixin:
         families = font.families(root)
         self._chinese_face = "Noto Sans SC" if "Noto Sans SC" in families else "Microsoft YaHei UI"
         self._chinese_medium = "Noto Sans SC Medium" if "Noto Sans SC Medium" in families else self._chinese_face
+        self._korean_face = "Noto Sans KR" if "Noto Sans KR" in families else "Malgun Gothic"
         self.p = self._palette()
         self._drawer_win = self._reply_win = self._settings_win = self._history_win = None
         self._active_drawer = self._caption_win = self._tip = self._tip_timer = None
@@ -1655,9 +1658,10 @@ class RichWindowsUIMixin:
     def _general_fields(self, body):
         sp, t = self._sp, self._t
         group = self._group(body, "grp_lang_theme")
-        self._segmented(self._row(group, "lbl_ui_lang", 43),
-                        [("auto", t("opt_auto")), ("en", "English"), ("zh-CN", "简体中文")],
-                        self.ui_language_pref, self.set_ui_language)
+        languages = {"auto": t("opt_auto"), "en": "English", "ko": "한국어", "zh-CN": "简体中文"}
+        self._combo(self._row(group, "lbl_ui_lang", 43), list(languages.values()),
+                    current=languages.get(self.ui_language_pref, languages["auto"]),
+                    on_pick=lambda i: self.set_ui_language(list(languages)[i]))
 
         self._segmented(self._row(group, "lbl_theme", 43),
                         [("auto", t("opt_auto")), ("light", t("opt_light")), ("dark", t("opt_dark")),

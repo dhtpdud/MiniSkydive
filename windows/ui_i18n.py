@@ -1,4 +1,4 @@
-"""Centralized English / Simplified Chinese localization for the MiniSkydive Windows client."""
+"""Centralized English / Simplified Chinese / Korean localization for the MiniSkydive Windows client."""
 from __future__ import annotations
 
 import ctypes
@@ -6,7 +6,7 @@ import locale
 import sys
 from typing import Any
 
-SUPPORTED_UI_LANGUAGES = ("auto", "en", "zh-CN")
+SUPPORTED_UI_LANGUAGES = ("auto", "en", "ko", "zh-CN")
 
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -333,23 +333,185 @@ STRINGS: dict[str, dict[str, str]] = {
         "age_min": "{n}m",
         "age_hour": "{n}h",
     },
+    "ko": {
+        # Status badges
+        "st_listening": "듣는 중",
+        "st_live": "연결됨",
+        "st_hearing": "인식 중",
+        "st_thinking": "생각 중",
+        "st_planning": "계획 중",
+        "st_working": "실행 중",
+        "st_action": "실행 중",
+        "st_search": "검색 중",
+        "st_tool": "도구",
+        "st_paused": "일시정지",
+        "st_idle": "대기 중",
+        "st_connecting": "연결 중",
+        "st_reconnecting": "재연결 중",
+        "st_offline": "오프라인",
+        # Floating bar
+        "bar_placeholder": "MiniSkydive에게 말하거나 입력하세요…",
+        "bar_placeholder_busy": "MiniSkydive에게 요청하기…",
+        "bar_placeholder_paused": "음성 일시정지됨. 명령을 입력하세요…",
+        "bar_placeholder_asleep": "“{word}”라고 부르거나 입력하세요…",
+        "btn_stop": "중지",
+        "tip_ink": "화면 표시 및 자막",
+        "tip_api": "API 주소, 모델 및 키",
+        "tip_activity": "최근 작업 및 종료",
+        "tip_settings": "설정",
+        "tip_mute": "마이크 끄기",
+        "tip_unmute": "마이크 켜기",
+        # Cards & drawers
+        "card_reply_kicker": "MiniSkydive",
+        "card_voice_kicker": "실시간 음성",
+        "btn_restart_admin": "관리자 권한으로 다시 시작",
+        "drawer_api_title": "API 및 모델",
+        "lbl_llm_url": "API 주소",
+        "lbl_model": "모델 ID",
+        "lbl_llm_key": "API 키",
+        "lbl_key_placeholder": "API 키 입력",
+        "lbl_asr_short": "음성 인식",
+        "asr_local": "기기 내 인식",
+        "asr_remote": "외부 API",
+        "btn_all_settings": "전체 설정…",
+        "btn_save_apply": "저장 후 적용",
+        "drawer_act_title": "최근 작업",
+        "drawer_act_active": "실행 중인 작업",
+        "btn_full_history": "전체 기록",
+        "btn_quit": "종료",
+        "act_empty": "말하거나 명령을 입력하면 첫 작업이 시작됩니다.",
+        "shortcut_foot": "Enter   전송       Ctrl + Space   음성       Esc   중지       Esc × 2   일시정지",
+        "lbl_virtual_cursor": "가상 AI 커서",
+        "lbl_bottom_caption": "답변 자막",
+        "btn_clear_ink": "표시 지우기",
+        # Settings window
+        "settings_title": "MiniSkydive 설정",
+        "tab_api": "API 및 모델",
+        "tab_general": "일반",
+        "tab_permissions": "권한",
+        "tab_shortcuts": "단축키",
+        "runtime_connected": "연결됨",
+        "runtime_offline": "오프라인",
+        "api_title": "API 및 모델",
+        "grp_llm": "비전 모델 및 실시간 API",
+        "ph_key_keep": "저장됨. 비워 두면 유지됩니다.",
+        "btn_clear": "삭제",
+        "grp_asr": "음성 인식",
+        "lbl_asr_engine": "인식 엔진",
+        "desc_asr_local": "이 PC에서 음성을 인식합니다. API 키가 필요 없습니다.",
+        "lbl_my_voice": "내 목소리만",
+        "desc_my_voice": "짧은 명령을 5번 말해 등록합니다. 음성 데이터는 이 PC에만 저장됩니다.",
+        "btn_enroll": "등록",
+        "btn_enroll_again": "다시 등록",
+        "enroll_preparing": "목소리 등록을 준비하는 중… (처음 한 번 약 27 MB를 다운로드합니다)",
+        "enroll_listening": "등록 {step}/{total}: “{word}, Chrome 열어 줘”처럼 짧은 명령을 말해 주세요.",
+        "enroll_saved": "목소리를 등록했습니다. 이제 다른 사람의 음성 명령은 무시합니다.",
+        "enroll_mismatch": "녹음된 목소리가 한 사람 같지 않습니다. 조용한 곳에서 다시 시도해 주세요.",
+        "enroll_failed": "목소리를 등록하지 못했습니다. 마이크와 네트워크를 확인한 뒤 다시 시도해 주세요.",
+        "enroll_deleted": "등록한 목소리를 삭제했습니다. 이제 누구의 음성 명령이든 받습니다.",
+        "lbl_asr_key": "음성 인식 키",
+        "saved_synced": "변경 사항을 적용했습니다",
+        "saved_local_offline": "이 PC에 저장했습니다. 다시 연결되면 동기화됩니다.",
+        "saved_bad_capture": "긴 변은 640–3840 px, 품질은 30–95%로 입력하세요.",
+        "uac_failed": "UAC 권한 상승이 취소되었거나 사용할 수 없습니다.",
+        "btn_close": "닫기",
+        "grp_lang_theme": "언어 및 화면 스타일",
+        "lbl_ui_lang": "표시 언어",
+        "opt_auto": "시스템 설정",
+        "lbl_theme": "화면 스타일",
+        "opt_dark": "어둡게",
+        "opt_light": "밝게",
+        "opt_glass": "투명 유리",
+        "grp_target": "기기 및 연결",
+        "lbl_target": "제어 대상",
+        "opt_windows": "Windows",
+        "opt_android": "Android (ADB)",
+        "btn_web_mirror": "웹 미러 열기",
+        "grp_capture": "화면 캡처",
+        "lbl_cap_edge": "긴 변",
+        "lbl_cap_quality": "JPEG 품질",
+        "grp_behavior": "동작",
+        "sw_cursor": "가상 AI 커서 표시",
+        "sw_caption": "짧은 답변과 음성 인식 내용을 자막으로 표시",
+        "perm_mic": "마이크",
+        "perm_mic_desc": "Windows에서 데스크톱 앱의 마이크 접근을 관리합니다.",
+        "perm_screen": "오버레이 캡처 방지",
+        "perm_screen_desc": "화면 캡처에 화면 표시와 AI 커서가 나오지 않게 합니다.",
+        "st_enabled": "켜짐",
+        "perm_uipi": "관리자 권한",
+        "perm_uipi_std": "관리자 권한으로 실행된 창을 제어하려면 관리자 권한으로 다시 시작하세요.",
+        "perm_uipi_elev": "MiniSkydive가 관리자 권한으로 실행 중입니다.",
+        "st_elevated": "관리자",
+        "btn_open_privacy": "설정 열기",
+        "btn_refresh": "상태 새로 고침",
+        "hk_voice": "음성 입력 일시정지 또는 다시 시작",
+        "hk_send": "명령 전송",
+        "hk_esc": "작업을 중지하고 화면 표시 지우기",
+        "hk_esc2": "음성 및 화면 캡처 일시정지",
+        # History window
+        "hist_title": "MiniSkydive 작업 기록",
+        "hist_count": "세션 작업 ({n})",
+        "btn_clear_done": "완료 항목 지우기",
+        "hist_empty_title": "아직 작업 기록이 없습니다",
+        "hist_empty_desc": "말하거나 명령을 입력하면 여기에서 진행 상황을 볼 수 있습니다.",
+        "btn_rerun": "다시 실행",
+        "badge_active": "진행 중",
+        "badge_done": "완료",
+        "badge_stopped": "중지됨",
+        "note_interrupted": "중단됨: 서버와의 연결이 끊어졌습니다.",
+        "card_warning": "알림",
+        "lbl_ws": "WebSocket 주소",
+        "lbl_asr_endpoint": "음성 인식 주소",
+        "lbl_asr_model": "음성 인식 모델",
+        "ph_model": "모델 ID 입력",
+        "applying": "적용 중…",
+        "lbl_preset": "제공업체",
+        "preset_custom": "직접 입력",
+        "lbl_effort": "추론 강도",
+        "effort_low": "낮음",
+        "effort_medium": "중간",
+        "effort_high": "높음",
+        "btn_models": "목록 불러오기",
+        "btn_test": "연결 테스트",
+        "btn_get_key": "키 발급",
+        "ph_key_local": "로컬 서버에는 필요 없습니다",
+        "probing_models": "모델을 불러오는 중…",
+        "probing_test": "테스트 중… 로컬 모델은 불러오는 데 시간이 걸릴 수 있습니다.",
+        "probe_failed": "실패: {e}",
+        "models_found": "모델 {n}개를 찾았습니다. 모델 ID 목록에서 선택하세요.",
+        "models_none": "서버에서 받은 모델이 없습니다.",
+        "need_model": "먼저 모델을 선택하세요.",
+        "test_ok": "{s}초 만에 연결했습니다. 이미지 입력이 작동합니다.",
+        "test_no_vision": "연결했지만 이 모델은 이미지를 읽지 못합니다. MiniSkydive에는 비전 모델이 필요합니다.",
+        "perm_group": "Windows 개인 정보 및 접근 권한",
+        "st_unknown": "확인되지 않음",
+        "hk_group_bar": "플로팅 바가 선택된 상태",
+        "hk_group_global": "세션 연결 중",
+        # Runtime notices
+        "msg_not_sent": "명령을 보내지 못했습니다. 다시 연결된 뒤 시도해 주세요.",
+        "msg_mic_unavailable": "마이크를 사용할 수 없습니다. Windows 개인 정보 설정에서 마이크 권한을 확인해 주세요.",
+        "msg_uipi_toast": "대상 창이 관리자 권한으로 실행 중입니다. 직접 조작하거나 설정의 권한 탭에서 ‘관리자 권한으로 다시 시작’을 누르세요.",
+        "age_now": "방금",
+        "age_min": "{n}분",
+        "age_hour": "{n}시간",
+    },
 }
 
 
 def detect_system_language() -> str:
-    """Return 'zh-CN' if OS UI locale looks Chinese, otherwise 'en'."""
+    """Return 'zh-CN' or 'ko' if the OS UI locale looks Chinese or Korean, otherwise 'en'."""
     if sys.platform == "win32":
         try:
             lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
-            if (int(lang_id) & 0x3FF) == 0x04:  # LANG_CHINESE
-                return "zh-CN"
-            return "en"
+            return {0x04: "zh-CN", 0x12: "ko"}.get(int(lang_id) & 0x3FF, "en")  # LANG_CHINESE, LANG_KOREAN
         except Exception:
             pass
     try:
-        loc = locale.getdefaultlocale()[0] or ""  # noqa: UP028
-        if loc.lower().startswith("zh"):
+        loc = (locale.getdefaultlocale()[0] or "").lower()  # noqa: UP028
+        if loc.startswith("zh"):
             return "zh-CN"
+        if loc.startswith("ko"):
+            return "ko"
     except Exception:
         pass
     return "en"
@@ -359,6 +521,8 @@ def resolve_language(pref: str | None) -> str:
     norm = str(pref or "").strip()
     if norm in ("zh", "zh-CN", "zh_CN", "zh-Hans"):
         return "zh-CN"
+    if norm in ("ko", "ko-KR", "ko_KR"):
+        return "ko"
     if norm == "en":
         return "en"
     if norm == "auto":
