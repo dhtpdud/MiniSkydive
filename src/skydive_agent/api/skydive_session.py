@@ -54,6 +54,14 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
     "你好", "你好帮", "你好帮我", "你好帮我把", "你好请", "你好请帮我",
     "帮我", "帮我把", "帮我看", "帮我看看", "请帮我", "请帮我把", "请问", "我说的是", "我说", "我想", "那个", "就是",
 }
+# Speech that resumes this soon after a voice command is the rest of the same sentence, spoken with a pause
+_CONTINUE_S = 2.0
+# Said on its own, this ends the previous command instead of continuing it
+_STOP_PHRASE_RE = re.compile(
+    r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}"
+    r"|(?:stop|cancel)(?: (?:it|that|this|now))?|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)\W*",
+    re.IGNORECASE,
+)
 _CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\uac00-\ud7a3]")
 
 
@@ -652,6 +660,11 @@ class SkydiveAppSession:
         )
         self.runtime.on_event(self._on_runtime_event)
         self.speaker = base_runtime.speaker  # shared, so a reconnect does not reload the model
+        # Last voice command, so speech that continues it extends it instead of replacing it
+        self._voice_goal: str = ""
+        self._voice_task_id: str | None = None
+        self._voice_ended_at: float = 0.0
+        self._speech_started_at: float = 0.0
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
         self._awake: bool = not cfg.voice.wake_enabled
@@ -1073,10 +1086,22 @@ class SkydiveAppSession:
         except Exception:
             pass
 
-    async def _start_task(self, text: str, *, source: str) -> None:
+    def _with_previous(self, text: str, started_at: float) -> str:
+        """`text` after the voice command it continues, or just `text` if it stands on its own."""
+        if (
+            not self._voice_goal
+            or started_at - self._voice_ended_at > _CONTINUE_S
+            or _STOP_PHRASE_RE.fullmatch(text)
+            or match_instant_clear(text)
+        ):
+            return text
+        return f"{self._voice_goal.rstrip('.。 ')} {text}"
+
+    async def _start_task(self, text: str, *, source: str, continues: str | None = None) -> str | None:
+        """Run `text` and return its task id. `continues` = id of the task whose request this is the longer form of."""
         goal = text.strip()
         if not goal:
-            return
+            return None
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1095,6 +1120,9 @@ class SkydiveAppSession:
                 pass
         if source != "voice":
             self._pending_asr_elapsed_ms = None
+            self._voice_goal = ""
+        # The same task goes on: take it out first, so it is not reported as superseded
+        notes = self._tasks.pop(continues, {}).get("notes", []) if continues else []
         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
         if not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
@@ -1122,15 +1150,19 @@ class SkydiveAppSession:
                 pass
         if self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
-            return
-        self._task_serial += 1
-        tid = str(self._task_serial)
+            return None
+        if continues:
+            tid = continues
+        else:
+            self._task_serial += 1
+            tid = str(self._task_serial)
         self._active_task_id = tid
-        rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        rec = {"task_id": tid, "title": goal, "state": "active", "notes": notes}
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        await self.runtime.submit_text(goal, source=source, wait=False, continued=continues is not None)
+        return tid
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1142,6 +1174,7 @@ class SkydiveAppSession:
         self._speech_cancel_gen += 1
         self._utterance_gen += 1
         self._cancel_partial_asr()
+        self._voice_goal = ""
         self._ptt_audio.clear()
         self.runtime.vad.reset()
         for task in self._asr_tasks | self._early_dispatch_tasks:
@@ -1191,7 +1224,10 @@ class SkydiveAppSession:
                             try:
                                 if cancel_gen != self._speech_cancel_gen:
                                     return
-                                res = await self.runtime.submit_partial_speech(p_text, wait=False)
+                                whole = self._with_previous(p_text, self._speech_started_at)
+                                res = await self.runtime.submit_partial_speech(
+                                    whole, wait=False, allow_instant_match=whole == p_text
+                                )
                                 if res.get("status") in ("early_acted", "early_started"):
                                     self._early_acted_count += 1
                                     print(
@@ -1217,6 +1253,7 @@ class SkydiveAppSession:
         """Transcribe and run one utterance. `live` = open microphone: wake word and enrolled voice apply."""
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
+        started_at, ended_at = self._speech_started_at, time.monotonic()
 
         async def _run() -> None:
             try:
@@ -1239,18 +1276,31 @@ class SkydiveAppSession:
                         self._awake = True
                         self._awake_until = time.monotonic() + voice_cfg.idle_timeout_s
                         transcript = heard[1]
+                        self._voice_goal = ""  # addressed anew
                         print("[WAKE] Wake word heard", flush=True)
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+                goal = self._with_previous(transcript, started_at) if live else transcript
                 if transcript and not _is_voice_filler(transcript):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
                         # A realtime provider did not hear this utterance (it was recognized here), so send it as text
-                        to_realtime = live and self._realtime_active()
-                        await self._start_task(transcript, source="text" if to_realtime else "voice")
+                        if live and self._realtime_active():
+                            await self._start_task(transcript, source="text")
+                            return
+                        if goal == transcript:
+                            self._voice_task_id = None
+                        else:
+                            print(f"[ASR] Continues the previous command -> {goal!r}", flush=True)
+                        # Nothing continues "stop": what follows it is a new command
+                        self._voice_goal = "" if _STOP_PHRASE_RE.fullmatch(goal) else goal
+                        self._voice_ended_at = ended_at
+                        self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
+                        if goal != transcript:
+                            self._voice_ended_at = ended_at  # "음..." between two parts of a sentence
                     self.runtime.set_soft_pause(False)
                     await self._settle_label()
             except Exception as exc:
@@ -1331,6 +1381,7 @@ class SkydiveAppSession:
                             self._enroll.put_nowait(ev.pcm)
                         continue
                     if ev.kind == "speech_start":
+                        self._speech_started_at = time.monotonic()
                         self._utterance_gen += 1
                         self._last_partial_text = ""
                         self._early_acted_count = 0

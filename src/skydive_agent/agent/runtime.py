@@ -602,7 +602,9 @@ class SkyDiveRuntime:
         *,
         source: str = "text",
         wait: bool = True,
+        continued: bool = False,
     ) -> dict[str, Any]:
+        """`continued`: `text` is the previous request plus what the user said next, not a separate request."""
         goal = text.strip()
         if not goal:
             raise ValueError("empty input text")
@@ -626,7 +628,7 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+        self._active_task = asyncio.create_task(self._run_goal(goal, source=source, continued=continued))
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -902,6 +904,7 @@ class SkyDiveRuntime:
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
         early_partial: bool = False,
+        continued: bool = False,
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
@@ -1077,10 +1080,15 @@ class SkyDiveRuntime:
                     )
                 elif step == 1:
                     attach_frame = initial_frame
+                    intro = (
+                        "The user went on speaking. Their whole request so far (do NOT repeat actions already executed for it)"
+                        if continued
+                        else "New user request"
+                    )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
-                        f"New user request ({source}): {goal}\n"
+                        f"{intro} ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
                         + _FAST_OUTPUT
