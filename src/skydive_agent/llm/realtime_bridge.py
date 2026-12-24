@@ -195,8 +195,9 @@ def build_realtime_system_prompt() -> str:
         "  circle CX CY R\n"
         '  label X Y "text" [size=N] [font="Font Name"] [weight=100..900] [color=NAME|#RRGGBB] [gradient=COLOR] '
         '[outline=COLOR] [shadow=on] [glow=COLOR] [bg=on|off|COLOR] [anchor=center] [rotate=DEG] '
-        '[anim=pop|slide|pulse|shake] [ttl=MS]  (text shown at that spot; size on the same grid, 1000 = screen height)\n'
-        "  clear\n"
+        '[anim=pop|slide|pulse|shake] [ttl=MS|forever]  (text shown at that spot; size on the same grid, 1000 = screen height; '
+        'forever only when the user wants it to stay)\n'
+        "  clear  (removes all on-screen text and drawings, forever ones too)\n"
         "  wait 400\n"
         '  done "brief summary"\n'
         "  noop\n"

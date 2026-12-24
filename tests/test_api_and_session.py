@@ -943,6 +943,22 @@ def test_session_streams_ink_without_mouse_or_ack(tmp_path, monkeypatch, has_fra
     assert clear["params"] == {}
 
 
+def test_a_new_request_spares_pinned_ink_but_clear_does_not(tmp_path):
+    rt = _runtime(tmp_path, 'label 500 500 "memo" ttl=forever\ndone "ok"', 'clear\ndone "ok"')
+    drawn = []
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+        ws.send_json({"type": "session.create", "data": {"mode": "dry-run"}})
+        for text in ("pin a memo", "take it down"):
+            ws.send_json({"type": "input.text.append", "data": {"text": text}})
+            while True:
+                event = ws.receive_json()
+                if event["type"] == "ink.draw":
+                    drawn.append((event["data"]["shape"], event["data"].get("ttl_ms"), event["data"]["params"].get("keep_pinned")))
+                if event["type"] == "task.updated" and event["data"]["state"] != "active":
+                    break
+    assert drawn == [("label", 0, None), ("clear", None, True), ("clear", None, None)]
+
+
 @pytest.mark.parametrize("footer", ['done "drawn"', "done", ""])
 def test_overlay_only_turn_finishes_without_reflection_or_recapture(tmp_path, footer):
     frames = Mock(return_value=ScreenFrame(jpeg_bytes=_jpeg(), width=800, height=500))
