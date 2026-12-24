@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -70,6 +71,19 @@ class _Spring:
         if abs(self.value - self.target) + abs(self.speed) * .04 < .002:
             self.value, self.speed = self.target, 0.
         return True
+
+
+_COMMAS = re.compile("[,，、]")
+
+
+def _voice_fields(voice):
+    """The brain's wake word settings as form text; `wake_enabled` is blank while they are unknown."""
+    on = voice.get("wake_enabled")
+    return {
+        "wake_enabled": "" if on is None else str(int(on)),
+        "wake_words": ", ".join(_COMMAS.sub(" ", w) for w in voice.get("wake_words") or []),
+        "wake_idle": f"{voice.get('idle_timeout_s', 30):g}",
+    }
 
 
 class RichWindowsUIMixin:
@@ -1110,7 +1124,7 @@ class RichWindowsUIMixin:
             "dialect": "deepseek", "url": "", "model": "", "effort": "low", "token": "",
             "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
-            "device_target": "windows",
+            "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
         f = self._form = {k: self.tk.StringVar(master=self.root, value=saved.get(k, v)
                           if k not in ("token", "asr_api_key") else "") for k, v in values.items()}
@@ -1143,6 +1157,7 @@ class RichWindowsUIMixin:
                     "asr_endpoint": asr.get("endpoint"), "asr_model": asr.get("model"),
                     "capture_max_edge": capture.get("max_edge"), "capture_jpeg_quality": capture.get("jpeg_quality"),
                     "device_target": "android" if device.get("configured_target") == "android" else "windows",
+                    **_voice_fields(cfg.get("voice") or {}),
                 }
             except (OSError, ValueError, AttributeError):
                 return
@@ -1183,6 +1198,8 @@ class RichWindowsUIMixin:
                                                      headers={"Content-Type": "application/json"})
                         with self._opener_ref.open(req, timeout=3) as resp:
                             resp.read()
+                if "voice" in payload:
+                    self._sync_runtime_config_from_backend()  # the hints name the wake word
                 ok = True
             except (OSError, ValueError):
                 ok = False
@@ -1263,8 +1280,13 @@ class RichWindowsUIMixin:
             return
         f = self._form
         record = {k: self._clean_ascii_fn(v.get()) for k, v in f.items()
-                  if k not in ("token", "asr_api_key") or v.get().strip()}
+                  if not k.startswith("wake_") and (k not in ("token", "asr_api_key") or v.get().strip())}
         if not quick:
+            words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
+            if f["wake_enabled"].get() == "1" and not words:
+                self._notice = "saved_no_wake_word"
+                self._refresh_form()
+                return
             try:
                 edge = int(f["capture_max_edge"].get())
                 quality = int(f["capture_jpeg_quality"].get())
@@ -1275,6 +1297,9 @@ class RichWindowsUIMixin:
                 self._refresh_form()
                 return
             record.update(capture_max_edge=edge, capture_jpeg_quality=quality)
+            if f["wake_enabled"].get():
+                record["voice"] = {"wake_enabled": f["wake_enabled"].get() == "1", "wake_words": words,
+                                   "idle_timeout_s": float(f["wake_idle"].get())}
             self.max_edge, self.jpeg_quality = edge, quality
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
@@ -1288,7 +1313,7 @@ class RichWindowsUIMixin:
             if record["token"]:
                 self._keys[origin] = record["token"]
             record["api_keys"] = self._keys
-        payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "token") if k in record}
+        payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "token", "voice") if k in record}
         payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
@@ -1302,6 +1327,7 @@ class RichWindowsUIMixin:
         self._refresh_form()
 
         def finished(ok):
+            self._redraw_rich_bar()
             if self._form is f:
                 self._reachable = ok
                 self._saving = False
@@ -1447,10 +1473,12 @@ class RichWindowsUIMixin:
             self._models, self._notice = [], ""
             self._refresh_form()
 
-        def select_effort(value):
-            f["effort"].set(value)
-            self._notice = ""
-            self._refresh_form()
+        def pick(key):
+            def apply(value):
+                f[key].set(value)
+                self._notice = ""
+                self._refresh_form()
+            return apply
 
         url = f["url"].get().strip().rstrip("/")
         preset = next((x for x in PRESETS if x.url == url), None)
@@ -1468,7 +1496,7 @@ class RichWindowsUIMixin:
         self._combo(row, self._models, variable=f["model"])
         if not realtime:
             row = titled(group, "lbl_effort")
-            self._segmented(row, [(e, t("effort_" + e)) for e in EFFORTS], f["effort"].get(), select_effort)
+            self._segmented(row, [(e, t("effort_" + e)) for e in EFFORTS], f["effort"].get(), pick("effort"))
         self._rule(group)
         row = self._frame(group)
         row.pack(fill="x", pady=sp(6))
@@ -1476,15 +1504,10 @@ class RichWindowsUIMixin:
         message, color = self._probe_message()
         self._label(row, message, 12, color=color, wraplength=sp(300), justify="left", anchor="w").pack(side="left")
 
-        def select_asr(value):
-            f["asr_mode"].set(value)
-            self._notice = ""
-            self._refresh_form()
-
         asr = parent if quick else self._group(parent, "grp_asr")
         row = self._row(asr, "lbl_asr_short" if quick else "lbl_asr_engine", 41)
         self._segmented(row, [("local", t("asr_local")), ("http", t("asr_remote"))],
-                        f["asr_mode"].get(), select_asr)
+                        f["asr_mode"].get(), pick("asr_mode"))
         if f["asr_mode"].get() == "local":
             self._label(asr, t("desc_asr_local"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
         else:
@@ -1493,6 +1516,18 @@ class RichWindowsUIMixin:
             field(asr, "lbl_asr_key", "asr_api_key", t("lbl_key_placeholder"))
         if quick:
             return
+        wake, idle = f["wake_enabled"].get(), f["wake_idle"].get()
+        if wake:  # blank until the brain or an earlier save told us
+            self._segmented(self._row(asr, "lbl_wake", 41), [("1", t("opt_on")), ("0", t("opt_off"))],
+                            wake, pick("wake_enabled"))
+            if wake == "1":
+                field(asr, "lbl_wake_words", "wake_words")
+            self._label(asr, t("desc_wake_on" if wake == "1" else "desc_wake_off"), 12, color="secondary",
+                        wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
+            if wake == "1":
+                self._segmented(self._row(asr, "lbl_wake_idle", 41),
+                                [(s, t("opt_seconds", n=s)) for s in sorted({"10", "30", "60", "180", idle}, key=float)],
+                                idle, pick("wake_idle"))
         row = self._row(asr, "lbl_my_voice", 42)
         if self.voice_enrolled:
             self._button(row, t("btn_clear"), lambda: self._enroll_voice("delete"), kind="danger").pack(side="right")
@@ -1631,6 +1666,8 @@ class RichWindowsUIMixin:
 
     def _draw_detail(self, detail):
         sp, t = self._sp, self._t
+        tab, canvas = getattr(detail, "shown", (None, None))
+        top = canvas.canvasy(0) if tab == self._settings_tab else 0
         for child in detail.winfo_children():
             child.destroy()
         if self._settings_tab == "api":
@@ -1646,6 +1683,13 @@ class RichWindowsUIMixin:
         else:
             self._shortcuts(body)
         self._frame(body, height=sp(10)).pack()
+        canvas = body.master
+        detail.shown = (self._settings_tab, canvas)
+        if top:  # redrawn after a click further down: stay there
+            detail.update_idletasks()
+            height = body.winfo_reqheight()
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))
+            canvas.yview_moveto(top / height)
 
     def _update_connection(self):
         status = self._connection

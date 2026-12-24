@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -81,6 +82,22 @@ def test_clients_are_told_the_wake_word_in_the_users_language(tmp_path, language
     rt = SkyDiveRuntime(cfg, llm=object(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="cfg"))
     words = TestClient(create_app(runtime=rt)).get("/v1/config").json()["voice"]["wake_words"]
     assert words[0] == shown and sorted(words) == sorted(cfg.voice.wake_words)
+
+
+def test_wake_settings_can_be_changed_and_bad_values_are_ignored(tmp_path):
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=object(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="cfg"))
+    client = TestClient(create_app(runtime=rt))
+
+    def post(**voice):
+        got = client.post("/v1/config", json={"voice": voice}).json()["voice"]
+        return got["wake_enabled"], got["wake_words"], got["idle_timeout_s"]
+
+    assert post(wake_enabled=True, wake_words=[" 자비스 ", "", "?!", 3], idle_timeout_s=60) == (True, ["자비스"], 60.0)
+    assert post(wake_enabled="no", wake_words=[" ,"], idle_timeout_s="soon") == (True, ["자비스"], 60.0)
+    assert post(wake_words="자비스", idle_timeout_s=0) == (True, ["자비스"], 5.0)
+    assert post(wake_enabled=False) == (False, ["자비스"], 5.0)
 
 
 class _WS:
@@ -170,6 +187,70 @@ def test_wakes_on_wake_word_keeps_listening_while_working_then_sleeps(tmp_path):
         assert started[2:] == ["메모장에 헤이 스카이라고 적어줘"]
 
     asyncio.run(run())
+
+
+def test_wake_settings_apply_to_the_running_session(tmp_path):
+    async def run():
+        session, started = _session(tmp_path)
+        voice = session.runtime.cfg.voice
+        await session.handle_json(json.dumps({"type": "live.start", "data": {}}))
+
+        async def configure(**values):
+            for key, value in values.items():
+                setattr(voice, key, value)
+            await session.notify_config_updated()
+
+        await configure(wake_words=["자비스"])  # still asleep, now waiting for the new word
+        await _say(session, "헤이 스카이, 크롬 열어줘")
+        assert started == [] and session.status_label == "Idle"
+
+        await configure(wake_enabled=False)
+        assert session.status_label == "Listening"
+        await _say(session, "크롬 열어줘")
+        assert started == ["크롬 열어줘"]
+        await session._close_active_tasks("done")
+        session._awake_until = 0.0
+        await session._sleep_if_idle()
+        assert session._awake  # never sleeps while no wake word is needed
+
+        await configure(wake_enabled=True)
+        await session._sleep_if_idle()
+        assert not session._awake and session.status_label == "Idle"
+
+        session.live_on = False
+        await session.set_label("Paused")
+        await configure(wake_enabled=False)
+        assert session.status_label == "Paused"
+
+    asyncio.run(run())
+
+
+def test_switching_the_wake_word_on_and_off_reaches_a_connected_client(tmp_path, monkeypatch):
+    cfg = AppConfig(vad=VADConfig(backend="energy"), voice=VoiceConfig(wake_enabled=False),
+                    agent=AgentConfig(dry_run=True))
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=object(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="ws"))
+    labels = []
+    set_label = SkydiveAppSession.set_label
+
+    async def recorded(self, label, detail=None):
+        labels.append(label)
+        await set_label(self, label, detail)
+
+    monkeypatch.setattr(SkydiveAppSession, "set_label", recorded)
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+
+        def expect(label):
+            deadline = time.monotonic() + 5
+            while labels[-1:] != [label] and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert labels[-1:] == [label]
+
+        ws.send_json({"type": "live.start", "data": {}})
+        expect("Listening")
+        for on in (True, False, True):
+            client.post("/v1/config", json={"voice": {"wake_enabled": on}})
+            expect("Idle" if on else "Listening")
 
 
 def test_a_sentence_spoken_with_pauses_is_one_command(tmp_path):

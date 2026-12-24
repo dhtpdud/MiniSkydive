@@ -274,10 +274,13 @@ def test_config_validation_and_secret_placeholders():
         "url": "https://api.openai.com/v1", "model": "m", "dialect": "openai", "effort": "high",
         "capture_jpeg_quality": "96", "capture_max_edge": "1280", "device_target": "windows",
         "asr_mode": "http", "asr_model": "speech", "asr_endpoint": "https://example.invalid",
-        "token": "", "asr_api_key": "",
+        "token": "", "asr_api_key": "", "wake_enabled": "1", "wake_words": " , ", "wake_idle": "30",
     }.items():
         client._form[key] = Mock()
         client._form[key].get.return_value = value
+    client._save_form()
+    assert client._notice == "saved_no_wake_word" and not client._save_settings_fn.called
+    client._form["wake_words"].get.return_value = "헤이 스카이, 자비스，hey sky,"
     client._save_form()
     assert client._notice == "saved_bad_capture"
     client._save_settings_fn.assert_not_called()
@@ -291,6 +294,15 @@ def test_config_validation_and_secret_placeholders():
     assert payload["asr"]["model"] == "speech" and target == "windows"
     assert payload["capture"] == {"max_edge": 1280, "jpeg_quality": 81}
     assert payload["effort"] == record["effort"] == "high"
+    assert payload["voice"] == record["voice"] == {
+        "wake_enabled": True, "wake_words": ["헤이 스카이", "자비스", "hey sky"], "idle_timeout_s": 30.0}
+    client._saving = False
+    client._form["wake_enabled"].get.return_value = ""  # the brain never told us: do not switch it off
+    client._save_form()
+    assert "voice" not in client._save_settings_fn.call_args.args[0]
+    client._saving = False
+    client._save_form(quick=True)  # the small drawer does not show these
+    assert not any(k.startswith("wake") or k == "voice" for k in client._save_settings_fn.call_args.args[0])
 
     # Switching servers with a blank key must not carry the old key along, and switching back restores it.
     client._saving = False
@@ -321,11 +333,13 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
 
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
     monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
-                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": ""})
+                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "",
+                                 "voice": {"wake_enabled": False}})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
+    assert posted[0][1]["voice"] == {"wake_enabled": False}
 
 def test_glass_rim_is_clipped_and_leaves_entry_surface_seamless():
     for appearance in ("light", "dark"):
