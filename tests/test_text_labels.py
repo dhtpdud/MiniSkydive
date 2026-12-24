@@ -40,6 +40,17 @@ def test_label_reads_every_style_and_survives_the_wire_line():
     assert parse_action_line(translate_command_to_skydive(cmd, frame, coord_space="pixel")[0]).args == FULL_ARGS
 
 
+def test_forever_travels_as_zero():
+    frame = ScreenFrame(jpeg_bytes=b"", width=1280, height=720)
+    for line in ('label 1 2 "안녕" size=30 ttl=forever', "pen 1 2 3 4 ttl=Infinite", "marker 1 2 3 4 color=gold ttl=inf",
+                 "circle 100 100 20 color=coral ttl=forever", "ellipse 100 100 40 20 0 color=coral ttl=permanent",
+                 '{"verb": "label", "x": 1, "y": 2, "text": "안녕", "ttl": "forever"}'):
+        cmd = parse_action_line(line)
+        assert cmd.verb in ("label", "pen", "marker"), line  # never a mouse drag
+        assert _ink_payload(cmd, frame, "pixel")["ttl_ms"] == 0, line
+        assert " ttl=0" in translate_command_to_skydive(cmd, frame, coord_space="pixel")[0], line
+
+
 def test_a_bad_style_never_costs_or_pollutes_the_text():
     plain = {"x": 1, "y": 2, "text": "안녕", "bg": True}
     for tail in ("size=huge", "size=nan", "anim=explode", "gradient=on", "italic=maybe", "fontsize=40", "bold=on", "color=blurple"):
@@ -106,6 +117,24 @@ def _client(**extra):
     return client
 
 
+class _Canvas:
+    def __init__(self):
+        self.items, self.last = [], 0
+
+    def _create(self, *_args, **_kwargs):
+        self.last += 1
+        self.items.append(self.last)
+        return self.last
+
+    create_line = create_text = create_rectangle = _create
+
+    def find_all(self):
+        return tuple(self.items)
+
+    def delete(self, cid):
+        self.items = [item for item in self.items if item != cid]
+
+
 def test_canvas_fallback_honors_color_background_and_size():
     client = _client()
     client._apply_ink({"shape": "label", "color": "navy", "params": {
@@ -120,8 +149,8 @@ def test_canvas_fallback_honors_color_background_and_size():
 
 def test_a_repeated_label_replaces_the_old_one(monkeypatch):
     class Layer:
-        def __init__(self, *_args, **_kwargs):
-            self.hwnd = 1
+        def __init__(self, *_args, ttl, **_kwargs):
+            self.hwnd, self.ttl = 1, ttl
 
         def close(self):
             self.hwnd = None
@@ -130,10 +159,11 @@ def test_a_repeated_label_replaces_the_old_one(monkeypatch):
     monkeypatch.setattr(miniskydive_win, "motion_enabled", lambda: True)
     monkeypatch.setattr(ui_text, "TextLayer", Layer)
     monkeypatch.setattr(ui_text, "render", lambda *_args: (Image.new("RGBA", (120, 40)), 10))
-    client = _client(_rich_ui=True, root=Mock(), _bar_xy=(300, 450), _bar_w=400, _bar_h=40)
+    client = _client(_rich_ui=True, root=Mock(), _bar_xy=(300, 450), _bar_w=400, _bar_h=40,
+                     canvas=_Canvas(), _clear_rich_caption=Mock(), _post_net=Mock())
 
-    def show(text, nx, ny):
-        client._apply_ink({"shape": "label", "params": {"text": text, "nx": nx, "ny": ny}})
+    def show(text, nx, ny, **data):
+        client._apply_ink({"shape": "label", "params": {"text": text, "nx": nx, "ny": ny}, **data})
         return [(layer.text, box[:2]) for layer, box in client._text_layers if layer.hwnd]
 
     assert show("3", .1, .1) == [("3", (100, 50))]
@@ -141,6 +171,49 @@ def test_a_repeated_label_replaces_the_old_one(monkeypatch):
     assert show("2", .11, .12) == [("2", (110, 60))]  # said again while the user was still speaking
     assert len(show("2", .6, .6)) == 2  # the same callout on something else stays
     assert len(show("other", .12, .12)) == 3  # different text moves aside
+
+    client.clear_ink()
+    assert show("memo", .1, .1, ttl_ms=0) == [("memo", (100, 50))]
+    shown = show("passing", .1, .1)
+    assert shown[0] == ("memo", (100, 50)) and len(shown) == 2  # passing text moves aside for text that stays
+    client._on_stop_clicked()
+    client._apply_ink({"shape": "clear", "params": {"keep_pinned": True}})  # what a new request sends
+    assert [layer.text for layer, _box in client._text_layers] == ["memo"]
+    assert show("new memo", .1, .1, ttl_ms=0) == [("new memo", (100, 50))]
+    client._apply_ink({"shape": "clear", "params": {}})
+    assert client._text_layers == []
+
+
+def test_drawings_stay_until_cleared_when_asked(monkeypatch):
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(miniskydive_win.time, "monotonic", clock)
+    client = _client(_post_net=Mock(), ui_queue=queue.Queue(), stop_flag=threading.Event(), root=Mock(),
+                     _caption_expiry=0.0, _cursor_expiry=0.0, _caption_win=None, _refresh_overlay_platform_mask=Mock())
+    canvas = client.canvas = _Canvas()
+
+    def draw(shape="pen", **data):
+        client._apply_ink({"shape": shape, "params": {"text": "t", "nx": .5, "ny": .5, "bg": False,
+                                                      "norm_points": [[0, 0], [1, 1]]}, **data})
+        return max(canvas.items)
+
+    def shown_at(seconds):
+        clock.return_value = 100.0 + seconds
+        client._ui_tick()
+        return set(canvas.items)
+
+    brief, minute, stays, text = draw(), draw(ttl_ms=60_000), draw(ttl_ms=0), draw("label", ttl_ms=0)
+    assert shown_at(19) == {brief, minute, stays, text}  # strokes drawn together fade together ...
+    assert shown_at(21) == {minute, stays, text}  # ... but the lasting ones do not hold them on screen
+    assert shown_at(61) == {stays, text} == shown_at(1e6)
+
+    draw()
+    client._on_stop_clicked()
+    assert set(canvas.items) == {stays, text}
+    draw()
+    client._apply_ink({"shape": "clear", "params": {"keep_pinned": True}})
+    assert set(canvas.items) == {stays, text}
+    client._apply_ink({"shape": "clear", "params": {}})
+    assert not canvas.items and not client._ink_items
 
 
 def test_a_broken_drawing_does_not_stop_the_ui_loop(capsys):

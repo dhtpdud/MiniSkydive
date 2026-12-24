@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -104,7 +104,7 @@ def _client(monkeypatch, layer):
     monkeypatch.setattr(miniskydive_win, "motion_enabled", lambda: True)
     monkeypatch.setattr(ui_text, "TextLayer", layer)
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
-    client._rich_ui, client.screen_w, client.screen_h, client.root, client.canvas = True, *AREA, Mock(), Mock()
+    client._rich_ui, client.screen_w, client.screen_h, client.root, client.canvas = True, *AREA, Mock(), MagicMock()
     client._ink_items, client._ink_layers, client._text_layers = [], [], []
     client._caption_ids, client._cursor_item_ids, client._clear_rich_caption = [], [], Mock()
     return client
@@ -125,14 +125,19 @@ def test_a_picture_stays_together_until_cleared(monkeypatch):
             self.hwnd = None
 
     client = _client(monkeypatch, Layer)
-    client._apply_ink(_stroke("oil", 5_000, opacity=.4))
+    client._apply_ink(_stroke("oil", 30_000, opacity=.4))
+    client._apply_ink(_stroke("pen", 5_000))
+    client._apply_ink(_stroke("neon", 0))  # ttl=forever
     client._apply_ink(_stroke("pencil", 60_000))
-    first, second = client._ink_layers
+    first, brief, stays, second = client._ink_layers
     assert first.opacity == .4 and first.ttl == pytest.approx(60, abs=1) and second.ttl == pytest.approx(60, abs=1)
     assert first.below is second.below is client.root.glass_surface.hwnd  # the bar stays in front
+    assert brief.ttl == pytest.approx(20, abs=1) and stays.ttl == math.inf  # neither held by the picture nor cut short
     client.canvas.create_line.assert_not_called()
+    client.clear_ink(keep_pinned=True)
+    assert client._ink_layers == [stays] and stays.hwnd and first.hwnd is None
     client.clear_ink()
-    assert not client._ink_layers and first.hwnd is second.hwnd is None
+    assert not client._ink_layers and stays.hwnd is second.hwnd is None
 
 
 def test_a_stroke_falls_back_to_the_canvas(monkeypatch):

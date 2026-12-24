@@ -1134,7 +1134,7 @@ class SkydiveAppSession:
         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
-            await self.emit("ink.draw", shape="clear", params={})
+            await self.emit("ink.draw", shape="clear", params={"keep_pinned": True})
         self._utterance_emitted_ink = False
         # Only wait for App ScreenCaptureKit frame on non-macOS or dry-run; on macOS live drive,
         # local capture_macos_screen grabs the Retina screen in ~70ms without a 1.5s stall!

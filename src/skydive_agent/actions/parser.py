@@ -49,6 +49,7 @@ _OVERLAY_OPTIONS = {
     "caption": {"ttl"},
     "clear": set(),
 }
+_FOREVER = {"forever", "infinite", "infinity", "inf", "permanent", "always"}  # travels as ttl=0
 _INK_COLORS = {
     "coral", "amber", "sky", "mint", "violet", "white", "ink",
     "red", "crimson", "maroon", "yellow", "blue", "green", "lime", "purple",
@@ -188,7 +189,7 @@ def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | N
             args[key] = width
         elif key == "ttl":
             raw_t = value.lower().removesuffix("ms")
-            ttl = int(round(float(raw_t)))
+            ttl = 0 if raw_t in _FOREVER else int(round(float(raw_t)))
             if ttl < 0:
                 return None
             args[key] = ttl
@@ -318,6 +319,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 if verb in INK_TOOLS:
                     args.setdefault("tool", verb)
                     verb = INK_TOOLS[verb]
+                if str(args.get("ttl")).lower() in _FOREVER:
+                    args["ttl"] = 0
                 if verb in ("label", "pen", "marker"):
                     styles = {k: text_style(k, args.pop(k)) for k in TEXT_STYLE_KEYS if k in args}
                     args.update({k: v for k, v in styles.items() if v is not None})
