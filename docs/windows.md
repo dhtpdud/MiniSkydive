@@ -2,6 +2,8 @@
 
 MiniSkydive runs natively on Windows 10 & Windows 11 (x64) with a lightweight native floating companion bar, a click-through full-screen ink, caption & **Virtual AI Cursor** overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, excluded from self-capture on Win10 2004+/Win11), Per-Monitor DPI Awareness v2, Win32 `SendInput` Unicode/CJK injection, full-duplex **OpenAI Realtime** & **Google Gemini Live** WebSocket streaming (Clash / v2rayN System Proxy compatible), and built-in local `SenseVoice-Small int8` streaming speech recognition.
 
+The agent can also place text anywhere on the screen, next to what it is about, instead of always answering above the bar. Ask for the look you want (“show it huge in the center, gold with a glow”): font, size, weight, italic/underline/strike, letter spacing, alignment, rotation, opacity, color or gradient, outline, shadow, glow, background plate, entry animation, and how long it stays.
+
 ## Option 1 · Standalone Installer (`.exe`)
 
 1. Download [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) (or portable [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)) from [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest).

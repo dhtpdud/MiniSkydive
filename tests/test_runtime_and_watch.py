@@ -1179,7 +1179,8 @@ def test_design2_nested_proactive_watches_system2_cleans_only_resolved_inner_tas
                     # After inner cleanup, outer watch A is explicitly preserved!
                     assert "下载完成时叫我" in last_txt
                     assert "红色报错弹窗" not in last_txt
-                    yield 'say "下载已经全部完成了！"\ndone "alerted_download"\n'
+                    # An alert placed on the screen counts as delivered, exactly like `say`
+                    yield 'label 400 250 "下载已经全部完成了！" anchor=center size=60\ndone "alerted_download"\n'
             else:
                 yield "noop\n"
 

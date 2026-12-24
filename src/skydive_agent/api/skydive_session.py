@@ -36,7 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import match_instant_clear, match_instant_partial_prep
+from ..actions.parser import TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -84,6 +84,9 @@ def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     x_new = np.linspace(0.0, 1.0, num=n_dst, endpoint=False)
     out = np.interp(x_new, x_old, samples)
     return np.clip(np.round(out), -32768, 32767).astype(np.int16).tobytes()
+
+
+_LABEL_LENGTHS = {"size": True, "wrap": False, "spacing": True}  # True: measured along the screen height
 
 
 def _frame_size(frame: ScreenFrame | None) -> tuple[int, int]:
@@ -139,6 +142,11 @@ def _ink_payload(
             ny=norm(y, src_h),
             bg=args.get("bg", True),
         )
+        # Lengths travel as fractions of the screen (like `nx`/`ny`), so text keeps its size on any display.
+        params.update({k: args[k] for k in TEXT_STYLE_KEYS if k in args and k not in _LABEL_LENGTHS})
+        for key, vertical in _LABEL_LENGTHS.items():
+            if key in args:
+                params[f"n{key}"] = args[key] / ((src_h if vertical else src_w) if coord_space == "pixel" else 1000.0)
     else:
         params["points"] = [[_scaled_px(x, w, src_w), _scaled_px(y, h, src_h)] for x, y in args["points"]]
         params["norm_points"] = [[norm(x, src_w), norm(y, src_h)] for x, y in args["points"]]
@@ -187,7 +195,18 @@ def translate_command_to_skydive(
         if "width" in args:
             parts.append(f"width={args['width']:g}")
         if verb == "label":
-            parts.append("bg=on" if args.get("bg", True) else "bg=off")
+            parts.append(f"bg={args.get('bg_color') or ('on' if args.get('bg', True) else 'off')}")
+            for key in TEXT_STYLE_KEYS:
+                if key == "bg_color" or key not in args:
+                    continue
+                value = args[key]
+                if key in _LABEL_LENGTHS:
+                    size, src = (h, src_h) if _LABEL_LENGTHS[key] else (w, src_w)
+                    value = value * size / (src if coord_space == "pixel" else 1000.0)
+                if isinstance(value, bool):
+                    value = "on" if value else "off"
+                parts.append(f'{key}="{value}"' if key == "font" else
+                             f"{key}={value:g}" if isinstance(value, (int, float)) else f"{key}={value}")
         if "ttl" in args:
             parts.append(f"ttl={args['ttl']}")
         return " ".join(parts), None
@@ -339,7 +358,7 @@ class _SkydiveWireExecutor:
             use_frame = self._session.latest_app_frame or frame
             payload = _ink_payload(cmd, use_frame, self._session.runtime.cfg.agent.coord_space, model_frame=frame)
             await self._session.emit("ink.draw", **payload)
-            if verb == "caption":
+            if verb in ("caption", "label"):
                 self._session.append_task_note(cmd.args["text"])
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
