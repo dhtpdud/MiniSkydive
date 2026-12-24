@@ -1,6 +1,8 @@
 """Tests for redesigned Windows UI i18n, theme renderers, settings persistence, and task history."""
 from __future__ import annotations
 
+import io
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -212,8 +214,11 @@ def test_config_validation_and_secret_placeholders():
     client._post_config = Mock()
     client._clean_ascii_fn = miniskydive_win._clean_ascii_field
     client._has_secret = {"token": True, "asr_api_key": True}
+    client._keys = {"https://api.openai.com:443": "sk-openai"}
+    client._key_origin = "https://api.openai.com:443"
     client._form = {}
     for key, value in {
+        "url": "https://api.openai.com/v1", "model": "m", "dialect": "openai", "effort": "high",
         "capture_jpeg_quality": "96", "capture_max_edge": "1280", "device_target": "windows",
         "asr_mode": "http", "asr_model": "speech", "asr_endpoint": "https://example.invalid",
         "token": "", "asr_api_key": "",
@@ -232,6 +237,42 @@ def test_config_validation_and_secret_placeholders():
     assert "token" not in payload and "api_key" not in payload["asr"]
     assert payload["asr"]["model"] == "speech" and target == "windows"
     assert payload["capture"] == {"max_edge": 1280, "jpeg_quality": 81}
+    assert payload["effort"] == record["effort"] == "high"
+
+    # Switching servers with a blank key must not carry the old key along, and switching back restores it.
+    client._saving = False
+    client._form["url"].get.return_value = "http://127.0.0.1:11434/v1"
+    assert not client._token_saved()
+    client._save_form()
+    assert client._post_config.call_args.args[0]["token"] == ""
+    assert client._save_settings_fn.call_args.args[0]["api_keys"] == {"https://api.openai.com:443": "sk-openai"}
+    client._saving = False
+    client._form["model"].get.return_value = ""
+    client._post_config.reset_mock()
+    client._save_form()  # the brain would silently keep the previous provider's model
+    assert client._notice == "need_model" and not client._post_config.called
+    client._form["dialect"].get.return_value = "openai_realtime"  # realtime has a default model
+    client._form["url"].get.return_value = "wss://api.openai.com/v1/realtime"
+    assert client._token_saved() and client._llm_draft()["token"] == "sk-openai"
+    client._save_form()
+    assert client._post_config.call_args.args[0]["token"] == "sk-openai"
+
+
+def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
+    posted = []
+
+    class Opener:
+        def open(self, req, timeout):
+            posted.append((req.full_url, json.loads(req.data)))
+            return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
+    monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
+                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": ""})
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.ws_url = "ws://127.0.0.1:8790/v1/session"
+    client._hydrate_saved_settings_to_backend()
+    assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
 
 def test_glass_rim_is_clipped_and_leaves_entry_surface_seamless():
     for appearance in ("light", "dark"):

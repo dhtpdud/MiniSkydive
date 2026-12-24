@@ -129,7 +129,7 @@ Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API
 
 | Method | How to Configure |
 | :--- | :--- |
-| **Desktop App UI (`macOS` / `Windows` / `Linux`)** | Click **`⚙`** on the Floating Bar (or **Settings → API &amp; Model** on macOS) → select **HTTP VLM**, **OpenAI Realtime**, or **Gemini Live**, toggle **Virtual AI Cursor**, enter **URL**, **Model**, and **API Token** → **Save &amp; Apply** (hot-switches live without restart) |
+| **Desktop App UI (`macOS` / `Windows` / `Linux`)** | Click **`⚙`** on the Floating Bar (or **Settings → API &amp; Model** on macOS) → select the **Provider** (Windows) or **HTTP VLM**, **OpenAI Realtime**, or **Gemini Live** (macOS / Linux), toggle **Virtual AI Cursor**, enter **URL**, **Model**, and **API Token** → **Save &amp; Apply** (hot-switches live without restart) |
 | **Local `.env.local`** | `cp .env.example .env.local` and set `SKYDIVE_API_BASE_URL`, `SKYDIVE_MODEL`, `SKYDIVE_API_TOKEN` *(git-ignored)* |
 | **Project [`config.toml`](config.toml)** | Edit `dialect` (`deepseek` / `openai_realtime` / `gemini_live`), `base_url`, `model`, and `virtual_cursor` under `[llm]` and `[agent]` |
 | **Runtime HTTP API** | Live-switch without restarting via `GET` / `POST http://127.0.0.1:8790/v1/config` |
@@ -163,6 +163,9 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
+> - **Provider presets (Windows)**: Pick OpenAI, Gemini, Claude, OpenRouter, Groq, DeepSeek, Mistral, or xAI, then load the model list, set the effort (`low` / `medium` / `high`), and run **Test connection** before saving. Keys are kept per server and never sent to another one. The same actions are available as `POST /v1/config/models` and `POST /v1/config/test`.
+> - **Local AI**: Choose Ollama, LM Studio, or vLLM / SGLang; no API key is needed. The model must accept images. MiniSkydive assumes a 128K context, so set `max_tokens` under `[context]` in `config.toml` to your server's context size, and raise that size if it is small (for example `OLLAMA_CONTEXT_LENGTH=32768` with `max_tokens = 32768`).
+> - **Other hosted OpenAI-compatible APIs**: Use `dialect: "openai"`, which omits the vLLM-only `chat_template_kwargs` and sends `reasoning_effort`. A Claude URL (`https://api.anthropic.com/v1`) uses Claude's own Messages API, where effort applies.
 > - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
 

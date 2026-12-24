@@ -7,10 +7,13 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 2. `reflect_low_thinking(messages)`:
    - Enables thinking at `low` effort (`enable_thinking=True`, `reasoning_effort="low"`).
    - Requests JSON output (`response_format={"type": "json_object"}`) to decide whether to continue and plan the next step.
+
+Payloads are built in chat-completions form; for api.anthropic.com they are rewritten to the native Messages API.
 """
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import time
@@ -35,6 +38,80 @@ def _ensure_loopback_no_proxy() -> None:
                 changed = True
         if changed:
             os.environ[key] = ",".join(items)
+
+
+# Optional request fields some servers refuse -> words that identify the field in their 400/422 body.
+_OPTIONAL_FIELDS = {
+    "chat_template_kwargs": ("chat_template_kwargs",),
+    "reasoning_effort": ("reasoning", "effort", "thinking"),
+    "response_format": ("response_format", "json"),
+    "temperature": ("temperature",),
+    "stream_options": ("stream_options",),
+    "max_tokens": ("max_completion_tokens",),
+}
+# Many hosted models always reason, and hidden reasoning counts against max_tokens.
+_HOSTED_REASONING_TOKENS = 2048
+# Claude's thinking cannot be turned off, and running out of tokens would leave a cut-off action.
+_CLAUDE_REASONING_TOKENS = 8192
+_CLAUDE_REFLECT_TOKENS = 16000
+
+
+def _claude_body(payload: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite a chat-completions payload as a Claude Messages request, the only Claude API that honors effort."""
+    system: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
+    for msg in payload["messages"]:
+        content = msg.get("content") or ""
+        blocks: list[dict[str, Any]] = []
+        for part in [{"type": "text", "text": content}] if isinstance(content, str) else content:
+            if part["type"] == "image_url":
+                head, _, data = part["image_url"]["url"].partition(";base64,")
+                source = {"type": "base64", "media_type": head.removeprefix("data:"), "data": data}
+                blocks.append({"type": "image", "source": source})
+            elif part["text"].strip():  # Claude rejects the whole request over one blank text block.
+                blocks.append({"type": "text", "text": part["text"]})
+        if msg["role"] == "system":
+            system += blocks
+        elif blocks:
+            messages.append({"role": msg["role"], "content": blocks})
+    body = {k: payload[k] for k in ("model", "max_tokens", "stream")}
+    body |= {"messages": messages, "cache_control": {"type": "ephemeral"}}
+    if system:
+        body["system"] = system
+    if "reasoning_effort" in payload:
+        body["output_config"] = {"effort": payload["reasoning_effort"]}
+    return body
+
+
+def _claude_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    """Claude's `input_tokens` leaves out cached tokens; `prompt_tokens` is the whole prompt."""
+    cached = usage.get("cache_read_input_tokens") or 0
+    return {
+        "prompt_tokens": (usage.get("input_tokens") or 0) + cached + (usage.get("cache_creation_input_tokens") or 0),
+        "completion_tokens": usage.get("output_tokens") or 0,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    }
+
+
+def _raise_if_refused(stop: dict[str, Any]) -> None:
+    # A refusal is an HTTP 200 that can cut the reply short; finishing normally would run a truncated action.
+    if stop.get("stop_reason") == "refusal":
+        raise RuntimeError(f"Claude declined this request ({(stop.get('stop_details') or {}).get('category')})")
+
+
+def _read_reply(data: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """(text, reasoning, usage) from a chat-completions or Claude Messages response body."""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    if data.get("type") == "message":
+        _raise_if_refused(data)
+        text = "".join(b["text"] for b in data.get("content") or [] if b.get("type") == "text")
+        return text.strip(), "", _claude_usage(usage)
+    choices = data.get("choices") or []
+    msg = choices[0].get("message") if choices else {}
+    if not isinstance(msg, dict):
+        return "", "", usage
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    return (msg.get("content") or "").strip(), reasoning.strip(), usage
 
 
 @dataclass
@@ -76,6 +153,8 @@ class UnifiedDualModeLLM:
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
+        # (base_url, model) -> optional fields that server refused; shared with child sessions.
+        self._refused: dict[tuple[str, str], set[str]] = {}
 
     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
@@ -83,6 +162,7 @@ class UnifiedDualModeLLM:
         child._dedup_checked = self._dedup_checked
         child._dedup_enabled = self._dedup_enabled
         child._fallback_active = self._fallback_active
+        child._refused = self._refused
         return child
 
     def _can_fallback(self) -> bool:
@@ -164,13 +244,21 @@ class UnifiedDualModeLLM:
         key = sanitize_api_token(self.cfg.api_key())
         return ("opencode.ai" in u) or key.startswith("oc_sk_")
 
+    def _is_claude(self) -> bool:
+        return "api.anthropic.com" in (self.cfg.base_url or "").lower()
+
     def _headers(self) -> dict[str, str]:
         safe_sid = sanitize_ascii_field(self.session_id) or "default"
         headers = {
             "Content-Type": "application/json",
             "X-SkyDive-Session-Id": safe_sid,
         }
-        if key := sanitize_api_token(self.cfg.api_key()):
+        key = sanitize_api_token(self.cfg.api_key())
+        if self._is_claude():
+            headers["anthropic-version"] = "2026-10-21"
+            if key:
+                headers["x-api-key"] = key
+        elif key:
             headers["Authorization"] = f"Bearer {key}"
         if self._is_opencode_endpoint():
             headers["x-opencode-session"] = safe_sid if safe_sid.startswith("ses_") else f"ses_{safe_sid}"
@@ -178,16 +266,27 @@ class UnifiedDualModeLLM:
 
     def _endpoint(self) -> str:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
-        return f"{base}/chat/completions"
+        return f"{base}/messages" if self._is_claude() else f"{base}/chat/completions"
+
+    def _body(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return _claude_body(payload) if self._is_claude() else payload
 
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
         if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
             return False
-        if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
+        if (
+            "api.openai.com" in u
+            or "generativelanguage.googleapis.com" in u
+            or self._is_claude()
+            or self._is_opencode_endpoint()
+        ):
             return False
         return True
+
+    def _reasoning_tokens(self) -> int:
+        return _CLAUDE_REASONING_TOKENS if self._is_claude() else _HOSTED_REASONING_TOKENS
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -203,6 +302,11 @@ class UnifiedDualModeLLM:
             if self.cfg.dialect.lower() == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
             payload["chat_template_kwargs"] = template_kwargs
+        else:
+            # Gemini 3 and current Claude models cannot turn reasoning off.
+            always_on = self._is_claude() or "generativelanguage.googleapis.com" in self.cfg.base_url
+            payload["reasoning_effort"] = "low" if always_on else "none"
+            payload["max_tokens"] += self._reasoning_tokens()
         return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -224,7 +328,49 @@ class UnifiedDualModeLLM:
             else:
                 payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
             payload["chat_template_kwargs"] = template_kwargs
+        else:
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+            if self._is_claude():
+                payload["max_tokens"] = max(payload["max_tokens"], _CLAUDE_REFLECT_TOKENS)
         return payload
+
+    def _adapt(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Drop or rename the optional fields this server already refused for this model."""
+        refused = self._refused.get((self.cfg.base_url, self.cfg.model), set())
+        if payload.get("reasoning_effort") == "none" and "reasoning_effort=none" in refused:
+            payload["reasoning_effort"] = "low"
+        if f"reasoning_effort={payload.get('reasoning_effort')}" in refused:
+            del payload["reasoning_effort"]
+        if "max_tokens" in refused and "max_tokens" in payload:
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+        for name in refused:
+            payload.pop(name, None)
+        return payload
+
+    def _learn_refusal(self, payload: dict[str, Any], error_body: str) -> bool:
+        """Remember which optional fields a 400/422 complained about. True means a retry will differ."""
+        text = error_body.lower()
+        hit = {
+            f"{name}={payload[name]}" if name == "reasoning_effort" else name
+            for name, words in _OPTIONAL_FIELDS.items()
+            if name in payload and any(w in text for w in words)
+        }
+        self._refused.setdefault((self.cfg.base_url, self.cfg.model), set()).update(hit)
+        return bool(hit)
+
+    async def _post_chat(self, payload: dict[str, Any]) -> httpx.Response:
+        # Nothing arrives until a hosted model finishes reasoning, which takes minutes at high effort.
+        read_s = self.cfg.timeout_s if self._supports_template_kwargs() else max(self.cfg.timeout_s, 240.0)
+        while True:
+            payload = self._adapt(payload)
+            resp = await self._client.post(
+                self._endpoint(),
+                headers=self._headers(),
+                json=self._body(payload),
+                timeout=httpx.Timeout(read_s, connect=10.0),
+            )
+            if resp.status_code not in (400, 422) or not self._learn_refusal(payload, resp.text):
+                return resp
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         await self._ensure_dedup_probe()
@@ -233,12 +379,16 @@ class UnifiedDualModeLLM:
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
-        for attempt in range(3):
+        # Bounded: 409 retries only first, fallback happens once, and each field is refused once.
+        for attempt in itertools.count():
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_fast_action_payload(wire_msgs)
+            payload = self._adapt(self.build_fast_action_payload(wire_msgs))
             yielded_any = False
+            claude_usage: dict[str, Any] = {}
             try:
-                async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
+                async with self._client.stream(
+                    "POST", self._endpoint(), headers=self._headers(), json=self._body(payload)
+                ) as resp:
                     if resp.status_code == 409 and attempt == 0:
                         raw_err = await resp.aread()
                         try:
@@ -252,8 +402,10 @@ class UnifiedDualModeLLM:
                         force_keys = None
                         continue
                     if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if resp.status_code in (400, 422) and self._learn_refusal(payload, body):
+                            continue
+                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body[:300]}")
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -268,13 +420,22 @@ class UnifiedDualModeLLM:
                         if ev.get("error") is not None:
                             # Normal stream completion would flush a potentially truncated action.
                             raise RuntimeError("Fast action LLM stream error")
-                        if isinstance(ev.get("usage"), dict):
-                            self.last_usage = ev["usage"]
-                        choices = ev.get("choices") or []
-                        if not choices:
+                        if ev.get("type") in ("message_start", "message_delta"):
+                            # The first event counts the prompt, the last one the output.
+                            counts = (ev.get("message") or ev).get("usage") or {}
+                            claude_usage |= {k: v for k, v in counts.items() if v is not None}
+                            self.last_usage = _claude_usage(claude_usage)
+                            _raise_if_refused(ev.get("delta") or {})
                             continue
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content")
+                        if ev.get("type") == "content_block_delta":
+                            content = ev["delta"].get("text")  # Thinking deltas carry no "text".
+                        else:
+                            if isinstance(ev.get("usage"), dict):
+                                self.last_usage = ev["usage"]
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            content = (choices[0].get("delta") or {}).get("content")
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -296,7 +457,7 @@ class UnifiedDualModeLLM:
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_low_reflect_payload(wire_msgs)
             try:
-                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+                resp = await self._post_chat(payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if self._activate_fallback(type(exc).__name__):
                     force_keys = None
@@ -320,13 +481,8 @@ class UnifiedDualModeLLM:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
             raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        content, reasoning, usage = _read_reply(resp.json())
         self.last_usage = usage
-        choices = data.get("choices") or []
-        msg = choices[0].get("message") if choices else {}
-        content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
-        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
         if not content:
             # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
             rescue_msgs = list(wire_msgs) + [
@@ -342,13 +498,11 @@ class UnifiedDualModeLLM:
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
+            rescue_payload["max_tokens"] = 512 if self._supports_template_kwargs() else self._reasoning_tokens()
             rescue_payload["response_format"] = {"type": "json_object"}
-            r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
+            r2 = await self._post_chat(rescue_payload)
             if r2.status_code < 400:
-                c2 = r2.json().get("choices") or []
-                m2 = c2[0].get("message") if c2 else {}
-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
+                content = _read_reply(r2.json())[0]
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
@@ -366,6 +520,8 @@ class UnifiedDualModeLLM:
         """
         import asyncio
 
+        if self._is_claude():
+            return 0.0  # Claude caches up to the last block sent, so a throwaway message warms nothing.
         await self._ensure_dedup_probe()
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
@@ -373,7 +529,7 @@ class UnifiedDualModeLLM:
         req_msgs, newly_sent = self._compress_images(req_msgs)
 
         async def _send(payload: dict[str, Any]) -> None:
-            resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            resp = await self._post_chat(payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"Prefill HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -392,6 +548,16 @@ class UnifiedDualModeLLM:
             await _send(fast_payload)
         self._uploaded_img_keys.update(newly_sent)
         return (time.perf_counter() - t0) * 1000.0
+
+    async def list_models(self) -> list[str]:
+        """Model ids from `/models`; raises with the server's own message on failure."""
+        base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+        params = {"limit": 1000} if self._is_claude() else None  # Claude pages the list, 20 by default.
+        resp = await self._client.get(f"{base}/models", headers=self._headers(), params=params, timeout=15.0)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Model list HTTP {resp.status_code}: {resp.text[:300]}")
+        items = resp.json().get("data") or []
+        return sorted({str(i["id"]).removeprefix("models/") for i in items if isinstance(i, dict) and i.get("id")})
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""

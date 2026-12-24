@@ -144,6 +144,35 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
     return final_url, headers
 
 
+def _ws_kwargs(ws_url: str, headers: dict[str, str]) -> dict[str, Any]:
+    import websockets
+
+    params = inspect.signature(websockets.connect).parameters
+    out: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
+    if "additional_headers" in params:
+        out["additional_headers"] = headers
+    elif "extra_headers" in params:
+        out["extra_headers"] = headers
+    if "proxy" in params:
+        out["proxy"] = resolve_ws_proxy(ws_url)
+    return out
+
+
+async def probe_realtime(cfg: LLMConfig, provider: str) -> None:
+    """Open one realtime session and raise unless the server accepts the key and the model."""
+    import websockets
+
+    ws_url, headers = build_realtime_endpoint(cfg, provider)
+    async with asyncio.timeout(15), websockets.connect(ws_url, **_ws_kwargs(ws_url, headers)) as ws:
+        if provider == "gemini_live":
+            model = sanitize_ascii_field(cfg.model).removeprefix("models/") or "gemini-2.0-flash-live-001"
+            await ws.send(json.dumps({"setup": {"model": f"models/{model}",
+                                                "generationConfig": {"responseModalities": ["TEXT"]}}}))
+        event = json.loads(await ws.recv())
+        if "setupComplete" not in event and event.get("type") != "session.created":
+            raise RuntimeError(json.dumps(event.get("error") or event, ensure_ascii=False))
+
+
 def build_realtime_system_prompt() -> str:
     return (
         "You are MiniSkydive, a real-time 7x24 desktop & mobile visual AI companion with direct GUI control.\n"
@@ -639,19 +668,11 @@ class RealtimeSessionBridge:
         import websockets
 
         self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
-        conn_params = inspect.signature(websockets.connect).parameters
         while not self._closed and self.active_provider() == provider and self._config_signature(provider) == expected_sig:
             cfg = self._get_cfg()
             ws_url, headers = build_realtime_endpoint(cfg, provider)
-            ws_kwargs: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
-            if "additional_headers" in conn_params:
-                ws_kwargs["additional_headers"] = headers
-            elif "extra_headers" in conn_params:
-                ws_kwargs["extra_headers"] = headers
-            if "proxy" in conn_params:
-                ws_kwargs["proxy"] = resolve_ws_proxy(ws_url)
             try:
-                async with websockets.connect(ws_url, **ws_kwargs) as ws:
+                async with websockets.connect(ws_url, **_ws_kwargs(ws_url, headers)) as ws:
                     self._ws = ws
                     if provider == "openai_realtime":
                         await self._ws_send(

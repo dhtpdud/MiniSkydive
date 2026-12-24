@@ -18,6 +18,7 @@ import os
 import re
 import signal
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 
 from starlette.applications import Starlette
@@ -30,8 +31,9 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig, sanitize_ascii_field
+from ..config import AppConfig, LLMConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -200,6 +202,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
+                    "effort": rt.cfg.llm.reflect_reasoning_effort,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 },
@@ -230,6 +233,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             ("token", "api_key"),
             ("api_key", "api_key"),
             ("dialect", "dialect"),
+            ("effort", "effort"),
         ):
             if dst_k not in llm_in and isinstance(body.get(src_k), str):
                 llm_in[dst_k] = body[src_k]
@@ -278,6 +282,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
+            if llm_in.get("effort") in EFFORTS:
+                r.cfg.llm.reflect_reasoning_effort = llm_in["effort"]
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
                 r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):
@@ -305,6 +311,35 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
+
+    async def _draft_llm(req: Request) -> LLMConfig:
+        """Unsaved form values. A saved key only ever goes to the server it was saved for."""
+        body = await req.json()
+        fields = {k: _clean_ascii_field(body[k]) for k in ("dialect", "url", "model", "effort", "token")
+                  if isinstance(body.get(k), str)}
+        cur = rt.cfg.llm
+        draft = replace(
+            cur,
+            dialect=fields.get("dialect") or cur.dialect,
+            base_url=(fields.get("url") or cur.base_url).rstrip("/"),
+            model=fields.get("model", cur.model),  # keep a blank: the live model may belong to another provider
+            reflect_reasoning_effort=(
+                fields["effort"] if fields.get("effort") in EFFORTS else cur.reflect_reasoning_effort
+            ),
+            fallback_base_url="",  # a dead server must not pass the test through the fallback
+            timeout_s=max(cur.timeout_s, 240.0),  # a local model may first have to load from disk
+        )
+        if fields.get("token"):
+            draft.api_key_value, draft.api_key_cleared = fields["token"], False
+        elif url_origin(draft.base_url) != url_origin(cur.base_url):
+            draft.api_key_value, draft.api_key_cleared = "", True
+        return draft
+
+    async def config_models(req: Request) -> JSONResponse:
+        return JSONResponse(await list_models(await _draft_llm(req)))
+
+    async def config_test(req: Request) -> JSONResponse:
+        return JSONResponse(await check_connection(await _draft_llm(req)))
 
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
@@ -602,6 +637,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/config/models", config_models, methods=["POST"]),
+            Route("/v1/config/test", config_test, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),
