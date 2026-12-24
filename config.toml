@@ -56,7 +56,20 @@ mode = "local"  # local | http | ws | auto | mock
 endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
-language = ""
+# "system" = Korean if this computer's language or region is Korean, otherwise detect it per utterance.
+# "" = always detect; or fix one: "ko", "en", "ja", "zh", "yue".
+language = "system"
+
+[voice]
+# The microphone is ignored until a wake word is said. Then it keeps listening, also while a task runs,
+# and goes back to waiting `idle_timeout_s` seconds after the last task ended.
+wake_enabled = true
+# Say "헤이 스카이" or "hey sky"; the app shows the one for your language. The other three are how speech
+# recognition writes the first when the soft "ㅎ" gets lost in noise; for another word, add the misspellings you see.
+wake_words = ["헤이 스카이", "페이 스카이", "케이 스카이", "에이 스카이", "hey sky"]
+idle_timeout_s = 30.0
+# Used after you enroll your voice (Windows: Settings > API & Model). Higher = stricter; scores are in the brain log.
+speaker_threshold = 0.5
 
 [agent]
 max_steps_per_task = 36

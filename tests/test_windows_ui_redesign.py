@@ -154,6 +154,36 @@ def test_rich_bar_keeps_stop_available_for_backend_phase():
     assert not client._status_visual(client.status_label)[2]
 
 
+def test_voice_enrollment_turns_the_mic_on_and_reports_every_state():
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.ui_language_pref = "en"
+    client.live_on, client.wake_word = False, "헤이 스카이"
+    client._toggle_mic, client._show_reply_card, client._refresh_form = Mock(), Mock(), Mock()
+    client._post_net = Mock(return_value=True)
+    client._enroll_voice("delete")
+    client._toggle_mic.assert_not_called()
+    client._enroll_voice("start")
+    client._toggle_mic.assert_called_once()
+    client._post_net.assert_called_with("json", {"type": "voice.enroll", "data": {"action": "start"}})
+
+    for state in (
+        {"status": "preparing"},
+        {"status": "listening", "step": 2, "total": 5},
+        {"status": "mismatch", "enrolled": False},
+        {"status": "failed", "enrolled": False},
+        {"status": "deleted", "enrolled": False},
+        {"status": "saved", "enrolled": True},
+    ):
+        client._on_enroll_state(state)
+        shown = client._show_reply_card.call_args.args[0]
+        assert not shown.startswith("enroll_") and "{" not in shown
+        if state["status"] == "listening":
+            assert "2/5" in shown and "헤이 스카이" in shown
+    assert client.voice_enrolled and client._refresh_form.call_count == 4
+
+
 def test_reconnect_ends_stale_tasks_and_keeps_sessions_apart():
     """A task active when the connection drops never gets its final task.updated (the new /v1/session
     starts empty and numbers its tasks from 1 again), so it must not keep the bar busy. The events go

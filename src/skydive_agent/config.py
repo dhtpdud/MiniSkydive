@@ -1,8 +1,10 @@
 """Typed configuration for skydive-agent (defaults -> TOML -> SKYDIVE_DS_* env overrides)."""
 from __future__ import annotations
 
+import ctypes
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -42,6 +44,27 @@ def _default_user_data_dir() -> Path:
         base = Path(local_appdata) if local_appdata else (Path.home() / "AppData" / "Local")
         return base / "MiniSkydive"
     return Path.home() / ".local" / "share" / "skydive-agent"
+
+
+def system_speech_language() -> str:
+    """ASR language for this computer's user: "ko" if its display language or region is Korean, else "" (detect).
+
+    Detection is as accurate as a fixed language for English, Japanese and Chinese, but mishears short Korean;
+    fixing "ko" for everyone would garble short English and Japanese instead.
+    """
+    if sys.platform == "win32":
+        k32 = ctypes.windll.kernel32
+        ids = (k32.GetUserDefaultUILanguage(), k32.GetUserDefaultLCID())
+        return "ko" if any(i & 0x3FF == 0x12 for i in ids) else ""  # LANG_KOREAN
+    if sys.platform == "darwin":  # apps started from Finder get no LANG
+        try:
+            cmd = ["defaults", "read", "-g", "AppleLanguages"]
+            tags = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    else:
+        tags = " ".join(os.environ.get(name, "") for name in ("LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG"))
+    return "ko" if re.search(r"\bko(?![a-z])", tags) else ""
 
 
 @dataclass
@@ -134,7 +157,7 @@ class ASRConfig:
     api_key_env: str = "SKYDIVE_ASR_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
-    language: str = ""
+    language: str = ""  # "" = detect per utterance; load_config turns "system" into system_speech_language()
     timeout_s: float = 15.0
 
     def api_key(self) -> str | None:
@@ -149,6 +172,19 @@ class ASRConfig:
                 if cleaned := sanitize_api_token(val):
                     return cleaned
         return None
+
+
+@dataclass
+class VoiceConfig:
+    wake_enabled: bool = False  # True = ignore the microphone until a wake word is said
+    # Clients show the first one in the user's language; the variants are what the ASR writes when the soft "h" is lost in noise
+    wake_words: list[str] = field(
+        default_factory=lambda: ["헤이 스카이", "페이 스카이", "케이 스카이", "에이 스카이", "hey sky"]
+    )
+    idle_timeout_s: float = 30.0  # Seconds without a running task before the wake word is needed again
+    # Only used once a voice is enrolled: cosine similarity an utterance needs to count as that person
+    speaker_threshold: float = 0.5
+    speaker_model_path: str = ""  # Empty = download to the user data dir at first enrollment
 
 
 @dataclass
@@ -192,6 +228,7 @@ class AppConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     vad: VADConfig = field(default_factory=VADConfig)
     asr: ASRConfig = field(default_factory=ASRConfig)
+    voice: VoiceConfig = field(default_factory=VoiceConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
 
 
@@ -235,9 +272,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         _load_local_env(p.parent / ".env.local")
         with p.open("rb") as fh:
             raw = tomllib.load(fh)
-        for sec in ("server", "llm", "context", "vad", "asr", "agent"):
+        for sec in ("server", "llm", "context", "vad", "asr", "voice", "agent"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])
+        if isinstance(cfg.voice.wake_words, str):
+            cfg.voice.wake_words = [cfg.voice.wake_words]
         # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or read-only DMG!
         runs_p = Path(cfg.context.runs_dir).expanduser()
         if not runs_p.is_absolute():
@@ -287,6 +326,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("SKYDIVE_DS_ASR_API_KEY")
     ):
         cfg.asr.api_key_value = v
+    if cfg.asr.language == "system":
+        cfg.asr.language = system_speech_language()
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):

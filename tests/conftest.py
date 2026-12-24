@@ -1,5 +1,9 @@
 import os
+import tempfile
 
 # Starlette's TestClient sends "Host: testserver". The local API guard (skydive_agent.api.security)
 # only accepts localhost / IP literals by default, so allow that test-only name here.
 os.environ.setdefault("SKYDIVE_ALLOWED_HOSTS", "testserver")
+
+# Never read (or overwrite) the voice profile the developer enrolled on this machine.
+os.environ["SKYDIVE_VOICE_PROFILE"] = os.path.join(tempfile.mkdtemp(), "voice_profile.npy")
