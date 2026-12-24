@@ -63,12 +63,7 @@ class OpenAICompatibleClient(
         val url = resolveChatCompletionsUrl(AppPreferences.sanitizeAsciiField(settings.llmBaseUrl))
         val cleanModel = AppPreferences.sanitizeAsciiField(settings.llmModel).ifBlank { "gpt-4o" }
         val cleanKey = AppPreferences.sanitizeAsciiField(settings.llmApiKey)
-        val payload = JSONObject()
-            .put("model", cleanModel)
-            .put("messages", messages)
-            .put("stream", true)
-            .put("temperature", 0.1)
-            .put("max_tokens", 512)
+        val payload = buildPayload(cleanModel, messages, stream = true, maxTokens = 512)
 
         val reqBuilder = Request.Builder()
             .url(url)
@@ -132,12 +127,7 @@ class OpenAICompatibleClient(
         val url = resolveChatCompletionsUrl(AppPreferences.sanitizeAsciiField(settings.llmBaseUrl))
         val cleanModel = AppPreferences.sanitizeAsciiField(settings.llmModel).ifBlank { "gpt-4o" }
         val cleanKey = AppPreferences.sanitizeAsciiField(settings.llmApiKey)
-        val payload = JSONObject()
-            .put("model", cleanModel)
-            .put("messages", messages)
-            .put("stream", false)
-            .put("temperature", 0.1)
-            .put("max_tokens", 256)
+        val payload = buildPayload(cleanModel, messages, stream = false, maxTokens = 256)
 
         val reqBuilder = Request.Builder()
             .url(url)
@@ -214,6 +204,19 @@ class OpenAICompatibleClient(
             .writeTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        /** Claude 4.7+ rejects temperature < 1, and Claude 5+ spends max_tokens on thinking before it answers. */
+        fun buildPayload(model: String, messages: JSONArray, stream: Boolean, maxTokens: Int): JSONObject {
+            val payload = JSONObject()
+                .put("model", model)
+                .put("messages", messages)
+                .put("stream", stream)
+            return if (model.contains("claude", ignoreCase = true)) {
+                payload.put("max_tokens", 8192)
+            } else {
+                payload.put("temperature", 0.1).put("max_tokens", maxTokens)
+            }
+        }
 
         fun resolveChatCompletionsUrl(rawBase: String): String {
             val base = rawBase.trim().trimEnd('/')

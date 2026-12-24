@@ -165,6 +165,16 @@ class SkydiveMobileBrainTest {
             OpenAICompatibleClient.resolveChatCompletionsUrl("https://api.openai.com/v1/")
         )
 
+        for (claudeModel in listOf("claude-opus-5-6", "anthropic/Claude-Sonnet-5.6")) {
+            val claude = OpenAICompatibleClient.buildPayload(claudeModel, JSONArray(), stream = true, maxTokens = 512)
+            assertFalse(claude.has("temperature"))
+            assertEquals(8192, claude.getInt("max_tokens"))
+        }
+        val other = OpenAICompatibleClient.buildPayload("gpt-4o", JSONArray(), stream = false, maxTokens = 256)
+        assertEquals(0.1, other.getDouble("temperature"), 0.0)
+        assertEquals(256, other.getInt("max_tokens"))
+        assertFalse(other.getBoolean("stream"))
+
         val pcm = VoiceInputController.floatsToPcm16Le(floatArrayOf(0f, 0.5f, -0.5f, 1.0f))
         assertEquals(8, pcm.size)
         val wav = OpenAICompatibleClient.buildWavBytes(pcm, sampleRate = 16000, channels = 1)
