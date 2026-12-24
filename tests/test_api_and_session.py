@@ -1332,3 +1332,17 @@ def test_watch_metadata_resolves_its_frame_not_the_latest_frame(tmp_path):
         assert session._maybe_trigger_screen_watch.await_count == 1
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("text", "is_filler"),
+    [
+        ("멈춰", False), ("계속해", False), ("크롬 열어줘", False), ("유튜브에서 음악 틀어줘", False),
+        ("음", True), ("네.", True), ("어...", True), ("ok", True), ("嗯", True),
+        ("♪♪", True), ("ㅋㅋ", True), ("नमस्ते", True), ("สวัสดี", True),
+    ],
+)
+def test_voice_filler_keeps_short_korean_commands(text: str, is_filler: bool) -> None:
+    from skydive_agent.api.skydive_session import _is_voice_filler
+
+    assert _is_voice_filler(text) is is_filler
