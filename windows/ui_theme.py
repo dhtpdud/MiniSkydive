@@ -390,11 +390,12 @@ def render_icon(name: str, size: int, color_hex: str, *, bg_hex: str | None = No
         for i, h in enumerate((.26, .58, .84, .46, .24)):
             x = .14 + .18 * i
             d.rounded_rectangle([p(x - .05, .5 - h / 2), p(x + .05, .5 + h / 2)], ss * .05, fill=col)
-    elif name == "mic_off":
+    elif name in ("mic", "mic_off"):
         d.rounded_rectangle([ss * 0.37, ss * 0.16, ss * 0.63, ss * 0.56], radius=int(ss * 0.13), outline=col, width=lw)
         d.arc([ss * 0.24, ss * 0.32, ss * 0.76, ss * 0.70], start=0, end=180, fill=col, width=lw)
         d.line([p(0.50, 0.70), p(0.50, 0.85)], fill=col, width=lw)
-        d.line([p(0.20, 0.20), p(0.82, 0.82)], fill=col, width=max(2, int(lw * 1.1)))
+        if name == "mic_off":
+            d.line([p(0.20, 0.20), p(0.82, 0.82)], fill=col, width=max(2, int(lw * 1.1)))
     elif name == "shield":
         d.polygon([p(0.50, 0.14), p(0.82, 0.26), p(0.78, 0.58), p(0.50, 0.86), p(0.22, 0.58), p(0.18, 0.26)], outline=col, width=lw)
     elif name == "keyboard":

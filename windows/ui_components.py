@@ -323,16 +323,21 @@ class RichWindowsUIMixin:
         left, top, right, bottom = self._area
         self._bar_w, self._bar_h = min(sp(560), right - left - sp(16)), sp(52)
         self._bar_xy = ((right + left - self._bar_w) // 2, bottom - self._bar_h - sp(24))
+        # Folded, only the status pill shows. The window stays _bar_w wide and is clear past _shown_w.
+        self._dock_x, self._shown_w, self._unfold = self._bar_xy[0], 0, _Spring()
+        self._focus_seen = 0.
         root.configure(bg=KEY_COLOR)
+        root.geometry(f"{self._bar_w}x{self._bar_h}+{self._bar_xy[0]}+{self._bar_xy[1]}")
         if sys.platform == "win32":
             root.wm_attributes("-transparentcolor", KEY_COLOR)
-        root.geometry(f"{self._bar_w}x{self._bar_h}+{self._bar_xy[0]}+{self._bar_xy[1]}")
         ui_glass.attach(root, self._bar_h / 2, sp(24), self._bar_opacity,
                         fill=self.p["bar_bg"], clear=self._clear_glass)
         self.bar_canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=KEY_COLOR)
         self.bar_canvas.pack(fill="both", expand=True)
         self.bar_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.bar_canvas.bind("<B1-Motion>", self._on_drag_move)
+        self.bar_canvas.bind("<ButtonRelease-1>", lambda _e: self._set_unfolded(True)
+                             if not (self._dragging or self._unfold.target) else None)
         self._draft = tk.StringVar(master=root)
         self.entry = tk.Entry(root, textvariable=self._draft, relief="flat", highlightthickness=0,
                               bd=0, font=self._font(15))
@@ -368,17 +373,65 @@ class RichWindowsUIMixin:
             label.bind("<FocusIn>", lambda _e: self._aim_tools())
             label.bind("<FocusOut>", lambda _e: self._aim_tools())
             self._tools[name] = (label, icon)
-        self._action = self._label(root, size=12, color="#FFFFFF", bold=True, compound="center")
-        _bind_click(self._action, lambda: self._rich_submit_entry() if self._draft.get().strip()
-                    else self._on_stop_clicked())
-        self._mic = tk.Canvas(root, highlightthickness=0, bd=0)
-        _bind_click(self._mic, self._toggle_mic)
-        self._mic.bind("<ButtonPress-1>", self._on_drag_start)
-        self._mic.bind("<B1-Motion>", self._on_drag_move)
-        self._mic.bind("<ButtonRelease-1>", lambda e: self._toggle_mic() if not self._dragging else None)
-        self._mic.bind("<FocusIn>", lambda _e: self._redraw_rich_bar())
-        self._mic.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
+        self._send = self._label(root)
+        _bind_click(self._send, self._rich_submit_entry)
+        self._pill = tk.Canvas(root, highlightthickness=0, bd=0)
+        _bind_click(self._pill, self._press_pill)
+        self._pill.bind("<ButtonPress-1>", self._on_drag_start)
+        self._pill.bind("<B1-Motion>", self._on_drag_move)
+        self._pill.bind("<ButtonRelease-1>", lambda e: self._press_pill() if not self._dragging else None)
+        self._mic = self._label(root)
+        _bind_click(self._mic, self._press_mic)
+        self._hovered = None
+        for widget in (self._pill, self._mic):
+            widget.bind("<Enter>", lambda _e, w=widget: self._hover_control(w))
+            widget.bind("<Leave>", lambda _e: self._hover_control(None))
+            widget.bind("<FocusIn>", lambda _e: self._redraw_rich_bar())
+            widget.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
         self._redraw_rich_bar()
+
+    def _press_pill(self):
+        if self.task_active:
+            self._on_stop_clicked()
+        else:
+            # Compare the settled value, so a double click on the folded pill does not fold it again.
+            self._set_unfolded(self._unfold.value != 1 or bool(self._active_drawer))
+
+    def _press_mic(self):
+        self._show_tip(None)  # its text describes the state before the click
+        self._toggle_mic()
+
+    def _hover_control(self, widget):
+        self._hovered = widget
+        self._show_tip(self._mic if widget == self._mic else None, "tip_mute" if self.live_on else "tip_unmute")
+        self._redraw_rich_bar()
+
+    def _set_unfolded(self, on):
+        self._unfold.target = float(on)
+        self._focus_seen = time.monotonic()
+        if on:
+            self.root.focus_force()  # not the entry, which would hide the hint
+        else:
+            self.root.focus_set()  # the entry is out of sight, so it must not collect keystrokes
+        self._redraw_rich_bar()
+
+    def _fold_when_left(self):
+        """Fold after a click elsewhere, ignoring the blink while focus moves between our windows."""
+        now = time.monotonic()
+        if self.root.tk.call("focus"):  # focus_get() raises KeyError on an open ttk.Combobox list
+            self._focus_seen = now
+        elif self._unfold.target and not self._active_drawer and now - self._focus_seen > .15:
+            self._set_unfolded(False)
+
+    def _fit_bar(self, folded_w):
+        """Grow to the right of the pill, shifting left only when the work area ends first."""
+        amount = min(1., max(0., self._unfold.value))
+        w = round(folded_w + (self._bar_w - folded_w) * amount)
+        if w != self._shown_w:
+            self._shown_w = w
+            self._bar_xy = min(self._dock_x, self._area[2] - w), self._bar_xy[1]
+            self.root.geometry(f"+{self._bar_xy[0]}+{self._bar_xy[1]}")
+        return w
 
     def _aim_tools(self):
         focused = self.root.focus_get()
@@ -423,6 +476,9 @@ class RichWindowsUIMixin:
     def _tool_hover(self, name, hover):
         self._hover_tool = name if hover else None
         self._aim_tools()
+        self._show_tip(self._tools[name][0] if hover else None, "tip_" + name)
+
+    def _show_tip(self, label, key=""):
         if self._tip_timer:
             self.root.after_cancel(self._tip_timer)
             self._tip_timer = None
@@ -432,10 +488,9 @@ class RichWindowsUIMixin:
 
         def show_tip():
             self._tip_timer = None
-            label = self._tools[name][0]
             win = self._tip = self._floating_window()
             inner = self._panel(win, radius=7, inset=9, top=5)
-            self._label(inner, self._t("tip_" + name), 12).pack()
+            self._label(inner, self._t(key), 12).pack()
             win.update_idletasks()
             x = min(self._area[2] - win.winfo_reqwidth(), label.winfo_rootx()
                     + (label.winfo_width() - win.winfo_reqwidth()) // 2)
@@ -443,89 +498,104 @@ class RichWindowsUIMixin:
             win.geometry(f"+{max(0, x)}+{max(0, y)}")
             win.deiconify()
 
-        if hover and not self._active_drawer:
+        if label and not self._active_drawer:
             self._tip_timer = self.root.after(520, show_tip)
 
     def _redraw_rich_bar(self):
         sp, p, w, h = self._sp, self.p, self._bar_w, self._bar_h
         text, accent, busy, wave = self._status_visual(self.status_label)
-        focused = self.root.focus_get() == self.entry
+        focus = self.root.focus_get()
+        focused = focus == self.entry
         filled = bool(self._draft.get().strip())
         self.task_active = busy
+        lit = {widget for widget in (self._pill, self._mic) if widget in (focus, self._hovered)}
+        stopping = busy and self._pill in lit
         key = (text, accent, busy, wave, focused, filled, bool(self._draft.get()), self._lang(),
-               self.live_on, self._active_drawer, self.root.focus_get() == self._mic, p["bar_bg"])
+               self.live_on, self._active_drawer, focus == self._pill, lit, p["bar_bg"],
+               self._unfold.target, self._unfold.value)
         if key == self._last_bar:
             return
         self._last_bar = key
-        mic_focused = self.root.focus_get() == self._mic
+        title = self._type(text, 12 if text.isascii() else 13, accent, bold=True)
+        stop = self._type(self._t("btn_stop"), 12, "#FFFFFF", bold=True)
+        # Fit both words, so the pill keeps its size under the pointer when it turns into Stop.
+        mw, mh = max(title.width, stop.width if busy else 0) + sp(52), sp(36)
+        before, shown = self._shown_w, self._fit_bar(mw + 2 * sp(9))
+
+        def reveal(widget, right, **place):  # once the moving edge has passed it
+            if right + sp(6) <= shown:
+                widget.place(**place)
+            else:
+                widget.place_forget()
+
         hot = focused or self.status_label.lower() == "hearing"
         ui_glass.tint(self.root, p["bar_bg"], clear=self._clear_glass, opacity=self._bar_opacity)
         strength = (1.36 if hot else 1.1) * (.42 if self._clear_glass else 1.)
-        bar = theme.glass(w, h, h / 2, p["bar_bg"], scale=self.dpi_scale,
+        bar = theme.glass(shown, h, h / 2, p["bar_bg"], scale=self.dpi_scale,
                           strength=strength, tint=p["sky"] if hot else None)
         canvas = self.bar_canvas
         canvas.delete("all")
         self._bar_material = bar
         if self._glint_power.value > 0:
-            bar = theme.reflection(bar, self._glint_x.value * w, self.dpi_scale,
+            bar = theme.reflection(bar, self._glint_x.value * shown, self.dpi_scale,
                                    self._glint_power.value, self._glint_y.value)
         canvas.photo = _photo(bar, keyed=True)
         self._bar_image_id = canvas.create_image(0, 0, anchor="nw", image=canvas.photo)
         divider = w - sp(146)
-        canvas.create_line(divider, sp(16), divider, h - sp(16), fill=theme.blend_hex(p["fg"], p["bar_bg"], .14))
+        if divider < shown - sp(6):
+            canvas.create_line(divider, sp(16), divider, h - sp(16), fill=theme.blend_hex(p["fg"], p["bar_bg"], .14))
         self._tool_left = divider + sp(8)
         self._paint_tools()
         self._aim_tools()
         for i, (label, _) in enumerate(self._tools.values()):
-            label.place(x=self._tool_left + i * sp(32), y=(h - sp(32)) // 2)
+            x = self._tool_left + i * sp(32)
+            reveal(label, x + sp(32), x=x, y=(h - sp(32)) // 2)
 
-        mic = self._mic
-        mic.delete("all")
-        title = self._type(text, 12 if text.isascii() else 13, accent, bold=True)
-        mw, mh = title.width + sp(52), sp(36)
-        mic.configure(width=mw, height=mh, bg=p["bar_bg"])
-        mic.place(x=sp(9), y=h // 2, anchor="w")
+        canvas = self._pill
+        canvas.delete("all")
+        canvas.configure(width=mw, height=mh, bg=p["bar_bg"])
+        canvas.place(x=sp(9), y=h // 2, anchor="w")
         opacity = .135 if self._appearance == "dark" else .09
-        fill = theme.blend_hex(accent, p["bar_bg"], .25 if mic_focused else opacity)
+        fill = theme.blend_hex(accent, p["bar_bg"], .25 if focus == self._pill else opacity)
+        if stopping:
+            fill, title, wave = "#FF375F", stop, False
         pill = bar.crop((sp(9), (h - mh) // 2, sp(9) + mw, (h - mh) // 2 + mh))
         pill.alpha_composite(theme.rounded(mw, mh, mh // 2, fill))
         if not wave:
-            icon = "mic_off" if not self.live_on else "rerun"
-            glyph = theme.render_icon(icon, sp(17), accent)
+            icon = "stop" if stopping else "mic_off" if not self.live_on else "rerun"
+            glyph = theme.render_icon(icon, sp(17), "#FFFFFF" if stopping else accent)
             pill.alpha_composite(glyph, (sp(10), (mh - glyph.height) // 2))
         pill.alpha_composite(title, (sp(40), (mh - title.height) // 2))
-        mic.photo = _photo(pill)
-        mic.create_image(0, 0, anchor="nw", image=mic.photo)
+        canvas.photo = _photo(pill)
+        canvas.create_image(0, 0, anchor="nw", image=canvas.photo)
         self._wave_color = accent if wave else None
         self._last_wave = 0
         self._tick_rich_waveform()
 
-        end = divider - sp(10)
-        if filled or busy:
-            a = self._action
-            a.configure(text="" if filled else self._t("btn_stop"), compound="none", bg=p["bar_bg"])
-            aw = sp(30 if filled else 65)
-            action = theme.rounded(aw, sp(30), sp(15), p["blue"] if filled else "#FF375F",
-                                   background=p["bar_bg"])
-            if filled:
-                glyph = theme.render_icon("send", sp(19), "#FFFFFF")
-                action.alpha_composite(glyph, ((aw - glyph.width) // 2, (action.height - glyph.height) // 2))
-            else:
-                stop = self._type(self._t("btn_stop"), 12, "#FFFFFF", bold=True)
-                offset = (aw - stop.width - sp(12)) // 2
-                action.alpha_composite(theme.rounded(sp(7), sp(7), sp(1.5), "#FFFFFF"),
-                                       (offset, (action.height - sp(7)) // 2))
-                action.alpha_composite(stop, (offset + sp(12), (action.height - stop.height) // 2))
-            _set_image(a, action)
-            a.place(x=end, y=h // 2, anchor="e")
-            end -= aw + sp(7)
+        end = divider - sp(8)
+        tone = p["fg"] if self.live_on else p["rose"]
+        fill = theme.blend_hex(tone, p["bar_bg"], .14) if self._mic in lit or not self.live_on else p["bar_bg"]
+        button = theme.rounded(sp(30), sp(30), sp(15), fill, background=p["bar_bg"])
+        glyph = theme.render_icon("mic" if self.live_on else "mic_off", sp(18),
+                                  p["secondary"] if self.live_on and self._mic not in lit else tone)
+        button.alpha_composite(glyph, ((sp(30) - glyph.width) // 2,) * 2)
+        _set_image(self._mic, button)
+        reveal(self._mic, end, x=end, y=h // 2, anchor="e")
+        end -= sp(30) + sp(5)
+        if filled:
+            button = theme.rounded(sp(30), sp(30), sp(15), p["blue"], background=p["bar_bg"])
+            glyph = theme.render_icon("send", sp(19), "#FFFFFF")
+            button.alpha_composite(glyph, ((sp(30) - glyph.width) // 2,) * 2)
+            _set_image(self._send, button)
+            reveal(self._send, end, x=end, y=h // 2, anchor="e")
+            end -= sp(30) + sp(7)
         else:
-            self._action.place_forget()
+            self._send.place_forget()
         start = mw + sp(20)
         position = dict(x=start, y=h // 2, anchor="w", width=max(1, end - start), height=sp(28))
         self.entry.configure(font=self._font(15), bg=p["bar_bg"], fg=p["fg"], insertbackground=p["action"],
                              selectbackground=p["accent"], selectforeground="white")
-        self.entry.place(**position)
+        reveal(self.entry, end, **position)
         if self._draft.get() or focused:
             self._placeholder.place_forget()
         else:
@@ -535,16 +605,19 @@ class RichWindowsUIMixin:
             if prompt.width > position["width"]:
                 prompt = self._type(self._t(hint), 14, p["muted"])
             _set_image(self._placeholder, prompt)
-            self._placeholder.place(**position)
+            reveal(self._placeholder, end, **position)
             self._placeholder.lift()
+        if shown != before:
+            ui_glass.fit(self.root, shown)  # first, as the compositor shows it a frame later
+            self.root.update_idletasks()  # paint every step, or the timers starve it
 
     def _move_reflection(self, event):
         if not self._motion or not getattr(self.root, "glass_surface", None):
             return
         x, y = event.x_root - self._bar_xy[0], event.y_root - self._bar_xy[1]
-        inside = 0 <= x < self._bar_w and 0 <= y < self._bar_h
+        inside = 0 <= x < self._shown_w and 0 <= y < self._bar_h
         if inside:
-            self._glint_x.target = x / self._bar_w
+            self._glint_x.target = x / self._shown_w
             self._glint_y.target = 2 * y / self._bar_h - 1
             if self._glint_power.value == 0:
                 self._glint_x.value = self._glint_x.target
@@ -570,35 +643,39 @@ class RichWindowsUIMixin:
         self._animation_time = now
         light = [s.advance(dt) for s in (self._glint_x, self._glint_y, self._glint_power)]
         tools = [s.advance(dt) for s in (self._tool_x, self._tool_size)]
-        if any(tools):
+        folding = self._unfold.advance(dt)
+        if folding:
+            self._redraw_rich_bar()
+        elif any(tools):
             self._paint_tools()
         if any(light):
             bar = self._bar_material
             power = max(0., self._glint_power.value)
             x, y = self._glint_x.value, self._glint_y.value
             if power:
-                bar = theme.reflection(bar, x * self._bar_w, self.dpi_scale, power, y)
+                bar = theme.reflection(bar, x * self._shown_w, self.dpi_scale, power, y)
             panel = getattr(self.root, "glass_surface", None)
             if panel and panel.lens:
                 dx = (x - .5) * 46 + max(-15, min(15, self._glint_x.speed * 4))
                 panel.lens.tilt(dx * power * self.dpi_scale, 12 * y * power * self.dpi_scale)
             self.bar_canvas.photo = _photo(bar, keyed=True)
             self.bar_canvas.itemconfigure(self._bar_image_id, image=self.bar_canvas.photo)
-        if self._motion and (any(light) or any(tools)):
-            self._glint_timer = self.root.after(12, self._paint_reflection)
+        if self._motion and (any(light) or any(tools) or folding):
+            self._animate_glass()  # the redraw may have scheduled the next step already
+            self._animation_time = now
 
     def _tick_rich_waveform(self):
         t = time.monotonic()
         if not self._wave_color or t - self._last_wave < .075:
             return
         self._last_wave = t
-        self._mic.delete("wave")
+        self._pill.delete("wave")
         hearing = self.status_label.lower() == "hearing"
         for i, weight in enumerate((.55, 1, .82, .50)):
             wave = abs(math.sin(t * (10 if hearing else 3.2) + i * 1.1))
             half = max(1, self._sp((3.8 + wave * 2.7 + (2 if hearing else 0)) * weight) - 1)
             x, y = self._sp(12 + i * 4.6), self._sp(18)
-            self._mic.create_line(x, y - half, x, y + half, fill=self._wave_color, width=self._sp(2.4),
+            self._pill.create_line(x, y - half, x, y + half, fill=self._wave_color, width=self._sp(2.4),
                                   capstyle="round", tags="wave")
 
     def _rich_submit_entry(self, _event=None):
@@ -614,7 +691,7 @@ class RichWindowsUIMixin:
 
     def _rich_on_drag_move(self, event):
         left, top, right, bottom = self._area
-        x = min(max(left, event.x_root - self._drag_origin[0]), right - self._bar_w)
+        x = min(max(left, event.x_root - self._drag_origin[0]), right - self._shown_w)
         y = min(max(top, event.y_root - self._drag_origin[1]), bottom - self._bar_h)
         if not self._dragging and math.dist(self._bar_xy, (x, y)) < self._sp(3):
             return
@@ -625,6 +702,7 @@ class RichWindowsUIMixin:
             self._glint_y.speed = max(-18, min(18, (self._bar_xy[1] - y) / self.dpi_scale))
             self._animate_glass()
         self._bar_xy = x, y
+        self._dock_x = x
         self.root.geometry(f"+{x}+{y}")
         self._position_cards()
 
@@ -639,8 +717,8 @@ class RichWindowsUIMixin:
         return win
 
     def _position_cards(self):
-        x, y = self._bar_xy
         left, top, right, bottom = self._area
+        x, y = min(self._dock_x, right - self._bar_w), self._bar_xy[1]  # cards line up with the open bar
         gap = self._sp(15)
         above, below = y, y + self._bar_h
         for win in (self._drawer_win, self._reply_win, self._caption_win):
