@@ -596,7 +596,7 @@ class AndroidExecutor:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
-        if verb in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
+        if verb in ("noop", "standby", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
         try:

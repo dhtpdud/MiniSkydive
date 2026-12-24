@@ -433,8 +433,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
-        if verb == "noop":
-            return ActionCommand(verb="noop", args={}, raw=line)
+        if verb in ("noop", "standby"):
+            return ActionCommand(verb=verb, args={}, raw=line)
         if verb in ("escalate", "plan"):
             return ActionCommand(verb="escalate", args={"text": " ".join(rest).strip() or "hand off to slow planner"}, raw=line)
     except (ValueError, TypeError):
@@ -472,8 +472,8 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     if v == "wait":
         val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
         return f"wait {val}"
-    if v == "clear":
-        return "clear"
+    if v in ("clear", "standby"):
+        return v
     return None
 
 

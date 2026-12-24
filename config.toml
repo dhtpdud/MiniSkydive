@@ -62,7 +62,8 @@ language = "system"
 
 [voice]
 # The microphone is ignored until a wake word is said. Then it keeps listening, also while a task runs,
-# and goes back to waiting `idle_timeout_s` seconds after the last task ended.
+# and goes back to waiting `idle_timeout_s` seconds after the last task ended, or at once when it starts
+# something that plays sound (a video, music) or you tell it to stop or rest, in any words.
 # On Windows, what is saved in Settings > API & Model > Speech recognition replaces these three.
 wake_enabled = true
 # Say "헤이 스카이" or "hey sky"; the app shows the one for your language. The other three are how speech

@@ -11,13 +11,17 @@ import pytest
 from starlette.testclient import TestClient
 
 from skydive_agent import config
-from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.actions.parser import parse_action_line
+from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.runtime import _FAST_OUTPUT, SkyDiveRuntime
 from skydive_agent.api.server import create_app
 from skydive_agent.api.skydive_session import MEDIA_HEADER, SkydiveAppSession
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.audio.wake import SpeakerVerifier, split_wake_word
 from skydive_agent.config import AgentConfig, AppConfig, VADConfig, VoiceConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.llm.realtime_bridge import build_realtime_system_prompt
 
 WORDS = ["헤이 스카이", "hey sky"]
 
@@ -333,6 +337,154 @@ def test_early_action_sees_the_whole_sentence_so_far(tmp_path):
         assert early[-1] == ("전병준이라는 친구한테 네 자기소개 한번 해볼래.", False)
 
     asyncio.run(run())
+
+
+class _ScriptedLLM:
+    """Plays one scripted reply per fast step; the reflector always calls the goal complete."""
+
+    last_usage, last_ttft_ms = {}, 1.0
+
+    def __init__(self, *replies):
+        self.replies, self.reflections = list(replies), 0
+        self.gate = asyncio.Event()  # every "<gate>" in a reply waits for its own `gate.set()`
+
+    async def stream_fast_action(self, messages):
+        for line in self.replies.pop(0).splitlines():
+            if line == "<gate>":
+                await self.gate.wait()
+                self.gate.clear()
+            else:
+                yield line + "\n"
+
+    async def reflect_low_thinking(self, messages):
+        self.reflections += 1
+        return LLMCallResult('{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+
+def _scripted_session(tmp_path, *replies, wake=True):
+    session, _ = _session(tmp_path, wake=wake)
+    del session.runtime.submit_text  # the real one
+    session.runtime.llm = session.runtime.reflector.llm = _ScriptedLLM(*replies)
+    session.status_label = "Listening"
+    session._awake = True
+    return session, session.runtime.llm
+
+
+async def _until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def test_the_sound_of_a_video_it_started_is_not_taken_for_the_user(tmp_path):
+    async def run():
+        session, llm = _scripted_session(
+            tmp_path, 'standby\nopen_url "https://youtu.be/x"', '<gate>\ndone "playing"', 'standby\ndone "resting"'
+        )
+        await _say(session, "고양이 영상 틀어줘")
+        await _until(lambda: len(llm.replies) == 1)  # the video plays, the task is not over yet
+        assert not session._awake and session.status_label == "Working"
+        await _say(session, "여러분 안녕하세요 구독 눌러주세요")  # the video
+        assert session._active_task_id == "1" and session.runtime._resume_event.is_set()
+        llm.gate.set()
+        await _until(lambda: session._active_task_id is None)
+        await _until(lambda: session.status_label == "Idle")
+        assert [u["state"] for u in session.ws.of("task.updated")] == ["active", "done"]
+        assert {t["text"] for t in session.ws.of("live.transcript")} == {"고양이 영상 틀어줘"}
+
+        await _say(session, "헤이 스카이 이제 그만 봐도 돼")
+        await _until(lambda: session._active_task_id is None and session.status_label == "Idle")
+        assert llm.replies == [] and not session._awake
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_told_to_rest_it_is_on_standby_at_once(tmp_path):
+    async def run():
+        session, llm = _scripted_session(tmp_path, 'standby\ndone "resting"')
+        await _say(session, "오늘은 됐어 좀 쉬고 있어")
+        await _until(lambda: session._active_task_id is None and session.status_label == "Idle")
+        assert not session._awake and llm.reflections == 0
+        assert session.ws.of("task.updated")[-1]["state"] == "done"
+
+        # `standby` without `done` or an action is not the end of a request to play something
+        session, llm = _scripted_session(tmp_path, "standby", 'open_url "https://youtu.be/x"', 'done "playing"')
+        await _say(session, "고양이 영상 틀어줘")
+        await _until(lambda: session._active_task_id is None)
+        assert llm.replies == [] and llm.reflections == 1
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_standby_does_not_wait_for_the_video_to_stop_talking(tmp_path):
+    async def run():
+        session, llm = _scripted_session(tmp_path, '<gate>\nstandby\ndone "volume down"')
+        await _say(session, "소리 좀 줄여줘")
+        t = np.arange(24000) / 24000
+        talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
+        await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)
+        assert session.runtime.vad.in_speech and not session.runtime._resume_event.is_set()
+        llm.gate.set()
+        async with asyncio.timeout(2):  # speech holds other actions back for up to 6 s
+            while session._active_task_id is not None:
+                await asyncio.sleep(0.01)
+        assert not session._awake and session.ws.of("live.activity")[-1]["active"] is False
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_standby_does_not_cut_off_the_rest_of_the_users_sentence(tmp_path):
+    async def run():
+        session, llm = _scripted_session(tmp_path, "<gate>\nstandby", '<gate>\ndone "x"', '<gate>\ndone "y"')
+        await _say(session, "고양이 영상")
+        t = np.arange(12000) / 24000
+        talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
+        await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)  # the user goes on speaking
+        await asyncio.sleep(0.02)  # the clock of Python 3.12 on Windows moves in steps of 16 ms
+        llm.gate.set()
+        await _until(lambda: not session._awake)
+        await _say(session, "말고 강아지 영상 틀어줘")
+        updates = session.ws.of("task.updated")
+        assert updates[-1]["title"] == "고양이 영상 말고 강아지 영상 틀어줘" and {u["task_id"] for u in updates} == {"1"}
+        await _say(session, "여러분 안녕하세요")  # began after standby
+        assert session.ws.of("live.transcript")[-1]["text"] == "말고 강아지 영상 틀어줘"
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_without_a_wake_word_standby_changes_nothing(tmp_path):
+    async def run():
+        session, _ = _scripted_session(tmp_path, 'standby\ndone "resting"', wake=False)
+        await _say(session, "좀 쉬어")
+        await _until(lambda: session._active_task_id is None)
+        assert session._awake  # nothing could wake it again
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_realtime_mode_shows_that_it_is_on_standby(tmp_path):
+    async def run():
+        session, _ = _session(tmp_path)
+        bridge = session._ensure_realtime_bridge()
+        session._awake = True
+        await bridge._set_label("Listening", None)
+        assert session.status_label == "Listening"
+        await bridge._execute_action(parse_action_line("standby"), None)
+        await bridge._set_label("Listening", None)
+        assert not session._awake and session.status_label == "Idle"
+
+    asyncio.run(run())
+
+
+def test_the_model_is_told_about_standby_in_every_mode():
+    for prompt in (*(build_system_prompt(t) for t in ("macos", "windows", "linux", "android")), _FAST_OUTPUT,
+                   build_realtime_system_prompt()):
+        assert "`standby`" in prompt
 
 
 def test_screen_watch_waits_for_wake_word_unless_user_asked_for_a_watch(tmp_path):
