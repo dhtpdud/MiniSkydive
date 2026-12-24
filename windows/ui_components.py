@@ -22,13 +22,10 @@ else:
     from ui_i18n import resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import is_windows_admin_or_high_integrity, relaunch_windows_as_admin
+from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
 
 KEY_COLOR = "#010203"
-DIALECTS = {
-    "deepseek": ("http://127.0.0.1:8000/v1", ""),
-    "openai_realtime": ("wss://api.openai.com/v1/realtime", "gpt-4o-realtime-preview"),
-    "gemini_live": ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", "gemini-2.0-flash-live-001"),
-}
+REALTIME = ("openai_realtime", "gemini_live")
 
 
 def _photo(image: Image.Image, *, keyed: bool = False) -> Any:
@@ -1101,7 +1098,7 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "dialect": "deepseek", "url": "", "model": "", "token": "",
+            "dialect": "deepseek", "url": "", "model": "", "effort": "low", "token": "",
             "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows",
@@ -1110,6 +1107,14 @@ class RichWindowsUIMixin:
                           if k not in ("token", "asr_api_key") else "") for k, v in values.items()}
         initial = {k: var.get() for k, var in f.items()}
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
+        # LLM keys are kept per server, so switching presets never sends one provider's key to another.
+        self._key_origin = url_origin(f["url"].get())
+        self._keys = dict(saved.get("api_keys") or {})
+        if saved.get("token"):
+            self._keys[self._key_origin] = saved["token"]
+        self._models = []
+        self._probing = ""
+        self._probe_result = None
         self._notice = ""
         self._reachable = self.out_queue is not None
         self._saving = False
@@ -1124,7 +1129,8 @@ class RichWindowsUIMixin:
                 llm, asr, capture = (cfg.get(key) or {} for key in ("llm", "asr", "capture"))
                 live = {
                     "dialect": llm.get("dialect"), "url": llm.get("base_url", cfg.get("url")),
-                    "model": llm.get("model", cfg.get("model")), "asr_mode": asr.get("mode"),
+                    "model": llm.get("model", cfg.get("model")), "effort": llm.get("effort"),
+                    "asr_mode": asr.get("mode"),
                     "asr_endpoint": asr.get("endpoint"), "asr_model": asr.get("model"),
                     "capture_max_edge": capture.get("max_edge"), "capture_jpeg_quality": capture.get("jpeg_quality"),
                     "device_target": "android" if device.get("configured_target") == "android" else "windows",
@@ -1138,13 +1144,14 @@ class RichWindowsUIMixin:
                 self._reachable = True
                 if self._settings_win:
                     self._update_connection()
+                self._key_origin = url_origin(live["url"] or "")
+                self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
+                                        asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
                 if any(f[k].get() != val for k, val in initial.items()):
                     return
                 for key, value in live.items():
                     if value is not None:
                         f[key].set(value)
-                self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
-                                        asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
                 self._refresh_form()
 
             self.ui_queue.put(("ui_callback", populate))
@@ -1175,8 +1182,75 @@ class RichWindowsUIMixin:
 
         threading.Thread(target=post, daemon=True).start()
 
+    def _token_saved(self):
+        origin = url_origin(self._form["url"].get())
+        return bool(self._keys.get(origin)) or (origin == self._key_origin and self._has_secret["token"])
+
+    def _llm_draft(self):
+        draft = {k: self._clean_ascii_fn(self._form[k].get()) for k in ("dialect", "url", "model", "effort", "token")}
+        draft["token"] = draft["token"] or self._keys.get(url_origin(draft["url"]), "")
+        return draft
+
+    def _needs_model(self):
+        """Without this the brain would keep the previous provider's model on the new server."""
+        f = self._form
+        if f["model"].get().strip() or not f["url"].get().strip() or f["dialect"].get() in REALTIME:
+            return False
+        self._notice = "need_model"
+        self._refresh_form()
+        return True
+
+    def _probe(self, kind):
+        """Ask the local brain to list models or test the connection with the unsaved form values."""
+        if self._probing or (kind == "test" and self._needs_model()):
+            return
+        self._notice = ""
+        f, draft, url = self._form, self._llm_draft(), self._form["url"].get()
+        self._probing, self._probe_result = kind, None
+        self._refresh_form()
+
+        def run():
+            try:
+                req = urllib.request.Request(self._http_base() + "/v1/config/" + kind,
+                                             data=json.dumps(draft).encode("utf-8"),
+                                             headers={"Content-Type": "application/json"})
+                # A local model may first have to load from disk.
+                with self._opener_ref.open(req, timeout=300) as resp:
+                    result = json.loads(resp.read())
+            except (OSError, ValueError) as exc:
+                result = {"ok": False, "error": f"{self._t('runtime_offline')} ({exc})"}
+
+            def finished():
+                if self._form is not f:
+                    return
+                self._probing = ""
+                self._probe_result = (kind, result, draft)
+                if self._form["url"].get() == url:
+                    self._models = result.get("models") or self._models
+                self._refresh_form()
+
+            self.ui_queue.put(("ui_callback", finished))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _probe_message(self):
+        t = self._t
+        if self._probing:
+            return t("probing_" + self._probing), "secondary"
+        if not self._probe_result or self._probe_result[2] != self._llm_draft():
+            return "", "secondary"  # nothing asked yet, or the form changed since the answer
+        kind, result, _ = self._probe_result
+        if not result.get("ok"):
+            return t("probe_failed", e=result.get("error")), "rose"
+        if kind == "models":
+            count = len(result["models"])
+            return t("models_found", n=count) if count else t("models_none"), "emerald" if count else "amber"
+        if result.get("vision") is False:
+            return t("test_no_vision"), "amber"
+        return t("test_ok", s=f"{result['ms'] / 1000:.1f}"), "emerald"
+
     def _save_form(self, quick=False):
-        if self._saving:
+        if self._saving or self._needs_model():
             return
         f = self._form
         record = {k: self._clean_ascii_fn(v.get()) for k, v in f.items()
@@ -1196,7 +1270,16 @@ class RichWindowsUIMixin:
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
                 record.pop(k, None)
-        payload = {k: record[k] for k in ("url", "model", "dialect", "token") if k in record}
+        origin = url_origin(record["url"])
+        if "token" not in record and origin != self._key_origin:
+            record["token"] = self._keys.get(origin, "")
+        if "token" in record:
+            self._key_origin = origin
+            self._has_secret["token"] = bool(record["token"])
+            if record["token"]:
+                self._keys[origin] = record["token"]
+            record["api_keys"] = self._keys
+        payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "token") if k in record}
         payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
@@ -1281,7 +1364,7 @@ class RichWindowsUIMixin:
                               highlightthickness=0, bd=0, bg=p["field"], fg=p["fg"], insertbackground=p["action"],
                               selectbackground=p["accent"], show="•" if secret else "")
         entry.place(x=sp(8), rely=.5, relwidth=1, width=-sp(16), anchor="w")
-        if secret and self._has_secret[key]:
+        if secret and (self._token_saved() if key == "token" else self._has_secret[key]):
             placeholder = self._t("ph_key_keep")
         hint = self._label(holder, placeholder, 12, color="muted", anchor="w", cursor="xterm")
         hint.configure(bg=p["field"])
@@ -1304,36 +1387,85 @@ class RichWindowsUIMixin:
         entry.bind("<FocusOut>", paint)
         return entry
 
+    def _combo(self, row, values, *, current="", variable=None, on_pick=None):
+        """Native drop-down. With `variable` the text stays editable; otherwise it only picks from the list."""
+        from tkinter import ttk
+
+        p, sp = self.p, self._sp
+        style = ttk.Style(self.root)
+        style.theme_use("clam")  # the only built-in Windows theme that honors custom colors
+        style.configure("Form.TCombobox", background=p["field"], foreground=p["fg"], arrowcolor=p["fg"],
+                        insertcolor=p["action"], bordercolor=p["field"], lightcolor=p["field"],
+                        darkcolor=p["field"], padding=(sp(5), sp(3)), arrowsize=sp(12))
+        style.map("Form.TCombobox", fieldbackground=[("", p["field"])], background=[("", p["field"])],
+                  foreground=[("", p["fg"])], bordercolor=[("focus", p["accent"])],
+                  selectbackground=[("readonly", p["field"]), ("", p["accent"])],
+                  selectforeground=[("", p["fg"])])
+        for option, color in (("background", "field"), ("foreground", "fg"), ("selectBackground", "accent")):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", p[color])
+        self.root.option_add("*TCombobox*Listbox.font", self._font(12))
+        box = ttk.Combobox(row, values=values, style="Form.TCombobox", font=self._font(12, mono=bool(variable)),
+                           state="normal" if variable else "readonly", height=14)
+        if variable:
+            box.configure(textvariable=variable)
+        else:
+            box.set(current)
+            box.bind("<<ComboboxSelected>>", lambda _e: on_pick(box.current()))
+        box.bind("<MouseWheel>", lambda _e: "break")  # scrolling the form must not change the value
+        box.pack(side="right", fill="x", expand=True)
+        return box
+
     def _api_fields(self, parent, *, quick=False):
         sp, t, f = self._sp, self._t, self._form
         group = parent if quick else self._group(parent, "grp_llm")
 
-        def select_protocol(value):
-            defaults = DIALECTS[value]
-            for i, name in enumerate(("url", "model")):
-                if f[name].get().strip() in {"", "your-vision-model", *(pair[i] for pair in DIALECTS.values())}:
-                    f[name].set(defaults[i])
-            f["dialect"].set(value)
-            self._notice = ""
-            self._refresh_form()
-
-        if not quick:
-            row = self._row(group, "lbl_protocol")
-            self._segmented(row, [("deepseek", "HTTP VLM"), ("openai_realtime", "OpenAI Realtime"),
-                                  ("gemini_live", "Gemini Live")], f["dialect"].get(), select_protocol)
-
-        def field(parent, label, key, hint=""):
+        def titled(parent, label):
             row = self._row(parent, height=37)
             title = self._frame(row, width=sp(110), height=sp(30))
             title.pack(side="left")
             title.pack_propagate(False)
             self._label(title, t(label), 12, color="secondary").pack(side="left")
-            self._entry(row, key, placeholder=hint)
+            return row
 
-        realtime = f["dialect"].get() != "deepseek"
+        def field(parent, label, key, hint=""):
+            self._entry(titled(parent, label), key, placeholder=hint)
+
+        def select_preset(index):
+            chosen = PRESETS[index] if index < len(PRESETS) else Preset("", "openai", "")
+            for name in ("dialect", "url", "model"):
+                f[name].set(getattr(chosen, name))
+            f["token"].set("")
+            self._models, self._notice = [], ""
+            self._refresh_form()
+
+        def select_effort(value):
+            f["effort"].set(value)
+            self._notice = ""
+            self._refresh_form()
+
+        url = f["url"].get().strip().rstrip("/")
+        preset = next((x for x in PRESETS if x.url == url), None)
+        realtime = f["dialect"].get() in REALTIME
+        self._combo(titled(group, "lbl_preset"), [x.label for x in PRESETS] + [t("preset_custom")],
+                    current=preset.label if preset else t("preset_custom"), on_pick=select_preset)
         field(group, "lbl_ws" if realtime else "lbl_llm_url", "url", "wss://…" if realtime else "https://…")
-        field(group, "lbl_model", "model", t("ph_model"))
-        field(group, "lbl_llm_key", "token", t("lbl_key_placeholder"))
+        row = titled(group, "lbl_llm_key")
+        if preset and preset.key_url:
+            self._button(row, t("btn_get_key"), lambda: webbrowser.open(preset.key_url),
+                         kind="link").pack(side="right", padx=(sp(6), 0))
+        self._entry(row, "token", placeholder=t("ph_key_local" if preset and not preset.key_url else "lbl_key_placeholder"))
+        row = titled(group, "lbl_model")
+        self._button(row, t("btn_models"), lambda: self._probe("models"), kind="link").pack(side="right", padx=(sp(6), 0))
+        self._combo(row, self._models, variable=f["model"])
+        if not realtime:
+            row = titled(group, "lbl_effort")
+            self._segmented(row, [(e, t("effort_" + e)) for e in EFFORTS], f["effort"].get(), select_effort)
+        self._rule(group)
+        row = self._frame(group)
+        row.pack(fill="x", pady=sp(6))
+        self._button(row, t("btn_test"), lambda: self._probe("test")).pack(side="right", anchor="n", padx=(sp(8), 0))
+        message, color = self._probe_message()
+        self._label(row, message, 12, color=color, wraplength=sp(300), justify="left", anchor="w").pack(side="left")
 
         def select_asr(value):
             f["asr_mode"].set(value)
