@@ -11,6 +11,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import pytest
+
 from windows import miniskydive_win, ui_glass, ui_i18n, ui_theme
 
 
@@ -618,7 +620,17 @@ def test_typography_uses_static_fallback_without_variation_axes(monkeypatch):
     for latin, mono in ((False, False), (True, False), (True, True)):
         result = ui_theme._text_face.__wrapped__(52, 620, latin, mono)
         assert result is fallback.return_value
-        fallback.assert_called_with(52, bold=True, mono=mono, latin=latin)
+        fallback.assert_called_with(52, bold=True, mono=mono, latin=latin, hangul=False)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses the fonts that ship with Windows")
+@pytest.mark.parametrize("variable_font", [True, False])
+def test_hangul_is_drawn_with_real_glyphs(monkeypatch, variable_font):
+    if not variable_font:  # Windows versions without Noto fall back to Malgun Gothic
+        monkeypatch.setattr(ui_theme, "_text_face", lambda size, weight, latin, mono, hangul: ui_theme.load_pil_font(
+            size, bold=weight >= 580, latin=latin, hangul=hangul))
+    # Missing glyphs are all the same box
+    assert ui_theme.typography("가", 15, "#000000").tobytes() != ui_theme.typography("힣", 15, "#000000").tobytes()
 
 
 def test_glass_text_shadow_is_local_and_does_not_wrap():
