@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -13,7 +14,7 @@ import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Protocol, runtime_checkable
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import numpy as np
@@ -190,6 +191,15 @@ class LocalSenseVoiceASR:
         return None
 
 
+def _transcriptions_url(endpoint: str) -> str:
+    """Accept a server or `/v1` base URL, as the LLM setting does; any other path is used as given."""
+    parts = urlsplit(endpoint.strip())
+    path = parts.path.rstrip("/") or "/v1"
+    if not re.search(r"/v\d+\w*$", path):
+        return endpoint
+    return parts._replace(path=f"{path}/audio/transcriptions").geturl()
+
+
 class HttpFastASR:
     def __init__(self, cfg: ASRConfig, *, http_client: httpx.AsyncClient | None = None):
         self.cfg = cfg
@@ -206,7 +216,7 @@ class HttpFastASR:
         if self.cfg.language:
             data["language"] = self.cfg.language
         resp = await self._client.post(
-            self.cfg.endpoint,
+            _transcriptions_url(self.cfg.endpoint),
             headers=headers,
             data=data,
             files={"file": ("utterance.wav", pcm_to_wav(pcm, rate), "audio/wav")},

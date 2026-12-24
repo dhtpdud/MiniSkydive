@@ -270,6 +270,31 @@ def test_dynamic_asr_hot_switches_between_local_and_remote_http() -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "called"),
+    [
+        ("http://127.0.0.1:9931/v1", "http://127.0.0.1:9931/v1/audio/transcriptions"),
+        ("http://127.0.0.1:9931/", "http://127.0.0.1:9931/v1/audio/transcriptions"),
+        ("https://asr.example.com/openai/v1/", "https://asr.example.com/openai/v1/audio/transcriptions"),
+        ("https://asr.example.com/v1/audio/transcriptions?v=2", "https://asr.example.com/v1/audio/transcriptions?v=2"),
+        ("https://asr.example.com/custom/listen/", "https://asr.example.com/custom/listen/"),
+    ],
+)
+def test_remote_asr_accepts_a_base_url_like_the_llm_setting(endpoint: str, called: str) -> None:
+    urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        urls.append(str(req.url))
+        return httpx.Response(200, json={"text": "ok"})
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+            await HttpFastASR(ASRConfig(mode="http", endpoint=endpoint), http_client=hc).transcribe(b"\x00\x00" * 320, 16000)
+
+    asyncio.run(_run())
+    assert urls == [called]
+
+
 def test_make_asr_returns_dynamic_dispatcher_for_local_and_http() -> None:
     d_local = make_asr(ASRConfig(mode="local"))
     assert isinstance(d_local, DynamicASR) and d_local.name == "local:sensevoice-int8"
