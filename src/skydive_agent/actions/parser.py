@@ -23,6 +23,12 @@ _OVERLAY_ALIASES = {
     "annotate": "label", "subtitle": "caption",
     "clear_ink": "clear", "clear_overlay": "clear", "clear_draw": "clear",
 }
+# Drawing tools, each with the command that carries it: a client that cannot draw the tool shows that plain stroke
+INK_TOOLS = {
+    "pencil": "pen", "charcoal": "pen", "crayon": "pen", "brush": "pen", "oil": "pen", "calligraphy": "pen",
+    "neon": "pen", "highlighter": "marker", "watercolor": "marker", "airbrush": "marker",
+}
+INK_STYLE_KEYS = ("tool", "fill", "gradient", "opacity")
 _ON_OFF = {"on": True, "true": True, "off": False, "false": False, "none": False, "transparent": False}
 _NUMERIC_STYLE = {
     "size": (4, 10_000), "wrap": (10, 10_000), "spacing": (-200, 1000),
@@ -37,12 +43,13 @@ _FLAG_STYLE = {"italic", "underline", "strike"}
 _COLOR_STYLE = {"gradient", "outline", "shadow", "glow"}
 TEXT_STYLE_KEYS = ("font", *_NUMERIC_STYLE, *_CHOICE_STYLE, *sorted(_FLAG_STYLE), *sorted(_COLOR_STYLE), "bg_color")
 _OVERLAY_OPTIONS = {
-    "pen": {"color", "width", "ttl"},
-    "marker": {"color", "width", "ttl"},
+    "pen": {"color", "width", "ttl", *INK_STYLE_KEYS},
+    "marker": {"color", "width", "ttl", *INK_STYLE_KEYS},
     "label": {"color", "bg", "ttl", *TEXT_STYLE_KEYS},
     "caption": {"ttl"},
     "clear": set(),
 }
+_FOREVER = {"forever", "infinite", "infinity", "inf", "permanent", "always"}  # travels as ttl=0
 _INK_COLORS = {
     "coral", "amber", "sky", "mint", "violet", "white", "ink",
     "red", "crimson", "maroon", "yellow", "blue", "green", "lime", "purple",
@@ -182,24 +189,32 @@ def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | N
             args[key] = width
         elif key == "ttl":
             raw_t = value.lower().removesuffix("ms")
-            ttl = int(round(float(raw_t)))
+            ttl = 0 if raw_t in _FOREVER else int(round(float(raw_t)))
             if ttl < 0:
                 return None
             args[key] = ttl
+        elif key == "tool":
+            if value.lower() in INK_TOOLS:
+                args[key] = value.lower()
+        elif key == "fill":
+            if (color := _ink_color(value)) is not None:
+                args[key] = color
         elif key == "bg":
             if (color := _ink_color(value)) is not None:
                 args["bg_color"] = color
             elif value.lower() not in _ON_OFF:
                 return None
             args[key] = _ON_OFF.get(value.lower(), True)
+    if "fill" in args:
+        args.setdefault("color", args["fill"])
     return body, args
 
 
 def _sample_overlay_shape(verb: str, body: str, line: str) -> ActionCommand | None:
-    """If a model emits `circle`/`ellipse` WITH overlay options (`color=`/`width=`/`ttl=`),
+    """If a model emits `circle`/`ellipse` WITH overlay options (`color=`/`width=`/`ttl=`/`tool=`...),
     convert it into a smooth closed `pen`/`marker` overlay polyline so it renders on the
     transparent GPU canvas instead of dragging the OS mouse or getting dropped."""
-    parsed = _parse_overlay_options(body, {"color", "width", "ttl"})
+    parsed = _parse_overlay_options(body, _OVERLAY_OPTIONS["pen"])
     if parsed is None:
         return None
     coord_body, opts = parsed
@@ -244,7 +259,7 @@ def _sample_overlay_shape(verb: str, body: str, line: str) -> ActionCommand | No
     return ActionCommand(verb="pen", args=opts, raw=line)
 
 
-def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
+def _parse_overlay(verb: str, body: str, line: str, tool: str | None = None) -> ActionCommand | None:
     if verb == "clear":
         return ActionCommand(verb=verb, args={}, raw=line) if not body else None
 
@@ -272,6 +287,9 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
         if len(nums) < 4 or len(nums) % 2:
             return None
         args["points"] = [list(_parse_xy(x, y)) for x, y in zip(nums[::2], nums[1::2])]
+        if tool:
+            args.setdefault("tool", tool)
+        verb = INK_TOOLS.get(args.get("tool"), verb)
     else:
         if verb == "label":
             x, y, body = re.split(r"[\s,;，]+", body, maxsplit=2)
@@ -298,7 +316,12 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
                 args = {k: v for k, v in obj.items() if k != "verb"}
-                if verb == "label":
+                if verb in INK_TOOLS:
+                    args.setdefault("tool", verb)
+                    verb = INK_TOOLS[verb]
+                if str(args.get("ttl")).lower() in _FOREVER:
+                    args["ttl"] = 0
+                if verb in ("label", "pen", "marker"):
                     styles = {k: text_style(k, args.pop(k)) for k in TEXT_STYLE_KEYS if k in args}
                     args.update({k: v for k, v in styles.items() if v is not None})
                 return ActionCommand(verb=verb, args=args, raw=line)
@@ -308,10 +331,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     # Handle string-argument verbs BEFORE shlex.split so contractions (It's) or unclosed quotes never drop replies!
     parts = line.split(None, 1)
     first_verb = parts[0].lower()
-    overlay_verb = _OVERLAY_ALIASES.get(first_verb, first_verb)
+    tool = first_verb if first_verb in INK_TOOLS else None
+    overlay_verb = INK_TOOLS.get(first_verb) or _OVERLAY_ALIASES.get(first_verb, first_verb)
     if overlay_verb in _OVERLAY_OPTIONS:
         try:
-            return _parse_overlay(overlay_verb, parts[1] if len(parts) == 2 else "", line)
+            return _parse_overlay(overlay_verb, parts[1] if len(parts) == 2 else "", line, tool)
         except (ValueError, OverflowError):
             return None
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:

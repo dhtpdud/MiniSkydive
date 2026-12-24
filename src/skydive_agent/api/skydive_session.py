@@ -36,7 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
+from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
@@ -160,8 +160,10 @@ def _ink_payload(
     else:
         params["points"] = [[_scaled_px(x, w, src_w), _scaled_px(y, h, src_h)] for x, y in args["points"]]
         params["norm_points"] = [[norm(x, src_w), norm(y, src_h)] for x, y in args["points"]]
+        params.update({k: args[k] for k in INK_STYLE_KEYS if k in args})
         if "width" in args:
             params["width"] = args["width"]
+            params["nwidth"] = float(args["width"]) / (src_h if coord_space == "pixel" else 1000.0)
     return payload
 
 
@@ -204,6 +206,8 @@ def translate_command_to_skydive(
             parts.append(f"color={args['color']}")
         if "width" in args:
             parts.append(f"width={args['width']:g}")
+        if verb in ("pen", "marker"):
+            parts.extend(f"{key}={args[key]}" for key in INK_STYLE_KEYS if key in args)
         if verb == "label":
             parts.append(f"bg={args.get('bg_color') or ('on' if args.get('bg', True) else 'off')}")
             for key in TEXT_STYLE_KEYS:
@@ -690,6 +694,11 @@ class SkydiveAppSession:
     async def notify_config_updated(self) -> None:
         if self._realtime is not None:
             await self._realtime.on_config_updated()
+        # Switched off while asleep. Switching it on needs nothing here: _sleep_if_idle takes over.
+        if not self.runtime.cfg.voice.wake_enabled and not self._awake:
+            self._awake = True
+            if self.live_on:
+                await self._settle_label()
 
     def _ensure_realtime_bridge(self) -> RealtimeSessionBridge:
         if self._realtime is None:
@@ -914,7 +923,7 @@ class SkydiveAppSession:
 
     async def _sleep_if_idle(self) -> None:
         """Require the wake word again once no task has run for `idle_timeout_s`."""
-        if not self._awake:
+        if not self._awake or not self.runtime.cfg.voice.wake_enabled:
             return
         if self._active_task_id is not None:
             self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
@@ -1164,7 +1173,7 @@ class SkydiveAppSession:
         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
-            await self.emit("ink.draw", shape="clear", params={})
+            await self.emit("ink.draw", shape="clear", params={"keep_pinned": True})
         self._utterance_emitted_ink = False
         # Only wait for App ScreenCaptureKit frame on non-macOS or dry-run; on macOS live drive,
         # local capture_macos_screen grabs the Retina screen in ~70ms without a 1.5s stall!
@@ -1839,7 +1848,7 @@ class SkydiveAppSession:
                 self._esc_monitor = mon
                 print("[ESC] Global physical Esc monitor active (Esc=stop task, Esc×2=pause 24/7)", flush=True)
             self._local_watch_task = asyncio.create_task(self._local_screen_watch_loop())
-        idle_task = asyncio.create_task(self._idle_sleep_loop()) if self.runtime.cfg.voice.wake_enabled else None
+        idle_task = asyncio.create_task(self._idle_sleep_loop())
         try:
             while True:
                 msg = await self.ws.receive()
@@ -1852,8 +1861,7 @@ class SkydiveAppSession:
         except WebSocketDisconnect:
             pass
         finally:
-            if idle_task is not None:
-                idle_task.cancel()
+            idle_task.cancel()
             if self._local_watch_task is not None:
                 self._local_watch_task.cancel()
                 await asyncio.gather(self._local_watch_task, return_exceptions=True)

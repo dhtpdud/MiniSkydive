@@ -89,7 +89,7 @@ class LLMConfig:
     fallback_model: str = ""
     fallback_api_key_value: str = ""
     timeout_s: float = 60.0
-    action_max_tokens: int = 768
+    action_max_tokens: int = 4096  # Room for a picture of about 60 strokes; ordinary actions stop far earlier
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
