@@ -321,29 +321,30 @@ class RichWindowsUIMixin:
         self._reachable = False
         self._area = self._work_area()
         left, top, right, bottom = self._area
-        self._bar_w, self._bar_h = min(sp(560), right - left - sp(16)), sp(52)
+        self._bar_w, self._bar_h = min(sp(560), right - left - sp(16)), sp(58)
+        self._row_y = sp(25)  # the controls sit above the bar's middle, leaving room for the handle
         self._bar_xy = ((right + left - self._bar_w) // 2, bottom - self._bar_h - sp(24))
         # Folded, only the status pill shows. The window stays _bar_w wide and is clear past _shown_w.
         self._dock_x, self._shown_w, self._unfold = self._bar_xy[0], 0, _Spring()
-        self._focus_seen = 0.
+        self._hovered_at = self._in_use = 0.
         root.configure(bg=KEY_COLOR)
         root.geometry(f"{self._bar_w}x{self._bar_h}+{self._bar_xy[0]}+{self._bar_xy[1]}")
         if sys.platform == "win32":
             root.wm_attributes("-transparentcolor", KEY_COLOR)
         ui_glass.attach(root, self._bar_h / 2, sp(24), self._bar_opacity,
                         fill=self.p["bar_bg"], clear=self._clear_glass)
-        self.bar_canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=KEY_COLOR)
+        self.bar_canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=KEY_COLOR, cursor="fleur")
         self.bar_canvas.pack(fill="both", expand=True)
         self.bar_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.bar_canvas.bind("<B1-Motion>", self._on_drag_move)
-        self.bar_canvas.bind("<ButtonRelease-1>", lambda _e: self._set_unfolded(True)
-                             if not (self._dragging or self._unfold.target) else None)
+        self.bar_canvas.bind("<ButtonRelease-1>", lambda _e: self._open_to_type() if not self._dragging else None)
         self._draft = tk.StringVar(master=root)
         self.entry = tk.Entry(root, textvariable=self._draft, relief="flat", highlightthickness=0,
                               bd=0, font=self._font(15))
         self._placeholder = self._label(root, size=15, anchor="w")
         self._placeholder.configure(cursor="xterm")
-        self._placeholder.bind("<Button-1>", lambda _e: self.entry.focus_force())
+        for widget in (self.entry, self._placeholder):  # hovering opened the bar without taking the focus
+            widget.bind("<Button-1>", lambda _e: self.entry.focus_force())
         self.entry.bind("<Return>", self._rich_submit_entry)
         self.entry.bind("<FocusIn>", lambda _e: self._redraw_rich_bar())
         self.entry.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
@@ -394,37 +395,47 @@ class RichWindowsUIMixin:
         if self.task_active:
             self._on_stop_clicked()
         else:
-            # Compare the settled value, so a double click on the folded pill does not fold it again.
-            self._set_unfolded(self._unfold.value != 1 or bool(self._active_drawer))
+            self._open_to_type()
 
     def _press_mic(self):
         self._show_tip(None)  # its text describes the state before the click
         self._toggle_mic()
 
     def _hover_control(self, widget):
-        self._hovered = widget
+        self._hovered, self._hovered_at = widget, time.monotonic()
         self._show_tip(self._mic if widget == self._mic else None, "tip_mute" if self.live_on else "tip_unmute")
         self._redraw_rich_bar()
 
     def _set_unfolded(self, on):
         self._unfold.target = float(on)
-        self._focus_seen = time.monotonic()
-        if on:
-            self.root.focus_force()  # not the entry, which would hide the hint
-        else:
+        self._in_use = time.monotonic()
+        if not on:
             self.root.focus_set()  # the entry is out of sight, so it must not collect keystrokes
         self._redraw_rich_bar()
 
-    def _fold_when_left(self):
-        """Fold after a click elsewhere, ignoring the blink while focus moves between our windows."""
+    def _open_to_type(self):
+        self._set_unfolded(True)
+        self.entry.focus_force()
+
+    def _follow_pointer(self):
+        """Open under a resting pointer. Fold once the pointer and the keyboard focus have both left."""
         now = time.monotonic()
-        if self.root.tk.call("focus"):  # focus_get() raises KeyError on an open ttk.Combobox list
-            self._focus_seen = now
-        elif self._unfold.target and not self._active_drawer and now - self._focus_seen > .15:
-            self._set_unfolded(False)
+        x, y = (at - origin for at, origin in zip(self.root.winfo_pointerxy(), self._bar_xy))
+        focus = str(self.root.tk.call("focus"))  # focus_get() raises KeyError on an open ttk.Combobox list
+        controls = (self.entry, self._pill, self._mic, self._send, *(label for label, _ in self._tools.values()))
+        if 0 <= x < self._shown_w and 0 <= y < self._bar_h or focus in map(str, controls):
+            self._in_use = now
+        if self._unfold.target:
+            if not self._active_drawer and now - self._in_use > .3:
+                self._set_unfolded(False)
+        elif self._hovered == self._pill and now - self._hovered_at > .12:  # not when just passing over
+            # At the right edge the bar opens leftwards, which would pull Stop from under the pointer.
+            if not self.task_active or self._dock_x + self._bar_w <= self._area[2]:
+                self._set_unfolded(True)  # without the focus, which another app may be typing with
 
     def _fit_bar(self, folded_w):
         """Grow to the right of the pill, shifting left only when the work area ends first."""
+        self._folded_w = folded_w
         amount = min(1., max(0., self._unfold.value))
         w = round(folded_w + (self._bar_w - folded_w) * amount)
         if w != self._shown_w:
@@ -449,8 +460,8 @@ class RichWindowsUIMixin:
         # stationary as the selection stretches in the direction of travel.
         sp, p = self._sp, self.p
         step, h = sp(32), sp(32)
-        strip = self._bar_material.crop((self._tool_left, (self._bar_h - h) // 2,
-                                         self._tool_left + len(self._tools) * step, (self._bar_h - h) // 2 + h))
+        top = self._row_y - h // 2
+        strip = self._bar_material.crop((self._tool_left, top, self._tool_left + len(self._tools) * step, top + h))
         size = max(0., self._tool_size.value)
         if size > .01:
             speed = self._tool_x.speed
@@ -502,7 +513,7 @@ class RichWindowsUIMixin:
             self._tip_timer = self.root.after(520, show_tip)
 
     def _redraw_rich_bar(self):
-        sp, p, w, h = self._sp, self.p, self._bar_w, self._bar_h
+        sp, p, w, h, row = self._sp, self.p, self._bar_w, self._bar_h, self._row_y
         text, accent, busy, wave = self._status_visual(self.status_label)
         focus = self.root.focus_get()
         focused = focus == self.entry
@@ -543,23 +554,27 @@ class RichWindowsUIMixin:
         self._bar_image_id = canvas.create_image(0, 0, anchor="nw", image=canvas.photo)
         divider = w - sp(146)
         if divider < shown - sp(6):
-            canvas.create_line(divider, sp(16), divider, h - sp(16), fill=theme.blend_hex(p["fg"], p["bar_bg"], .14))
+            canvas.create_line(divider, row - sp(10), divider, row + sp(10),
+                               fill=theme.blend_hex(p["fg"], p["bar_bg"], .14))
+        for y in (h - sp(10), h - sp(6)):  # the drag handle under the pill
+            canvas.create_line(sp(9) + mw // 2 - sp(11), y, sp(9) + mw // 2 + sp(11), y, width=sp(1.6),
+                               fill=theme.blend_hex(p["fg"], p["bar_bg"], .5))
         self._tool_left = divider + sp(8)
         self._paint_tools()
         self._aim_tools()
         for i, (label, _) in enumerate(self._tools.values()):
             x = self._tool_left + i * sp(32)
-            reveal(label, x + sp(32), x=x, y=(h - sp(32)) // 2)
+            reveal(label, x + sp(32), x=x, y=row - sp(16))
 
         canvas = self._pill
         canvas.delete("all")
         canvas.configure(width=mw, height=mh, bg=p["bar_bg"])
-        canvas.place(x=sp(9), y=h // 2, anchor="w")
+        canvas.place(x=sp(9), y=row - mh // 2)
         opacity = .135 if self._appearance == "dark" else .09
         fill = theme.blend_hex(accent, p["bar_bg"], .25 if focus == self._pill else opacity)
         if stopping:
             fill, title, wave = "#FF375F", stop, False
-        pill = bar.crop((sp(9), (h - mh) // 2, sp(9) + mw, (h - mh) // 2 + mh))
+        pill = bar.crop((sp(9), row - mh // 2, sp(9) + mw, row - mh // 2 + mh))
         pill.alpha_composite(theme.rounded(mw, mh, mh // 2, fill))
         if not wave:
             icon = "stop" if stopping else "mic_off" if not self.live_on else "rerun"
@@ -580,19 +595,19 @@ class RichWindowsUIMixin:
                                   p["secondary"] if self.live_on and self._mic not in lit else tone)
         button.alpha_composite(glyph, ((sp(30) - glyph.width) // 2,) * 2)
         _set_image(self._mic, button)
-        reveal(self._mic, end, x=end, y=h // 2, anchor="e")
+        reveal(self._mic, end, x=end, y=row, anchor="e")
         end -= sp(30) + sp(5)
         if filled:
             button = theme.rounded(sp(30), sp(30), sp(15), p["blue"], background=p["bar_bg"])
             glyph = theme.render_icon("send", sp(19), "#FFFFFF")
             button.alpha_composite(glyph, ((sp(30) - glyph.width) // 2,) * 2)
             _set_image(self._send, button)
-            reveal(self._send, end, x=end, y=h // 2, anchor="e")
+            reveal(self._send, end, x=end, y=row, anchor="e")
             end -= sp(30) + sp(7)
         else:
             self._send.place_forget()
         start = mw + sp(20)
-        position = dict(x=start, y=h // 2, anchor="w", width=max(1, end - start), height=sp(28))
+        position = dict(x=start, y=row, anchor="w", width=max(1, end - start), height=sp(28))
         self.entry.configure(font=self._font(15), bg=p["bar_bg"], fg=p["fg"], insertbackground=p["action"],
                              selectbackground=p["accent"], selectforeground="white")
         reveal(self.entry, end, **position)
@@ -691,9 +706,11 @@ class RichWindowsUIMixin:
 
     def _rich_on_drag_move(self, event):
         left, top, right, bottom = self._area
-        x = min(max(left, event.x_root - self._drag_origin[0]), right - self._shown_w)
+        # Aim with the folded bar, so an open one can still be parked in the right corner.
+        dock = min(max(left, event.x_root - self._drag_origin[0]), right - self._folded_w)
+        x = min(dock, right - self._shown_w)
         y = min(max(top, event.y_root - self._drag_origin[1]), bottom - self._bar_h)
-        if not self._dragging and math.dist(self._bar_xy, (x, y)) < self._sp(3):
+        if not self._dragging and math.dist(self._bar_xy, (dock, y)) < self._sp(3):
             return
         self._dragging = True
         if self._motion and getattr(self.root, "glass_surface", None):
@@ -702,7 +719,7 @@ class RichWindowsUIMixin:
             self._glint_y.speed = max(-18, min(18, (self._bar_xy[1] - y) / self.dpi_scale))
             self._animate_glass()
         self._bar_xy = x, y
-        self._dock_x = x
+        self._dock_x = dock
         self.root.geometry(f"+{x}+{y}")
         self._position_cards()
 

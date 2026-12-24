@@ -170,8 +170,9 @@ class _Lens:
             alpha = round(255 * opacity * (.10 + .90 * (1 - (1 - k)**1.32)))
             _invoke(color, 7, U(rgb | alpha))
 
-    def resize(self, panel, refs, w, h, r):
-        _invoke(self.surface, 11, _Size(w, h))
+    def resize(self, panel, refs, w, h, r, full):
+        # The surface holds the full window. The transform below places its visible part.
+        _invoke(self.surface, 11, _Size(full, h))
         # Gradient endpoints are relative, but projection uses physical pixels.
         # Weight x and y equally on both the wide bar and the shorter cards.
         dx = 2 * h**2 / (w**2 + h**2)
@@ -195,9 +196,11 @@ class _Lens:
             if transform:
                 # A quadratic profile flattens to 1:1 scale at the frosted center.
                 curve = (1 - t)**2
-                _invoke(transform, 9, _Size(width / 2, height / 2))
-                _invoke(transform, 17, _Size((w + min(w * .45, r * 7.8) * curve) / width,
-                                             (h + r * 4 * curve) / height))
+                scale = (w + min(w * .45, r * 7.8) * curve) / width * full / w
+                # Keep the middle of the visible part in the middle of the layer.
+                center = width / 2 * (scale * w / full - 1) / (scale - 1)
+                _invoke(transform, 9, _Size(center, height / 2))
+                _invoke(transform, 17, _Size(scale, (h + r * 4 * curve) / height))
 
     def refresh(self):
         # VisualSurface caches the previous desktop until its source changes.
@@ -393,7 +396,15 @@ class _Surface:
             _invoke(self.silhouette, 7, self.mask)
             image = refs.query(self.silhouette, "1527540d-42c7-47a6-a408-668f79a90dfb")
             brush = refs.create(engine.base, 24, image)
-            _invoke(children, 9, self.visual)
+            backdrop = self.visual
+            if refract:
+                # The lens draws every visible pixel, so only let it capture the backdrop. Clipping
+                # or resizing that, or the window, blanks the lens for a frame and darkens the rim.
+                hidden = refs.create(engine.base, 9)  # CreateContainerVisual
+                _invoke(refs.create(hidden, 6), 9, self.visual)
+                backdrop = refs.query(hidden, "117e202d-a859-4c89-873b-c2aa566788e3")
+                _invoke(backdrop, 23, F(0))  # IVisual.Opacity
+            _invoke(children, 9, backdrop)
             shadow = refs.create(engine.v2, 10)
             _invoke(shadow, 7, F(pad * .80))  # BlurRadius
             _invoke(shadow, 13, _Offset(0, pad * .26, 0))
@@ -453,7 +464,8 @@ class _Surface:
             self.phase = 1 - self.phase
             _invoke(self.frost_source, 9, _Size(self.phase / 64, 0))
 
-    def sync(self, x, y, w, h):
+    def sync(self, x, y, w, h, full):
+        """Cover the left w pixels of a window that is full pixels wide."""
         if self.ink:
             self.ink.sync(x, y, w, h)
         if bool(self.ink) != self.frost_enabled:
@@ -463,22 +475,23 @@ class _Surface:
             _invoke(self.frost, 19, ct.c_bool(self.frost_enabled))
             self.size = None
         extra = self.lens.extra if self.lens else 0
-        x, y, w, h = x - extra, y - extra, w + 2*extra, h + 2*extra
-        if (w, h) != self.size:
+        x, y, w, h, full = x - extra, y - extra, w + 2*extra, h + 2*extra, full + 2*extra
+        if (w, h, full) != self.size:
             refs = _Refs()
             try:
                 _invoke(self.root, 36, _Size(w, h))
-                _invoke(self.visual, 36, _Size(w, h))  # IVisual.Size
+                _invoke(self.visual, 36, _Size(full, h))  # IVisual.Size
                 r = min(self.radius + extra, h / 2, w / 2)
                 v = _Size(r, r)
                 clip = refs.create(self.engine.v7, 10, F(0), F(0), F(w), F(h), v, v, v, v)
                 geometry = refs.query(clip, "1ccd2a52-cfc7-4ace-9983-146bb8eb6a3c")
-                _invoke(self.visual, 15, geometry)  # IVisual.Clip
+                if not self.lens:
+                    _invoke(self.visual, 15, geometry)  # IVisual.Clip
                 _invoke(self.mask, 36, _Size(w, h))
                 _invoke(self.mask, 15, geometry)
                 _invoke(self.silhouette, 11, _Size(w, h))
                 if self.lens:
-                    self.lens.resize(self, refs, w, h, r)
+                    self.lens.resize(self, refs, w, h, r, full)
                 if self.frost_enabled:
                     extent = _Size(w + 2 * self.frost_pad, h + 2 * self.frost_pad)
                     _invoke(self.frost_base, 36, extent)
@@ -486,14 +499,14 @@ class _Surface:
                     _invoke(self.frost, 36, _Size(w, h))
                     for sample in self.samples:
                         _invoke(sample, 36, extent)
-                self.size = w, h
+                self.size = w, h, full
             finally:
                 refs.close()
         self.refresh()
         p = self.pad
         # Directly below the matching foreground, without activating or raising it.
         if not ct.windll.user32.SetWindowPos(P(self.hwnd), P(self.ink.hwnd if self.ink else self.owner), x - p, y - p,
-                                             w + 2*p, h + 2*p, 0x50):
+                                             full + 2*p, h + 2*p, 0x50):
             raise ct.WinError()
 
     def close(self):
@@ -616,7 +629,7 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
                 return
         elif not user.GetWindowRect(P(owner), ct.byref(bounds)):
             return
-        w, h = win.glass_width or bounds.right - bounds.left, bounds.bottom - bounds.top
+        w, h = bounds.right - bounds.left, bounds.bottom - bounds.top
         if min(w, h) < 2:
             return
         try:
@@ -640,7 +653,7 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
                 if timer is not None:
                     win.after_cancel(timer)
                     timer = None
-            surface.sync(bounds.left, bounds.top, w, h)
+            surface.sync(bounds.left, bounds.top, win.glass_width or w, h, w)
             if timer is None and (win.glass_fill or win.glass_clear):
                 refresh()
         except (OSError, AttributeError):

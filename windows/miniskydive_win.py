@@ -1171,7 +1171,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
         if getattr(self, "_rich_ui", False):
             self._tick_rich_waveform()
-            self._fold_when_left()
+            self._follow_pointer()
             reply_win = getattr(self, "_reply_win", None)
             if reply_win is not None and now >= getattr(self, "_reply_expiry", 0.0):
                 self._clear_reply()
