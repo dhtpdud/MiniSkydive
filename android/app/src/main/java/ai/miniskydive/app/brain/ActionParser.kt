@@ -33,11 +33,14 @@ object ActionParser {
         "停", "停下", "停一下", "停下来", "暂停", "停止", "停止操作", "停止运行",
         "别动", "不要动", "别乱动", "别点了", "别操作了", "别执行了",
         "算了", "取消", "不用了", "不做了", "结束", "结束任务", "退出操作", "退出任务",
-        "stop", "cancel", "halt", "abort", "pause", "end"
+        "stop", "cancel", "halt", "abort", "pause", "end",
+        "멈춰", "멈춰줘", "멈춰주세요", "그만", "그만해", "그만해줘", "중지", "중단", "정지", "스톱", "취소", "취소해", "취소해줘", "됐어",
+        "작업중지", "작업종료", "실행중지"
     )
     private val EXIT_PHRASES = setOf(
         "退出", "退出悬浮窗", "关闭悬浮窗", "关掉悬浮窗", "退出助手", "关闭助手", "关闭",
-        "exit", "quit", "closeoverlay", "quitapp"
+        "exit", "quit", "closeoverlay", "quitapp",
+        "종료", "종료해", "종료해줘", "종료해주세요", "앱종료", "앱종료해줘", "캡슐종료", "캡슐종료해줘", "캡슐닫아줘"
     )
     private val CLEAR_KEYWORDS = listOf(
         "清除画笔", "擦掉", "清除墨迹", "清屏", "把画擦掉", "clear ink", "clear screen", "erase ink"
