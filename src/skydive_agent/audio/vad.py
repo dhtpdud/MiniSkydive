@@ -25,6 +25,10 @@ def rms_dbfs(pcm16: bytes) -> float:
     return 20.0 * math.log10(math.sqrt(mean_sq) / 32768.0)
 
 
+# Audio kept from just before speech is detected; without it the first consonant is cut ("헤이" is heard as "이")
+_PRE_ROLL_MS = 300
+
+
 @dataclass(frozen=True)
 class VADEvent:
     kind: Literal["speech_start", "speech_chunk", "speech_partial", "speech_end"]
@@ -78,20 +82,22 @@ class EnergyVAD:
         events: list[VADEvent] = []
 
         if not self._in_speech:
+            self._pre_roll.extend(chunk)
             if voiced:
                 self._voiced_ms += dur_ms
-                self._pre_roll.extend(chunk)
                 if self._voiced_ms >= self.cfg.start_ms:
                     self._in_speech = True
                     self._silence_ms = 0.0
-                    self._last_partial_ms = 0.0
                     initial = bytes(self._pre_roll)
+                    # Count the first partial's `partial_min_ms` from the speech, not from the audio kept before it
+                    lead_ms = len(initial) / self._bytes_per_ms - self._voiced_ms
+                    self._last_partial_ms = lead_ms + self.cfg.partial_min_ms - self.cfg.partial_interval_ms
                     self._pre_roll.clear()
                     self._utterance = bytearray(initial)
                     events.append(VADEvent("speech_start", initial, len(initial) / self._bytes_per_ms))
             else:
                 self._voiced_ms = 0.0
-                self._pre_roll.clear()
+                del self._pre_roll[: -(self.cfg.sample_rate * _PRE_ROLL_MS // 1000 * 2)]
             return events
 
         self._utterance.extend(chunk)
@@ -250,20 +256,22 @@ class SileroVAD:
             energy_ok = True if self._scorer is None else (rms_dbfs(win) >= self.cfg.speech_dbfs)
             voiced = energy_ok and (prob >= self.cfg.silero_threshold)
             if not self._in_speech:
+                self._pre_roll.extend(win)
                 if voiced:
                     self._voiced_ms += self._window_ms
-                    self._pre_roll.extend(win)
                     if self._voiced_ms >= self.cfg.start_ms:
                         self._in_speech = True
                         self._silence_ms = 0.0
-                        self._last_partial_ms = 0.0
                         initial = bytes(self._pre_roll)
+                        # Count the first partial's `partial_min_ms` from the speech, not from the audio kept before it
+                        lead_ms = len(initial) / self._bytes_per_ms - self._voiced_ms
+                        self._last_partial_ms = lead_ms + self.cfg.partial_min_ms - self.cfg.partial_interval_ms
                         self._pre_roll.clear()
                         self._utterance = bytearray(initial)
                         events.append(VADEvent("speech_start", initial, len(initial) / self._bytes_per_ms, prob))
                 else:
                     self._voiced_ms = 0.0
-                    self._pre_roll.clear()
+                    del self._pre_roll[: -(self.cfg.sample_rate * _PRE_ROLL_MS // 1000 * 2)]
                 continue
             self._utterance.extend(win)
             total_ms = len(self._utterance) / self._bytes_per_ms

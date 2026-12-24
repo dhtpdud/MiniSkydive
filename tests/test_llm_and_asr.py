@@ -335,6 +335,19 @@ def _jpeg(color: tuple[int, int, int] = (40, 80, 140)) -> bytes:
     return buf.getvalue()
 
 
+@pytest.mark.parametrize("backend", ["energy", "silero"])
+def test_vad_keeps_the_quiet_onset_before_speech(backend):
+    cfg = VADConfig(backend=backend, start_ms=90, hangover_ms=90, partial_min_ms=300, partial_interval_ms=250)
+    vad = EnergyVAD(cfg) if backend == "energy" else SileroVAD(cfg, prob_fn=lambda w: float(max(w) > 1))
+    vad.reset()
+    quiet, loud, silence = b"\x01\x00" * 512, b"\x00\x40" * 512, bytes(1024)
+    events = [e for win in [silence] * 40 + [quiet] * 5 + [loud] * 20 + [silence] * 10 for e in vad.feed(win)]
+    end = next(e for e in events if e.kind == "speech_end")
+    assert quiet * 5 + loud * 20 in end.pcm and len(end.pcm) < 32 * (300 + 25 * 32 + 200)
+    first = next(e for e in events if e.kind == "speech_partial")
+    assert 300 <= first.pcm.count(loud) * 32 <= 340  # `partial_min_ms` still counts speech only
+
+
 def test_vad_emits_periodic_speech_partial_events_while_speaking() -> None:
     cfg = VADConfig(
         backend="silero",
