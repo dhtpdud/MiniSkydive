@@ -362,6 +362,7 @@ def test_standby_does_not_cut_off_the_rest_of_the_users_sentence(tmp_path):
         t = np.arange(12000) / 24000
         talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
         await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)  # the user goes on speaking
+        await asyncio.sleep(0.02)  # the clock of Python 3.12 on Windows moves in steps of 16 ms
         llm.gate.set()
         await _until(lambda: not session._awake)
         await _say(session, "말고 강아지 영상 틀어줘")
