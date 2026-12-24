@@ -9,12 +9,12 @@ MiniSkydive runs natively on Windows 10 & Windows 11 (x64) with a lightweight na
    - Extracts to `%LOCALAPPDATA%\Programs\MiniSkydive` and creates a **MiniSkydive** shortcut on your Desktop & Start Menu.
    - Automatically bootstraps an isolated Python 3.12 runtime on first launch (even if Python is not installed) and pre-bundles offline `silero_vad.onnx` & `SenseVoice-Small int8`.
    - Launches the windowless native `MiniSkydive.exe` GUI floating bar.
-3. Click **`⚙`** on the bottom Floating Bar:
+3. Click the status pill at the bottom of the screen to open the Floating Bar (it folds back when you click elsewhere), then click **`⚙`**:
    - Choose **`HTTP VLM`**, **`OpenAI Realtime`** (auto-fills `wss://api.openai.com/v1/realtime` & `gpt-4o-realtime-preview`), or **`Gemini Live`** (auto-fills `BidiGenerateContent` & `gemini-2.0-flash-live-001`), and enter your API Key.
    - Toggle **`↖ Virtual AI Cursor ON / OFF`** to show or hide the smooth click-through AI pointer indicator.
    - Set **`Capture max edge`** (640–3840) and **`Capture JPEG quality`** (30–95) for screen frames — the same values live in `config.toml`'s `[agent] watch_max_edge` / `jpeg_quality`, and the client re-syncs them from `/v1/config` on every connect/reconnect.
    - Click **`Save & Apply`** — switches protocol/model live without restarting the app.
-4. Speak or type commands — press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening.
+4. Speak or type commands — hover the status pill while a task runs and click **Stop**, or press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening.
 
 ## Option 2 · Run from Source on Windows
 

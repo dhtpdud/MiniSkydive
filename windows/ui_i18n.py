@@ -34,6 +34,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_api": "API URL, Model & Key",
         "tip_activity": "Recent runs & quit",
         "tip_settings": "Settings",
+        "tip_mute": "Mute microphone",
+        "tip_unmute": "Unmute microphone",
         # Cards & drawers
         "card_reply_kicker": "MiniSkydive",
         "card_voice_kicker": "LIVE VOICE",
@@ -166,6 +168,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_api": "API 地址、模型与密钥",
         "tip_activity": "最近任务与退出",
         "tip_settings": "设置",
+        "tip_mute": "关闭麦克风",
+        "tip_unmute": "开启麦克风",
         # Cards & drawers
         "card_reply_kicker": "MiniSkydive",
         "card_voice_kicker": "实时语音",

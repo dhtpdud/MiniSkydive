@@ -9,12 +9,12 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
    - 自动解压安装至 `%LOCALAPPDATA%\Programs\MiniSkydive` 并创建桌面与开始菜单快捷方式；
    - 首次启动自动准备独立 Python 3.12 运行环境（无需提前安装 Python），并内置离线 `silero_vad.onnx` 与 `SenseVoice-Small int8`；
    - 自动拉起无黑框原生 `MiniSkydive.exe` 悬浮栏。
-3. 点击底部悬浮栏右侧 **`⚙`** 设置按钮：
+3. 点击屏幕底部的状态按钮展开悬浮栏（点击其他位置会自动收起），再点击右侧 **`⚙`** 设置按钮：
    - 一键选择 **`HTTP VLM`**、**`OpenAI Realtime`**（自动填充 `wss://api.openai.com/v1/realtime` 与 `gpt-4o-realtime-preview`）或 **`Gemini Live`**（自动填充 `BidiGenerateContent` 与 `gemini-2.0-flash-live-001`），填入对应 API Key；
    - 按需开启或关闭 **`↖ Virtual AI Cursor ON / OFF`** 虚拟鼠标平滑滑行指示器；
    - 可按需设置 **`Capture max edge`**（640–3840）与 **`Capture JPEG quality`**（30–95）调整抓帧分辨率 / JPEG 质量（同一组值保存在 `config.toml` 的 `[agent] watch_max_edge` / `jpeg_quality`，Windows 客户端每次连接 / 重连会从 `/v1/config` 同步）；
    - 点击 **`Save & Apply`** 即可免重启实时生效。
-4. 直接开口或输入指令控制电脑；随时开口或按 **`Esc`** 打断，连按两次 **`Esc × 2`** 暂停监听。
+4. 直接开口或输入指令控制电脑；随时开口、按 **`Esc`**，或在任务执行时将鼠标移到状态按钮上并点击 **停止** 即可打断，连按两次 **`Esc × 2`** 暂停监听。
 
 ## 方式二 · 从源码在 Windows 上运行
 

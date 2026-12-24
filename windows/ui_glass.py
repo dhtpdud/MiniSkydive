@@ -546,6 +546,13 @@ def tint(win, fill, *, clear=False, opacity=None):
         win.glass_sync()
 
 
+def fit(win, width):
+    """Cover only the left part of a window. Resizing the window itself flashes unpainted pixels."""
+    if hasattr(win, "glass_sync"):
+        win.glass_width = width
+        win.glass_sync()
+
+
 def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None, clear=False):
     """Keep the native glass and optional ink layer in step with a Tk window."""
     if not _enabled():
@@ -559,7 +566,7 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
     if _local.engine is None:
         return
     user = ct.windll.user32
-    win.glass_surface = None
+    win.glass_surface = win.glass_width = None
     win.glass_fill, win.glass_clear, win.glass_opacity = fill, clear, opacity
     disabled = False
     timer = None
@@ -609,7 +616,7 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
                 return
         elif not user.GetWindowRect(P(owner), ct.byref(bounds)):
             return
-        w, h = bounds.right - bounds.left, bounds.bottom - bounds.top
+        w, h = win.glass_width or bounds.right - bounds.left, bounds.bottom - bounds.top
         if min(w, h) < 2:
             return
         try:
