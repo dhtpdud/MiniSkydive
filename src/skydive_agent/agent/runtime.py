@@ -573,6 +573,16 @@ class SkyDiveRuntime:
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
+    def restore_standing_requests(self, requests: list[str]) -> None:
+        """Carry on with what the user asked for before a restart."""
+        self._active_watch_items = list(requests)
+        self.memory.append_user(
+            "[STANDING REQUESTS FROM BEFORE THIS LAUNCH] The user has not ended these. Keep following them until they do:\n"
+            + "\n".join(f"- {r}" for r in requests),
+            tag="standing_requests",
+        )
+        self.memory.append_assistant("Understood — I keep following them.", tag="standing_requests_ack")
+
     async def stop_current(self, reason: str = "user_stop") -> None:
         self._cancel_event.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
@@ -1527,7 +1537,9 @@ class SkyDiveRuntime:
                         for r in step_results
                         if r.command.verb in ("say", "label") and str(r.command.args.get("text", "")).strip()
                     ]
-                    if spoken_lines and self._user_request_count > 0 and not self._cancel_event.is_set():
+                    # Requests restored after a restart must be resolved too, or a one-time alert would repeat
+                    has_requests = self._user_request_count > 0 or bool(self._active_watch_items)
+                    if spoken_lines and has_requests and not self._cancel_event.is_set():
                         cleanup = await self.reflector.cleanup_proactive_state(
                             spoken_summary="\n".join(spoken_lines),
                             current_watches=list(self._active_watch_items),
@@ -1843,7 +1855,8 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
             if acted_any:
-                await self._emit("task.completed", status=final_status, goal=goal, total_steps=step)
+                await self._emit("task.completed", status=final_status, goal=goal, total_steps=step,
+                                 source=source, gui=any_gui_executed_in_task)
             return result
         except asyncio.CancelledError:
             raise

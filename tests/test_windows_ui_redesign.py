@@ -13,7 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import pytest
 
-from windows import miniskydive_win, ui_glass, ui_i18n, ui_theme
+from windows import miniskydive_win, ui_components, ui_glass, ui_i18n, ui_theme
 
 
 def test_i18n_key_parity_and_resolution() -> None:
@@ -335,12 +335,37 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
     monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
                         lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "",
-                                 "voice": {"wake_enabled": False}})
+                                 "voice": {"wake_enabled": False}, "keep_requests": True})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
     assert posted[0][1]["voice"] == {"wake_enabled": False}
+    assert posted[0][1]["keep_requests"] is True
+
+
+def test_switches_tell_the_brain_what_it_needs_to_know():
+    from unittest.mock import MagicMock, patch
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._sp, client.p, client._label = int, MagicMock(), MagicMock()
+    client._save_settings_fn, client._post_config = MagicMock(), MagicMock()
+    client._clear_virtual_cursor, client._clear_rich_caption = MagicMock(), MagicMock()
+    client.keep_requests_enabled, client.virtual_cursor_enabled, client.route_replies_to_captions = False, True, True
+    for attr, sent in (("keep_requests_enabled", {"keep_requests": True}),
+                       ("virtual_cursor_enabled", {"virtual_cursor": False}),
+                       ("route_replies_to_captions", None)):
+        client._save_settings_fn.reset_mock()
+        client._post_config.reset_mock()
+        with patch.object(ui_components, "_set_image"), patch.object(ui_components.theme, "render_switch"), \
+                patch.object(ui_components, "_bind_click") as bind:
+            client._switch(MagicMock(), attr)
+            bind.call_args.args[1]()  # click
+        client._save_settings_fn.assert_called_once_with(sent or {attr: False})
+        assert [c.args for c in client._post_config.call_args_list] == ([(sent,)] if sent else [])
+    client._clear_virtual_cursor.assert_called_once()
+    client._clear_rich_caption.assert_called_once()
+
 
 def test_glass_rim_is_clipped_and_leaves_entry_surface_seamless():
     for appearance in ("light", "dark"):
@@ -421,7 +446,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
     client.theme_pref, client.ui_language_pref = "dark", "ko"
-    client.virtual_cursor_enabled = client.route_replies_to_captions = True
+    client.virtual_cursor_enabled = client.route_replies_to_captions = client.keep_requests_enabled = True
     drawn = []
     client._draw_detail = lambda _page, tab: drawn.append(tab)
 

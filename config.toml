@@ -35,6 +35,7 @@ compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
 runs_dir = "runs"
+keep_requests = false  # true = carry on with ongoing requests ("subtitle every English line") after a restart
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR
