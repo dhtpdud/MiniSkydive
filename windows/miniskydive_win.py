@@ -1365,7 +1365,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         for key in ("endpoint", "model"):
             if saved.get(f"asr_{key}"):
                 asr_sec[key] = _clean_ascii_field(str(saved[f"asr_{key}"]))
-        if saved.get("asr_api_key"):
+        if "asr_api_key" in saved:  # "" keeps the environment's key away from this server
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
             cfg_payload["asr"] = asr_sec

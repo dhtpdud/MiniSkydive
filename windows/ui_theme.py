@@ -474,6 +474,8 @@ def render_icon(name: str, size: int, color_hex: str, *, bg_hex: str | None = No
         for xx in (0.24, 0.40, 0.56, 0.72):
             d.rectangle([ss * xx, ss * 0.40, ss * (xx + 0.08), ss * 0.48], fill=col)
         d.rectangle([ss * 0.28, ss * 0.56, ss * 0.72, ss * 0.64], fill=col)
+    elif name == "check":
+        d.line([p(0.20, 0.52), p(0.42, 0.74), p(0.80, 0.28)], fill=col, width=int(lw * 1.6), joint="curve")
     elif name == "close":
         d.line([p(0.28, 0.28), p(0.72, 0.72)], fill=col, width=max(2, int(lw * 1.15)))
         d.line([p(0.72, 0.28), p(0.28, 0.72)], fill=col, width=max(2, int(lw * 1.15)))

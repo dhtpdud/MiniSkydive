@@ -12,6 +12,7 @@ import time
 import urllib.request
 import uuid
 import webbrowser
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -115,9 +116,51 @@ def _voice_fields(voice):
     }
 
 
+# What an exported settings file holds, each with a pattern for its text or a type. Anyone may have written the file.
+_FILE_PROFILE = {"id": r"\w+", "name": ".*", "dialect": r"\w*", "url": ".*", "model": ".*", "effort": r"\w*",
+                 "web_search": "[01]", "instructions": ".*"}
+_FILE_FORM = {
+    "fast_profile": r"\w*", "planner_profile": r"\w*", "agent_mode": "normal|deep", "common_instructions": ".*",
+    "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
+    "device_target": r"\w+", "wake_enabled": "[01]", "wake_words": ".*", "wake_idle": r"\d{1,4}(\.\d+)?",
+    "wake_standby": "[01]",
+}
+_FILE_GENERAL = {
+    "theme": "auto|light|dark|glass", "ui_language": r"[\w-]+", "virtual_cursor": bool, "keep_requests": bool,
+    "route_replies_to_captions": bool, "show_in_recordings": bool, "route_min_actions": int, "route_max_mb": int,
+}
+_GENERAL_ATTR = {"theme": "theme_pref", "ui_language": "ui_language_pref", "virtual_cursor": "virtual_cursor_enabled",
+                 "keep_requests": "keep_requests_enabled"}  # the others are named alike
+_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "route_min_actions", "route_max_mb")
+
+
+def read_settings_file(text):
+    """The settings and profiles in an exported file. ValueError when anything in it does not fit."""
+    def fits(value, kind):
+        if isinstance(kind, str):
+            return isinstance(value, str) and re.fullmatch(kind, value, re.S)
+        return type(value) is kind
+
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("app") != "MiniSkydive":
+        raise ValueError("not a MiniSkydive settings file")
+    settings, profiles = data.get("settings"), data.get("profiles")
+    if not isinstance(settings, dict) or not isinstance(profiles, list) or not all(isinstance(p, dict) for p in profiles):
+        raise ValueError("no settings or profiles")
+    checks = {**_FILE_FORM, **_FILE_GENERAL, "asr_api_key": ".*"}
+    settings = {k: v for k, v in settings.items() if k in checks}
+    profiles = [{"token": "", **{k: v for k, v in p.items() if k in _FILE_PROFILE or k == "token"}} for p in profiles]
+    bad = [k for k, v in settings.items() if not fits(v, checks[k])]
+    bad += [k for p in profiles for k, kind in {**_FILE_PROFILE, "token": ".*"}.items() if not fits(p.get(k), kind)]
+    if bad or not profiles or len({p["id"] for p in profiles}) < len(profiles):
+        raise ValueError(f"bad values: {bad or 'profiles'}")
+    return settings, profiles
+
+
 class RichWindowsUIMixin:
     wake_word = ""  # shown in hints; empty when the brain needs no wake word
     voice_enrolled = False
+    _export_keys = False  # ticked anew each time
 
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
@@ -299,25 +342,54 @@ class RichWindowsUIMixin:
                        accent_hex=p["green"], off_hex=p["switch_off"], bg_hex=parent["bg"]))
 
         def toggle():
-            value = not getattr(self, attr)
-            setattr(self, attr, value)
-            if attr == "show_in_recordings":
-                self._save_settings_fn({attr: value})
-                show_overlays_to_recorders(value)
-            elif attr == "route_replies_to_captions":
-                self._save_settings_fn({attr: value})
-                self._clear_rich_caption()
-            else:  # the brain needs to know these too
-                if attr == "virtual_cursor_enabled" and not value:
-                    self._clear_virtual_cursor()
-                key = attr.removesuffix("_enabled")
-                self._save_settings_fn({key: value})
+            value, key = not getattr(self, attr), attr.removesuffix("_enabled")
+            self._save_settings_fn({key: value})
+            self._apply_general(attr, value)
+            if key in _BRAIN_NEEDS:
                 self._post_config({key: value})
             draw()
 
         draw()
         _bind_click(switch, toggle)
         switch.pack(side="right")
+
+    def _apply_general(self, attr, value):
+        """What a setting on the General tab changes in this window at once."""
+        setattr(self, attr, value)
+        if attr == "show_in_recordings":
+            show_overlays_to_recorders(value)
+        elif attr == "route_replies_to_captions":
+            self._clear_rich_caption()
+        elif attr == "virtual_cursor_enabled" and not value:
+            self._clear_virtual_cursor()
+        elif attr in ("theme_pref", "ui_language_pref"):
+            self._change_appearance()
+
+    def _checkbox(self, parent, text, checked, command):
+        sp, p = self._sp, self.p
+        box, title, size = self._label(parent), self._type(text, 12, p["fg"]), sp(16)
+
+        def draw(focused=False):
+            mark = theme.rounded(size, size, sp(4), p["blue"] if checked else p["field"],
+                                 edge=p["accent"] if focused else p["border"], background=parent["bg"])
+            if checked:
+                mark.alpha_composite(theme.render_icon("check", size, "#FFFFFF"))
+            image = Image.new("RGBA", (size + sp(7) + title.width, max(size, title.height)), parent["bg"])
+            image.alpha_composite(mark, (0, (image.height - size) // 2))
+            image.alpha_composite(title, (size + sp(7), (image.height - title.height) // 2))
+            _set_image(box, image)
+
+        def toggle():
+            nonlocal checked
+            checked = not checked
+            draw(self._focused() == box)
+            command(checked)
+
+        draw()
+        _bind_click(box, toggle)
+        box.bind("<FocusIn>", lambda _e: draw(True))
+        box.bind("<FocusOut>", lambda _e: draw())
+        return box
 
     def _status_visual(self, raw_status: str) -> tuple[str, str, bool, bool]:
         p = self.p
@@ -1193,6 +1265,7 @@ class RichWindowsUIMixin:
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
         # Keys are kept per profile and server; the ones an older version saved have only the server.
         self._key_origin = url_origin(saved.get("url") or "")
+        self._asr_origin = url_origin(saved["asr_endpoint"]) if saved.get("asr_endpoint") else ""  # blank: not known yet
         self._keys = dict(saved.get("api_keys") or {})
         if saved.get("token"):
             self._keys[self._key_origin] = saved["token"]
@@ -1201,12 +1274,8 @@ class RichWindowsUIMixin:
         if not self._profiles:
             self._add_profile(saved.get("dialect") or "deepseek", saved.get("url") or "", saved.get("model") or "",
                               saved.get("effort") or "low")
-        ids = [p["id"] for p in self._profiles]
-        if f["fast_profile"].get() not in ids:
-            f["fast_profile"].set(ids[0])
-        if f["planner_profile"].get() not in ids:
-            f["planner_profile"].set("")  # the same as the acting one
-        self._edit_profile(ids[0] if len(ids) == 1 else "")
+        self._settle_roles()
+        self._export_keys = False
         initial = {k: var.get() for k, var in f.items()}
         # What an older version saved still acts with as little thinking as possible, whatever effort is shown.
         notice = self._notice = "unsaved" if saved.get("url") and not saved.get("profiles") else ""
@@ -1239,6 +1308,8 @@ class RichWindowsUIMixin:
                 if self._settings_win:
                     self._update_connection()
                 self._key_origin = url_origin(url)
+                if asr.get("endpoint"):
+                    self._asr_origin = url_origin(asr["endpoint"])
                 self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
                                         asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
                 if any(f[k].get() != val for k, val in initial.items()):
@@ -1257,6 +1328,14 @@ class RichWindowsUIMixin:
             self.ui_queue.put(("ui_callback", populate))
 
         threading.Thread(target=sync, daemon=True).start()
+
+    def _settle_roles(self):
+        f, ids = self._form, [p["id"] for p in self._profiles]
+        if f["fast_profile"].get() not in ids:
+            f["fast_profile"].set(ids[0])
+        if f["planner_profile"].get() not in ids:
+            f["planner_profile"].set("")  # the same as the acting one
+        self._edit_profile(ids[0] if len(ids) == 1 else "")
 
     def _refresh_form(self):
         if self._settings_win:
@@ -1359,6 +1438,11 @@ class RichWindowsUIMixin:
         saved = profile_llm({**self._edited(), "token": ""}, self._keys)["token"]
         return bool(saved) or (origin == self._key_origin and self._has_secret["token"])
 
+    def _asr_key_fits(self):
+        """Whether the speech key, wherever it is kept, belongs to the server now typed in."""
+        endpoint = self._form["asr_endpoint"].get().strip()
+        return not (endpoint and self._asr_origin) or url_origin(endpoint) == self._asr_origin
+
     def _llm_draft(self):
         return profile_llm(self._edited(), self._keys)
 
@@ -1423,7 +1507,8 @@ class RichWindowsUIMixin:
             return t("test_no_vision"), "amber"
         return t("test_ok", s=f"{result['ms'] / 1000:.1f}"), "emerald"
 
-    def _save_form(self, quick=False):
+    def _save_form(self, quick=False, also=None):
+        """`also`: settings from outside the form that the brain needs in the same request."""
         if self._saving:
             return
         f = self._form
@@ -1461,7 +1546,14 @@ class RichWindowsUIMixin:
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
                 record.pop(k, None)
-        saved_keys = self._load_settings_fn().get("api_keys") or {}
+        saved = self._load_settings_fn()
+        if not self._asr_key_fits():  # this key, too, waits until its own server is used again
+            if saved.get("asr_api_key"):
+                self._keys["asr@" + self._asr_origin] = saved["asr_api_key"]
+            record.setdefault("asr_api_key", self._keys.get("asr@" + url_origin(record["asr_endpoint"]), ""))
+        if record["asr_endpoint"]:
+            self._asr_origin = url_origin(record["asr_endpoint"])
+        saved_keys = saved.get("api_keys") or {}
         for p in self._profiles:
             origin, key = url_origin(p["url"]), profile_llm(p, self._keys)["token"]
             if key:
@@ -1482,15 +1574,16 @@ class RichWindowsUIMixin:
         payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "web_search", "instructions", "token",
                                              "agent_mode", "common_instructions", "voice") if k in record}
         payload["fast_llm"] = acting_llm(acting, self._keys)
-        payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
+        payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k in ("asr_mode", "asr_api_key"))}
+        payload.update(also or {})
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
         self._save_settings_fn(record)
         for p in self._profiles:
             p["token"] = ""
         f["token"].set("")
-        if record.get("asr_api_key"):
-            self._has_secret["asr_api_key"] = True
+        if "asr_api_key" in record:
+            self._has_secret["asr_api_key"] = bool(record["asr_api_key"])
             f["asr_api_key"].set("")
         self._saving = True
         self._notice = "applying"
@@ -1505,6 +1598,71 @@ class RichWindowsUIMixin:
                 self._refresh_form()
 
         self._post_config(payload, record.get("device_target"), callback=finished)
+
+    def _settings_file(self, *, with_keys):
+        """The form as it is now, saved or not."""
+        self._store_profile()
+        f = self._form
+        settings = {k: f[k].get() for k in _FILE_FORM if f["wake_enabled"].get() or not k.startswith("wake_")}
+        settings.update({k: getattr(self, _GENERAL_ATTR.get(k, k)) for k in _FILE_GENERAL})
+        profiles = [{k: p[k] for k in _FILE_PROFILE} for p in self._profiles]
+        if with_keys:
+            settings["asr_api_key"] = f["asr_api_key"].get().strip() or self._load_settings_fn().get("asr_api_key") or ""
+            for exported, p in zip(profiles, self._profiles):
+                exported["token"] = profile_llm(p, self._keys)["token"]
+        return {"app": "MiniSkydive", "settings": settings, "profiles": profiles}
+
+    def _export_settings(self):
+        from tkinter import filedialog, messagebox
+        t, win = self._t, self._settings_win
+        path = filedialog.asksaveasfilename(
+            parent=win, title=t("lbl_export"), defaultextension=".json", filetypes=[("JSON", "*.json")],
+            initialfile="MiniSkydive-settings-with-keys" if self._export_keys else "MiniSkydive-settings")
+        if not path or self._form is None:
+            return
+        try:
+            Path(path).write_text(json.dumps(self._settings_file(with_keys=self._export_keys), ensure_ascii=False, indent=2),
+                                  encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror(t("lbl_export"), t("export_failed", e=exc), parent=win)
+
+    def _import_settings(self):
+        from tkinter import filedialog, messagebox
+        t, win, f = self._t, self._settings_win, self._form
+        path = filedialog.askopenfilename(parent=win, title=t("lbl_import"), filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            settings, profiles = read_settings_file(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            messagebox.showerror(t("lbl_import"), t("import_failed"), parent=win)
+            return
+        if messagebox.askokcancel(t("lbl_import"), t("import_confirm"), parent=win) and self._form is f and not self._saving:
+            self._use_settings_file(settings, profiles)
+
+    def _use_settings_file(self, settings, profiles):
+        f = self._form
+        self._open = ""  # what was typed into the open profile goes away with it
+        f["token"].set("")
+        self._profiles = []
+        for p in profiles:
+            self._profiles.append({**p, "name": self._free_name(p["name"]) if p["name"] else self._profile_name(p["url"])})
+        for key in _FILE_FORM:
+            if key in settings:
+                f[key].set(settings[key])
+        f["asr_api_key"].set(settings.get("asr_api_key", ""))
+        self._settle_roles()
+        general = {k: settings[k] for k in _FILE_GENERAL if k in settings}
+        self._save_settings_fn(general)
+        self._settings_tab = "api"  # its footer tells how it went, and what is missing
+        for key, value in general.items():
+            attr = _GENERAL_ATTR.get(key, key)
+            if getattr(self, attr) != value:
+                self._apply_general(attr, value)
+        brain = {k: general[k] for k in _BRAIN_NEEDS if k in general}
+        self._save_form(also=brain)
+        if not self._saving:  # refused until something missing is filled in
+            self._post_config(brain)
 
     def _change_appearance(self):
         if not getattr(self, "_rich_ui", False):
@@ -1569,7 +1727,7 @@ class RichWindowsUIMixin:
                               highlightthickness=0, bd=0, bg=p["field"], fg=p["fg"], insertbackground=p["action"],
                               selectbackground=p["accent"], show="•" if secret else "")
         entry.place(x=sp(8), rely=.5, relwidth=1, width=-sp(16), anchor="w")
-        if secret and (self._token_saved() if key == "token" else self._has_secret[key]):
+        if secret and (self._token_saved() if key == "token" else self._has_secret[key] and self._asr_key_fits()):
             placeholder = self._t("ph_key_keep")
         hint = self._label(holder, placeholder, 12, color="muted", anchor="w", cursor="xterm")
         hint.configure(bg=p["field"])
@@ -2018,7 +2176,7 @@ class RichWindowsUIMixin:
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
-                    dict(self._has_secret), self._token_saved(), self._models,
+                    dict(self._has_secret), self._token_saved(), self._asr_key_fits(), self._models,
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
@@ -2154,6 +2312,21 @@ class RichWindowsUIMixin:
                             [(str(n), t(opt, n=n)) for n in sorted({*choices, current})], str(current), choose(key))
         self._label(group, t("desc_routes"), 12, color="secondary", wraplength=sp(420),
                     justify="left").pack(anchor="w", pady=(0, sp(7)))
+        group = self._group(body, "grp_backup")
+        row = self._row(group, "lbl_export", 46)
+        self._button(row, t("btn_export"), self._export_settings).pack(side="right")
+        warning = self._label(group, t("desc_export_keys"), 12, color="amber", wraplength=sp(420), justify="left")
+
+        def include(checked):
+            self._export_keys = checked
+            if checked:
+                warning.pack(anchor="w", pady=(0, sp(7)), after=row)
+            else:
+                warning.pack_forget()
+
+        self._checkbox(row, t("chk_export_keys"), self._export_keys, include).pack(side="right", padx=sp(12))
+        self._button(self._row(group, "lbl_import", 46), t("btn_import"), self._import_settings).pack(side="right")
+        include(self._export_keys)
 
     def _permissions(self, body):
         sp, t = self._sp, self._t

@@ -436,6 +436,161 @@ def test_ai_profiles_keep_their_own_server_key_model_and_effort():
     assert payload["fast_llm"] is None and payload["dialect"] == "gemini_live"
 
 
+CLAUDE, GROQ = "https://api.anthropic.com/v1", "https://api.groq.com/openai/v1"
+
+
+def _backup_client(monkeypatch, path, saved, *, agreed=True, **form):
+    """A settings form whose file dialogs all answer `path`, without opening any."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    client = _form_client(saved, **form)
+    client._settings_win = client._change_appearance = Mock()
+    client._clear_rich_caption = client._clear_virtual_cursor = Mock()
+    for attr, value in {"theme_pref": "auto", "virtual_cursor_enabled": True, "keep_requests_enabled": False,
+                        "route_replies_to_captions": True, "show_in_recordings": True, "route_min_actions": 3,
+                        "route_max_mb": 10}.items():
+        setattr(client, attr, value)
+    dialogs = client.dialogs = SimpleNamespace(
+        filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(path)), askopenfilename=Mock(return_value=str(path))),
+        messagebox=SimpleNamespace(showerror=Mock(), askokcancel=Mock(return_value=agreed)))
+    monkeypatch.setitem(sys.modules, "tkinter", dialogs)
+    return client
+
+
+def _two_profiles():
+    profile = {"dialect": "openai", "effort": "high", "web_search": "1", "instructions": "짧게\n말해."}
+    return {"profiles": [{**profile, "id": "aa", "name": "오푸스", "url": CLAUDE, "model": "opus"},
+                         {**profile, "id": "bb", "name": "빠름", "url": GROQ, "model": "llama"}],
+            "fast_profile": "bb", "planner_profile": "aa", "agent_mode": "deep", "common_instructions": "먼저 물어봐.",
+            "api_keys": {"aa@https://api.anthropic.com:443": "sk-claude", "bb@https://api.groq.com:443": "sk-groq"},
+            "url": CLAUDE, "model": "opus", "token": "sk-claude",
+            "asr_mode": "http", "asr_endpoint": "https://speech.example/v1", "asr_model": "whisper", "asr_api_key": "sk-speech",
+            "voice": {"wake_enabled": True, "wake_words": ["자비스"], "idle_timeout_s": 60.0, "auto_standby": False}}
+
+
+def test_an_export_holds_the_keys_only_when_asked(monkeypatch, tmp_path):
+    path = tmp_path / "out.json"
+    client = _backup_client(monkeypatch, path, _two_profiles())
+    client._edit_profile("bb")
+    client._form["token"].set("sk-typed")  # not saved yet
+    client._export_settings()
+    assert "sk-" not in path.read_text(encoding="utf-8") and "빠름" in path.read_text(encoding="utf-8")
+    client._export_keys = True
+    client._export_settings()
+    text = path.read_text(encoding="utf-8")
+    assert all(key in text for key in ("sk-claude", "sk-typed", "sk-speech"))
+    names = [c.kwargs["initialfile"] for c in client.dialogs.filedialog.asksaveasfilename.call_args_list]
+    assert ["keys" in n for n in names] == [False, True]
+    client._save_settings_fn.assert_not_called()
+
+    client.dialogs.filedialog.asksaveasfilename.return_value = ""  # cancelled
+    client._export_settings()
+    client.dialogs.messagebox.showerror.assert_not_called()
+    client.dialogs.filedialog.asksaveasfilename.return_value = str(tmp_path / "missing" / "out.json")
+    client._export_settings()
+    client.dialogs.messagebox.showerror.assert_called_once()
+
+
+def test_an_exported_file_brings_every_setting_to_another_computer(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    path, recorders = tmp_path / "out.json", Mock()
+    monkeypatch.setattr(ui_components, "show_overlays_to_recorders", recorders)
+    old = _backup_client(monkeypatch, path, _two_profiles())
+    old.theme_pref, old.ui_language_pref, old.show_in_recordings, old.keep_requests_enabled = "glass", "ko", False, True
+    old.route_min_actions, old.route_max_mb, old._export_keys = 5, 50, True  # config.toml may hold any number
+    old._export_settings()
+
+    saved = {}
+    new = _backup_client(monkeypatch, path, saved)
+    new._import_settings()
+    before = _two_profiles()
+    assert saved["profiles"] == before["profiles"] and saved["voice"] == before["voice"]
+    assert {k: saved[k] for k in ("fast_profile", "planner_profile", "agent_mode", "common_instructions", "asr_api_key")} == {
+        k: before[k] for k in ("fast_profile", "planner_profile", "agent_mode", "common_instructions", "asr_api_key")}
+    assert (saved["theme"], saved["ui_language"], saved["show_in_recordings"], saved["route_min_actions"]) == ("glass", "ko", False, 5)
+    assert (new.theme_pref, new.ui_language_pref, new.keep_requests_enabled) == ("glass", "ko", True)
+    recorders.assert_called_once_with(False)
+    payload = new._post_config.call_args.args[0]  # one request, or the brain's old answer could undo half of it
+    assert new._post_config.call_count == 1 and payload["keep_requests"] is True and payload["route_min_actions"] == 5
+    assert (payload["token"], payload["fast_llm"]["token"], payload["asr"]["api_key"]) == ("sk-claude", "sk-groq", "sk-speech")
+    assert new._settings_tab == "api" and new._notice == "applying"
+
+
+def test_an_import_without_keys_never_takes_a_saved_key_to_another_server(monkeypatch, tmp_path):
+    path = tmp_path / "out.json"
+    saved = _two_profiles()
+    client = _backup_client(monkeypatch, path, saved)
+    client._export_settings()
+    client._edit_profile("bb")
+    client._form["model"].set("typed, not saved")
+    client._import_settings()  # the same file again: what it says wins, and the keys stay
+    payload = client._post_config.call_args.args[0]
+    assert payload["fast_llm"]["model"] == "llama"
+    assert (payload["token"], payload["fast_llm"]["token"], saved["asr_api_key"]) == ("sk-claude", "sk-groq", "sk-speech")
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["profiles"][1]["url"] = data["settings"]["asr_endpoint"] = "https://elsewhere.example/v1"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    client._saving = False
+    client._import_settings()
+    payload = client._post_config.call_args.args[0]
+    assert (payload["token"], payload["fast_llm"]["token"], payload["asr"]["api_key"]) == ("sk-claude", "", "")
+    assert saved["asr_api_key"] == "" and not client._has_secret["asr_api_key"]
+    assert saved["api_keys"]["bb@https://api.groq.com:443"] == "sk-groq"  # kept for when that server is used again
+
+    data["profiles"][1]["url"] = ""  # incomplete: it is shown to be filled in, and the rest already counts
+    data["settings"]["route_min_actions"] = 7
+    path.write_text(json.dumps(data), encoding="utf-8")
+    client._saving = False
+    client._import_settings()
+    assert client._notice == "need_url" and client._open == "bb"
+    assert saved["route_min_actions"] == 7 == client._post_config.call_args.args[0]["route_min_actions"]
+
+
+def test_the_speech_key_stays_with_its_server_even_if_only_the_brain_knows_it():
+    client = _form_client({})
+    client._has_secret["asr_api_key"], client._asr_origin = True, "https://speech.example:443"  # as the brain reports
+    client._form["asr_endpoint"].set("https://speech.example/v1/other")
+    assert client._asr_key_fits() and "api_key" not in _save(client)["asr"]
+    client._form["asr_endpoint"].set("https://elsewhere.example/v1")
+    assert not client._asr_key_fits()  # so the field no longer says that a key is kept
+    assert _save(client)["asr"]["api_key"] == ""
+    assert client._asr_key_fits() and "api_key" not in _save(client)["asr"]  # settled: a key typed later is not wiped
+
+    saved = {"asr_endpoint": "https://speech.example/v1", "asr_api_key": "sk-speech"}
+    client = _form_client(saved, url="https://api.openai.com/v1", model="m", asr_mode="http")
+    client._form["asr_endpoint"].set("https://elsewhere.example/v1")
+    assert _save(client)["asr"]["api_key"] == saved["asr_api_key"] == ""
+    client._form["asr_endpoint"].set("https://speech.example/v1")
+    assert _save(client)["asr"]["api_key"] == saved["asr_api_key"] == "sk-speech"  # back again
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: "not json", lambda d: "[]", lambda d: json.dumps({**d, "app": "another"}),
+    lambda d: json.dumps({**d, "profiles": []}), lambda d: json.dumps({**d, "profiles": ["x"]}),
+    lambda d: json.dumps({**d, "profiles": d["profiles"] + d["profiles"]}),
+    lambda d: json.dumps({**d, "profiles": [{"id": "aa"}]}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "wake_idle": "soon"}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "virtual_cursor": "yes"}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "route_max_mb": "10"}}),
+])
+def test_a_file_that_does_not_fit_changes_nothing(monkeypatch, tmp_path, change):
+    path = tmp_path / "in.json"
+    client = _backup_client(monkeypatch, path, _two_profiles())
+    good = client._settings_file(with_keys=True)
+    path.write_text(change(good), encoding="utf-8")
+    client._import_settings()
+    client.dialogs.messagebox.showerror.assert_called_once()
+    path.write_text(json.dumps(good), encoding="utf-8")
+    client.dialogs.messagebox.askokcancel.return_value = False  # a good one, but the user thought better of it
+    client._import_settings()
+    client.dialogs.messagebox.showerror.assert_called_once()
+    client._save_settings_fn.assert_not_called()
+    client._post_config.assert_not_called()
+
+
 def test_settings_of_an_older_version_still_take_the_live_values():
     from io import BytesIO
     from queue import Queue
@@ -485,8 +640,8 @@ def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config
     from unittest.mock import MagicMock
 
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
-    for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_save_settings_fn", "_post_config",
-                 "_draw_settings"):
+    for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_checkbox", "_save_settings_fn",
+                 "_post_config", "_draw_settings"):
         setattr(client, name, MagicMock())
     client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
     client.ui_language_pref, client.theme_pref = "ko", "dark"
@@ -603,6 +758,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._profiles, client._open, client._show_open_profile = [{"id": "a"}, {"id": "b"}], "a", False
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
+    client._asr_origin = ""
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
     client.theme_pref, client.ui_language_pref = "dark", "ko"
     client.virtual_cursor_enabled = client.route_replies_to_captions = client.show_in_recordings = True
