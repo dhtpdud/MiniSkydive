@@ -21,6 +21,7 @@ _SPEAKER_MIRRORS = (
 
 def split_wake_word(text: str, words: list[str]) -> tuple[str, str] | None:
     """Return the text (before, after) the first wake word, or None if it was not said."""
+    found: list[re.Match[str]] = []
     for word in words:
         letters = re.sub(r"\W", "", word)
         if not letters:
@@ -28,8 +29,12 @@ def split_wake_word(text: str, words: list[str]) -> tuple[str, str] | None:
         # ASR spacing and punctuation vary ("헤이스카이", "헤이, 스카이야"), so only the letters have to match.
         pattern = r"\W*".join(map(re.escape, letters)) + r"(?:[야아](?!\w))?(?![A-Za-z])"
         if m := re.search(pattern, text, re.IGNORECASE):
-            return re.sub(r"^\W+|\W+$", "", text[: m.start()]), re.sub(r"^\W+", "", text[m.end() :])
-    return None
+            found.append(m)
+    if not found:
+        return None
+    # The longest of those that start first: "스카이" must not leave the "헤이" of "헤이 스카이" as something said before
+    m = min(found, key=lambda m: (m.start(), -m.end()))
+    return re.sub(r"^\W+|\W+$", "", text[: m.start()]), re.sub(r"^\W+", "", text[m.end() :])
 
 
 class SpeakerVerifier:

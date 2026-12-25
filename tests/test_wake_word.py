@@ -45,6 +45,19 @@ def test_split_wake_word(text, expected):
     assert split_wake_word(text, WORDS) == expected
 
 
+@pytest.mark.parametrize("words", [["스카이?", *WORDS], [*WORDS, "스카이?"]], ids=["short first", "short last"])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("헤이 스카이, 멈춰", ("", "멈춰")),
+        ("스카이, 멈춰", ("", "멈춰")),
+        ("스카이, 메모장에 헤이 스카이라고 적어 줘", ("", "메모장에 헤이 스카이라고 적어 줘")),
+    ],
+)
+def test_the_order_of_the_wake_words_does_not_matter(words, text, expected):
+    assert split_wake_word(text, words) == expected
+
+
 def test_blank_wake_words_never_match_and_a_plain_string_is_one_word(tmp_path):
     assert split_wake_word("아무 말", ["", " ,"]) is None
     path = tmp_path / "config.toml"
@@ -424,9 +437,11 @@ def test_it_keeps_working_while_people_talk(tmp_path):
     [["멈춰"], ["헤이 스카이 메모장 열어줘"], ["음 헤이 스카이 메모장 열어줘"], ["헤이 스카이", "메모장 열어줘"]],
     ids=["stop", "called", "called after a filler", "called first"],
 )
-def test_what_is_surely_meant_for_it_ends_the_running_task_at_once(tmp_path, said):
+@pytest.mark.parametrize("words", [WORDS, ["스카이", *WORDS]], ids=["", "with a short wake word first"])
+def test_what_is_surely_meant_for_it_ends_the_running_task_at_once(tmp_path, said, words):
     async def run():
         session, llm = _scripted_session(tmp_path, "<gate>", "<gate>")
+        session.runtime.cfg.voice.wake_words = words
         await _say(session, "크롬 열어줘")
         session._voice_ended_at -= 3.0
         for text in said:
