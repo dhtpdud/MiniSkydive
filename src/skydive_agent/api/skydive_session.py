@@ -56,6 +56,10 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
 }
 # Speech that resumes this soon after a voice command is the rest of the same sentence, spoken with a pause
 _CONTINUE_S = 2.0
+# ... but no sentence takes longer than this: what still follows then is talk going on around the task
+_SENTENCE_S = 12.0
+# After the wake word on its own, the command is awaited this long
+_CALL_S = 5.0
 # Said on its own, this ends the previous command instead of continuing it
 _STOP_PHRASE_RE = re.compile(
     r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}"
@@ -679,7 +683,9 @@ class SkydiveAppSession:
         # Last voice command, so speech that continues it extends it instead of replacing it
         self._voice_goal: str = ""
         self._voice_task_id: str | None = None
+        self._voice_began_at: float = 0.0
         self._voice_ended_at: float = 0.0
+        self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
         self._speech_started_at: float = 0.0
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
@@ -949,7 +955,6 @@ class SkydiveAppSession:
         self._standby_at = time.monotonic()
         print("[WAKE] Standby -> waiting for the wake word", flush=True)
         self._cancel_partial_asr()
-        self.runtime.set_soft_pause(False)  # speech being heard right now no longer holds the task
         if self.runtime.vad.in_speech:
             await self.emit("live.activity", who="user", active=False)
         await self._settle_label()
@@ -996,7 +1001,6 @@ class SkydiveAppSession:
             await asyncio.to_thread(self.speaker.prepare)
             self._enroll = asyncio.Queue()
             self.runtime.vad.reset()
-            self.runtime.set_soft_pause(False)  # speech in progress ends here, and with it its pause
             await self._settle_label()
             samples: list[bytes] = []
             async with asyncio.timeout(60.0):
@@ -1196,6 +1200,7 @@ class SkydiveAppSession:
         if (
             not self._voice_goal
             or started_at - self._voice_ended_at > _CONTINUE_S
+            or started_at - self._voice_began_at > _SENTENCE_S
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
         ):
@@ -1310,6 +1315,7 @@ class SkydiveAppSession:
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
                 if (
                     cfg_a.early_action_on_partial
+                    and self.runtime._state != "running"  # a running task gets the whole utterance (`hear`)
                     and (
                         has_instant
                         or (
@@ -1322,30 +1328,28 @@ class SkydiveAppSession:
                 ):
                     self._early_attempt_count += 1
                     self._last_early_partial_len = cleaned_len
-                    if self.runtime._state == "running":
-                        self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
-                    else:
-                        async def _dispatch_early(p_text: str) -> None:
-                            try:
-                                if cancel_gen != self._speech_cancel_gen:
-                                    return
-                                whole = self._with_previous(p_text, self._speech_started_at)
-                                res = await self.runtime.submit_partial_speech(
-                                    whole, wait=False, allow_instant_match=whole == p_text
-                                )
-                                if res.get("status") in ("early_acted", "early_started"):
-                                    self._early_acted_count += 1
-                                    print(
-                                        f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')}) on partial: {p_text!r}",
-                                        flush=True,
-                                    )
-                            except Exception as exc_e:
-                                print(f"[EARLY ACTION WARN] {exc_e}", flush=True)
 
-                        # Fire asynchronously so subsequent mid-sentence partial ASR chunks are NEVER blocked by open_app/open_url!
-                        task = asyncio.create_task(_dispatch_early(partial))
-                        self._early_dispatch_tasks.add(task)
-                        task.add_done_callback(self._early_dispatch_tasks.discard)
+                    async def _dispatch_early(p_text: str) -> None:
+                        try:
+                            if cancel_gen != self._speech_cancel_gen:
+                                return
+                            whole = self._with_previous(p_text, self._speech_started_at)
+                            res = await self.runtime.submit_partial_speech(
+                                whole, wait=False, allow_instant_match=whole == p_text
+                            )
+                            if res.get("status") in ("early_acted", "early_started"):
+                                self._early_acted_count += 1
+                                print(
+                                    f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')}) on partial: {p_text!r}",
+                                    flush=True,
+                                )
+                        except Exception as exc_e:
+                            print(f"[EARLY ACTION WARN] {exc_e}", flush=True)
+
+                    # Fire asynchronously so subsequent mid-sentence partial ASR chunks are NEVER blocked by open_app/open_url!
+                    task = asyncio.create_task(_dispatch_early(partial))
+                    self._early_dispatch_tasks.add(task)
+                    task.add_done_callback(self._early_dispatch_tasks.discard)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1365,7 +1369,6 @@ class SkydiveAppSession:
                 if live and not await self._is_my_voice(pcm16k):
                     print("[SPEAKER] Not the enrolled voice -> ignored", flush=True)
                     if cancel_gen == self._speech_cancel_gen:
-                        self.runtime.set_soft_pause(False)
                         await self._settle_label()
                     return
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
@@ -1373,15 +1376,19 @@ class SkydiveAppSession:
                     return
                 transcript = asr_ev.text.strip()
                 voice_cfg = self.runtime.cfg.voice
+                called = False
                 if live and voice_cfg.wake_enabled:
                     heard = split_wake_word(transcript, voice_cfg.wake_words)
                     if heard is None and not self._awake and not self._finishes_command(started_at):
                         return  # not addressed to us: neither acted on nor logged
-                    if heard is not None and (not self._awake or not heard[0]):
+                    if heard is not None and (not self._awake or _is_voice_filler(heard[0])):
+                        called = True
                         self._awake = True
                         self._awake_until = time.monotonic() + voice_cfg.idle_timeout_s
                         transcript = heard[1]
                         self._voice_goal = ""  # addressed anew
+                        if not transcript:
+                            self._called_at = ended_at
                         print("[WAKE] Wake word heard", flush=True)
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 goal = self._with_previous(transcript, started_at) if live else transcript
@@ -1393,8 +1400,23 @@ class SkydiveAppSession:
                         if live and self._realtime_active():
                             await self._start_task(transcript, source="text")
                             return
+                        # A running task goes on and judges for itself whether this was meant for it, unless that is
+                        # certain: called by the wake word, a stop phrase, or the rest of the command
+                        if (
+                            live
+                            and not called
+                            and started_at - self._called_at > _CALL_S
+                            and goal == transcript
+                            and not _STOP_PHRASE_RE.fullmatch(transcript)
+                            and not match_instant_clear(transcript)
+                            and self.runtime.hear(transcript)
+                        ):
+                            print("[ASR] Heard while working", flush=True)
+                            return
+                        self._called_at = -math.inf
                         if goal == transcript:
                             self._voice_task_id = None
+                            self._voice_began_at = started_at
                         else:
                             print(f"[ASR] Continues the previous command -> {goal!r}", flush=True)
                         # Nothing continues "stop": what follows it is a new command
@@ -1406,12 +1428,10 @@ class SkydiveAppSession:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
                         if goal != transcript:
                             self._voice_ended_at = ended_at  # "음..." between two parts of a sentence
-                    self.runtime.set_soft_pause(False)
                     await self._settle_label()
             except Exception as exc:
                 if cancel_gen != self._speech_cancel_gen:
                     return
-                self.runtime.set_soft_pause(False)
                 print(f"[ASR ERROR] {exc}", flush=True)
                 await self.emit(
                     "error",
@@ -1497,11 +1517,9 @@ class SkydiveAppSession:
                         if not self._awake:
                             continue
                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
-                        # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
-                        if self.runtime._state in ("running", "watching"):
-                            self.runtime.set_soft_pause(True)
-                        await self.emit("live.activity", who="user", active=True)
-                        await self.set_label("Listening")
+                        if self.runtime._state != "running":  # a running task keeps working, and showing that it does
+                            await self.emit("live.activity", who="user", active=True)
+                            await self.set_label("Listening")
                     elif ev.kind == "speech_partial" and self._awake:
                         self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
                     elif ev.kind == "speech_end":

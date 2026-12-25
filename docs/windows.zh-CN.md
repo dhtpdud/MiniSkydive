@@ -18,7 +18,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
    - 按需开启或关闭 **`↖ Virtual AI Cursor ON / OFF`** 虚拟鼠标平滑滑行指示器；
    - 可按需设置 **`Capture max edge`**（640–3840）与 **`Capture JPEG quality`**（30–95）调整抓帧分辨率 / JPEG 质量（同一组值保存在 `config.toml` 的 `[agent] watch_max_edge` / `jpeg_quality`，Windows 客户端每次连接 / 重连会从 `/v1/config` 同步）；
    - 点击 **`Save & Apply`** 即可免重启实时生效。
-4. 直接开口或输入指令控制电脑；随时开口、按 **`Esc`**，或在任务执行时将鼠标移到状态按钮上并点击 **停止** 即可打断，连按两次 **`Esc × 2`** 暂停监听。
+4. 直接开口或输入指令控制电脑；随时说“停下”、按 **`Esc`**，或在任务执行时将鼠标移到状态按钮上并点击 **停止** 即可打断，连按两次 **`Esc × 2`** 暂停监听。
 
 ## 方式二 · 从源码在 Windows 上运行
 
