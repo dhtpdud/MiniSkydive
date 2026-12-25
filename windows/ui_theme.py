@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 import sys
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +166,57 @@ def _text_face(size: int, weight: int, latin: bool, mono: bool, hangul: bool = F
         return load_pil_font(size, bold=weight >= 580, mono=mono, latin=latin, hangul=hangul)
 
 
+_SYMBOLS = "\u2010-\u3299\U0001F000-\U0001FAFF"
+# shortcut: only the first emoji of a joined sequence is drawn, without its skin tone. Pillow needs Raqm to join them.
+_EMOJI_JOINS = re.compile(f"\u200d[{_SYMBOLS}]?|[\ufe0e\ufe0f\u20e3\U0001F3FB-\U0001F3FF\U000E0020-\U000E007F]")
+
+
+@lru_cache(maxsize=32)
+def _emoji_face(size: int):
+    try:
+        return ImageFont.truetype(r"C:\Windows\Fonts\seguiemj.ttf", size)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1024)
+def _lacks(face, char: str) -> bool:
+    """Pillow has no font fallback. Every missing glyph is the same box."""
+    return bytes(face.getmask(char)) == bytes(face.getmask("\U0010ffff"))
+
+
+def _emoji_in(text: str, size: int, weight: int, hangul: bool) -> set[str]:
+    """The symbols to draw in color: those the text font lacks, or that ask for it with U+FE0F."""
+    face = _emoji_face(size)
+    return {char for char, styled in re.findall(f"([{_SYMBOLS}])(\ufe0f?)", text)
+            if (styled or _lacks(_text_face(size, weight, False, False, hangul), char))
+            and not _lacks(face, char)} if face else set()
+
+
+class _MixedFace:
+    """A text face that takes the characters in `emoji` from the emoji face, on the same baseline."""
+
+    def __init__(self, face, emoji_face, emoji: set[str]) -> None:
+        self.face, self.emoji_face, self.emoji = face, emoji_face, emoji
+        self.drop = face.getmetrics()[0] - emoji_face.getmetrics()[0]
+
+    def runs(self, line: str):
+        """Yield (x, y, run, is_emoji) for each stretch of one face."""
+        x = 0
+        for is_emoji, chars in groupby(line, self.emoji.__contains__):
+            run = "".join(chars)
+            yield x, self.drop if is_emoji else 0, run, is_emoji
+            x += round((self.emoji_face if is_emoji else self.face).getlength(run))
+
+    def getbbox(self, line: str) -> tuple[int, int, int, int]:
+        boxes = []
+        for x, y, run, is_emoji in self.runs(line):
+            left, top, right, bottom = (self.emoji_face if is_emoji else self.face).getbbox(run)
+            boxes.append((x + left, y + top, x + right, y + bottom))
+        lefts, tops, rights, bottoms = zip(*boxes or [(0, 0, 0, 0)])
+        return min(lefts), min(tops), max(rights), max(bottoms)
+
+
 def _caption_lines(text: str, font, limit: int) -> list[str]:
     """Wrap at the rendered width, keeping explicit breaks and ordinary words intact."""
     lines = []
@@ -210,12 +263,17 @@ def typography(text: str, px: int, color: str, *, bold: bool = False, mono: bool
                appearance: str = "dark", max_width: int | None = None) -> Image.Image:
     """Align labels by the script's optical center, independent of descenders."""
     ss = 4
-    latin = all(ord(c) < 0x250 or c in "…—–•●" for c in text)
     regular, emphasis = {"light": (425, 580), "dark": (445, 590), "glass": (500, 625)}[appearance]
     weight = emphasis if bold else regular
     if px <= 13:
         weight += 15
-    font = _text_face(px * ss, weight, latin, mono and latin, any("\uac00" <= c <= "\ud7a3" for c in text))
+    hangul = any("\uac00" <= c <= "\ud7a3" or "\u3131" <= c <= "\u318e" for c in text)
+    emoji = _emoji_in(text, px * ss, weight, hangul)
+    text = _EMOJI_JOINS.sub("", text)
+    latin = all(ord(c) < 0x250 or c in "…—–•●" or c in emoji for c in text)
+    face = font = _text_face(px * ss, weight, latin, mono and latin, hangul)
+    if emoji:
+        font = _MixedFace(face, _emoji_face(px * ss), emoji)
     lines = _caption_lines(text, font, max(1, max_width - 2) * ss) if max_width else [text]
     bounds = [font.getbbox(line) for line in lines]
     width = max(math.ceil((right - min(0, left)) / ss) for left, _, right, _ in bounds) + 2
@@ -223,16 +281,26 @@ def typography(text: str, px: int, color: str, *, bold: bool = False, mono: bool
     step = height + round(px * .12)
     mask = Image.new("L", (width * ss, (height + (len(lines) - 1) * step) * ss))
     reference = text if text == "●" else "H" if latin else "国"
-    _, cap_top, _, cap_bottom = font.getbbox(reference)
+    _, cap_top, _, cap_bottom = face.getbbox(reference)
     center = (height * ss - cap_top - cap_bottom) // 2
     draw = ImageDraw.Draw(mask)
+    if emoji:
+        colors = Image.new("RGBA", mask.size)
+        emoji_draw = ImageDraw.Draw(colors)
     for i, (line, (left, top, _, bottom)) in enumerate(zip(lines, bounds)):
         y = max(ss - top, min(center, height * ss - bottom - ss))
-        draw.text((ss - min(0, left), y + i * step * ss), line, font=font, fill=255)
+        x, y = ss - min(0, left), y + i * step * ss
+        for dx, dy, run, is_emoji in font.runs(line) if emoji else [(0, 0, line, False)]:
+            if is_emoji:
+                emoji_draw.text((x + dx, y + dy), run, font=font.emoji_face, fill=color, embedded_color=True)
+            else:
+                draw.text((x + dx, y), run, font=face, fill=255)
     mask = mask.resize((width, mask.height // ss), Image.Resampling.LANCZOS)
     # Resample coverage alone to keep the foreground color at antialiased edges.
     image = Image.new("RGBA", mask.size, color)
     image.putalpha(mask)
+    if emoji:
+        image.alpha_composite(colors.resize(image.size, Image.Resampling.LANCZOS))
     return image
 
 
