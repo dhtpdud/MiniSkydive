@@ -135,6 +135,8 @@ Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API
 | **Runtime HTTP API** | Live-switch without restarting via `GET` / `POST http://127.0.0.1:8790/v1/config` |
 
 > **Local API security (v0.2.1+):** the brain on `127.0.0.1:8790` refuses requests from other web pages (cross-site `fetch` / WebSocket) and DNS-rebinding hostnames, so a malicious site open in your browser cannot change the model URL or send instructions. Native clients, `curl`, and the built-in `/console` page work as before. To let a trusted web page use the API, add its origin to `[server] allowed_origins` in `config.toml` (or `SKYDIVE_ALLOWED_ORIGINS`). Keep `[server] host = "127.0.0.1"`: the API has no login.
+>
+> **Saved API keys (Windows):** the app encrypts the keys in `%LOCALAPPDATA%\MiniSkydive\settings.json` for your Windows account (DPAPI). Another account or PC cannot read them, so enter them again after moving the file. Programs that run under your own account still can.
 
 ```bash
 # Example 1: HTTP Vision LLM (/v1/chat/completions) + Virtual AI Cursor
@@ -163,7 +165,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
-> - **Provider presets (Windows)**: Pick OpenAI, Gemini, Claude, OpenRouter, Groq, DeepSeek, Mistral, or xAI, then load the model list, set the effort (`low` / `medium` / `high`), and run **Test connection** before saving. Keys are kept per server and never sent to another one. The same actions are available as `POST /v1/config/models` and `POST /v1/config/test`.
+> - **Provider presets (Windows)**: Pick OpenAI, Gemini, Claude, OpenRouter, Groq, DeepSeek, Mistral, or xAI, then load the model list, set the effort (`low` / `medium` / `high`), and run **Test connection** before saving. The effort applies to the planner, which checks results and picks every move in turn-based games and puzzles; ordinary clicks always run fast. Keys are kept per server and never sent to another one. The same actions are available as `POST /v1/config/models` and `POST /v1/config/test`.
 > - **Local AI**: Choose Ollama, LM Studio, or vLLM / SGLang; no API key is needed. The model must accept images. MiniSkydive assumes a 128K context, so set `max_tokens` under `[context]` in `config.toml` to your server's context size, and raise that size if it is small (for example `OLLAMA_CONTEXT_LENGTH=32768` with `max_tokens = 32768`).
 > - **Other hosted OpenAI-compatible APIs**: Use `dialect: "openai"`, which omits the vLLM-only `chat_template_kwargs` and sends `reasoning_effort`. A Claude URL (`https://api.anthropic.com/v1`) uses Claude's own Messages API, where effort applies.
 > - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).

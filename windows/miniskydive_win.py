@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import ctypes
 import io
 import json
@@ -117,12 +118,43 @@ def _win_settings_path() -> Path:
     return base / "settings.json"
 
 
+# Written to disk only inside the encrypted "secrets" field.
+_SECRET_FIELDS = ("token", "asr_api_key", "api_keys")
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(data: bytes, *, protect: bool) -> bytes:
+    """Encrypt or decrypt with the key Windows keeps for the signed-in user account."""
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    src, out = _DataBlob(len(data), ctypes.create_string_buffer(data, len(data))), _DataBlob()
+    if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):  # 1: never open a dialog
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(out.data, out.size)
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(out.data)
+
+
 def _load_saved_win_settings() -> dict[str, Any]:
     p = _win_settings_path()
     try:
         if p.is_file():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                if sys.platform == "win32" and "secrets" in data:
+                    try:
+                        stored = json.loads(_dpapi(base64.b64decode(data["secrets"]), protect=False))
+                        # A key in plain text was written later, by an older version that cannot see the stored ones.
+                        if "api_keys" in stored and "api_keys" in data:
+                            data["api_keys"] = stored["api_keys"] | data["api_keys"]
+                        data = stored | data
+                        del data["secrets"]
+                    except Exception as exc:  # "secrets" stays, so saving something else does not erase it
+                        print(f"[WIN-SETTINGS] This Windows account cannot read the saved keys, enter them again: {exc}", flush=True)
                 return data
     except Exception:
         pass
@@ -135,7 +167,13 @@ def _save_win_settings(data: dict[str, Any]) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         existing = _load_saved_win_settings()
         existing.update({k: v for k, v in data.items() if v is not None})
-        p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        if sys.platform == "win32":
+            secrets = {k: existing.pop(k) for k in _SECRET_FIELDS if k in existing}
+            if secrets:
+                existing["secrets"] = base64.b64encode(_dpapi(json.dumps(secrets).encode(), protect=True)).decode()
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)  # a crash while writing must not lose the keys
     except Exception as exc:
         print(f"[WIN-SETTINGS] Persist warning: {exc}", flush=True)
 
@@ -1808,6 +1846,8 @@ def main() -> None:
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true", help="Shut down launcher-spawned local backend on Quit if no other sessions are active")
     args = ap.parse_args()
+    if saved := _load_saved_win_settings():
+        _save_win_settings(saved)  # encrypts keys that an older version left in plain text
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
     tk_mod, _ = _load_tk_or_fallback(http_console)
     MiniSkydiveWindowsClient(

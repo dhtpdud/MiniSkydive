@@ -59,7 +59,8 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
     "or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done`, '
-    "or `standby` + `done \"resting\"` when the user wants you to stop or rest "
+    "or `standby` + `done \"resting\"` when the user wants you to stop or rest, "
+    "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you "
     "(never output `noop` to a direct user request). No thinking or prose."
 )
 _TALK_VERBS = {"say", "label", "caption", "done", "noop", "standby", "escalate"}

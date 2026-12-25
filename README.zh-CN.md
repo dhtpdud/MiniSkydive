@@ -135,6 +135,8 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 | **运行时 HTTP 接口** | 无需重启，通过 `GET` / `POST http://127.0.0.1:8790/v1/config` 动态热切换 |
 
 > **本地接口安全（v0.2.1 起）：** `127.0.0.1:8790` 上的本地服务会拒绝来自其他网页的跨站请求（跨站 `fetch` / WebSocket）和 DNS 重绑定域名，浏览器里打开的恶意网站无法修改模型地址或下发指令。原生客户端、`curl` 和内置 `/console` 页面不受影响。如需让可信网页调用接口，请在 `config.toml` 的 `[server] allowed_origins`（或环境变量 `SKYDIVE_ALLOWED_ORIGINS`）中加入其 origin。请保持 `[server] host = "127.0.0.1"`：该接口没有登录校验。
+>
+> **已保存的 API 密钥（Windows）：** 应用会使用你的 Windows 账户（DPAPI）加密 `%LOCALAPPDATA%\MiniSkydive\settings.json` 中的密钥。其他账户或电脑无法读取，因此移动该文件后需要重新输入。以你自己账户运行的程序仍可读取。
 
 ```bash
 # 示例 1：常规 HTTP 视觉推理模型（/v1/chat/completions）+ 虚拟 AI 鼠标
@@ -163,7 +165,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 > **模型与协议说明：**
 > - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
-> - **服务商预设（Windows）**：可选择 OpenAI、Gemini、Claude、OpenRouter、Groq、DeepSeek、Mistral 或 xAI，随后加载模型列表、设置推理强度（`low` / `medium` / `high`），并在保存前点击 **测试连接**。密钥按服务器分别保存，不会发送给其他服务器。同样的操作也可通过 `POST /v1/config/models` 与 `POST /v1/config/test` 调用。
+> - **服务商预设（Windows）**：可选择 OpenAI、Gemini、Claude、OpenRouter、Groq、DeepSeek、Mistral 或 xAI，随后加载模型列表、设置推理强度（`low` / `medium` / `high`），并在保存前点击 **测试连接**。推理强度作用于规划模型：它负责核对结果，并决定回合制游戏和益智游戏的每一步；普通点击始终走快速模式。密钥按服务器分别保存，不会发送给其他服务器。同样的操作也可通过 `POST /v1/config/models` 与 `POST /v1/config/test` 调用。
 > - **本地 AI**：选择 Ollama、LM Studio 或 vLLM / SGLang，无需 API 密钥。模型必须支持图像输入。MiniSkydive 默认按 128K 上下文运行，请将 `config.toml` 中 `[context]` 的 `max_tokens` 设为本地服务的上下文大小；若该值偏小，请先调大（例如 `OLLAMA_CONTEXT_LENGTH=32768` 并设 `max_tokens = 32768`）。
 > - **其他 OpenAI 兼容云接口**：使用 `dialect: "openai"`，不会发送 vLLM 专用的 `chat_template_kwargs`，并会发送 `reasoning_effort`。Claude 地址（`https://api.anthropic.com/v1`）使用 Claude 原生 Messages API，推理强度会生效。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-2.0-flash-live-001`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
