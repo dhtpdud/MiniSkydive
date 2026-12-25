@@ -23,10 +23,16 @@ data class ActionCommand(
     val points: List<Pair<Float, Float>> = emptyList(),
     val ms: Int = 250,
     val color: String = "coral",
-    val width: Float = 4.5f,
+    val width: Float = 0f, // in screenshot pixels, 0 = the tool's own
+    /** 0 = until it is cleared. */
     val ttlMs: Long = 8000L,
     val isOverlay: Boolean = false,
-)
+    /** The checked styling options of an overlay command, such as `size`, `font`, `tool` and `fill`. */
+    val style: Map<String, String> = emptyMap(),
+) {
+    /** `done "resting"`: the prompt asks for these words when the user told the assistant to stop or rest. */
+    val isResting get() = verb == "done" && text.trim().startsWith("resting", ignoreCase = true)
+}
 
 object ActionParser {
     private val STOP_PHRASES = setOf(
@@ -37,6 +43,10 @@ object ActionParser {
         "멈춰", "멈춰줘", "멈춰주세요", "그만", "그만해", "그만해줘", "중지", "중단", "정지", "스톱", "취소", "취소해", "취소해줘", "됐어",
         "작업중지", "작업종료", "실행중지"
     )
+    private val STOP_PATTERN = Regex(
+        "(?:아니야?|no|不)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}|(?:stop|cancel)(?:it|that|this|now)?" +
+            "|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)"
+    )
     private val EXIT_PHRASES = setOf(
         "退出", "退出悬浮窗", "关闭悬浮窗", "关掉悬浮窗", "退出助手", "关闭助手", "关闭",
         "exit", "quit", "closeoverlay", "quitapp",
@@ -45,13 +55,74 @@ object ActionParser {
     private val CLEAR_KEYWORDS = listOf(
         "清除画笔", "擦掉", "清除墨迹", "清屏", "把画擦掉", "clear ink", "clear screen", "erase ink"
     )
+    // The Korean ones only as the whole utterance: "지워줘" alone may be about what is on the screen.
+    private val CLEAR_PHRASES = setOf(
+        "clear", "그림지워", "그림지워줘", "낙서지워", "낙서지워줘", "표시지워", "표시지워줘", "화면에그린거지워줘", "화면그림지워줘"
+    )
+
+    /** Art tools, each with the plain command that carries it. */
+    private val INK_TOOLS = mapOf(
+        "pencil" to "pen", "charcoal" to "pen", "crayon" to "pen", "brush" to "pen", "oil" to "pen", "calligraphy" to "pen",
+        "neon" to "pen", "highlighter" to "marker", "watercolor" to "marker", "airbrush" to "marker",
+    )
+    private val COLORS = mapOf(
+        "coral" to "#FF685C", "amber" to "#FFB547", "gold" to "#F5C451", "sky" to "#38BDF8", "cyan" to "#22D3EE",
+        "mint" to "#34D399", "emerald" to "#10B981", "green" to "#22C55E", "lime" to "#00FF00", "teal" to "#008080",
+        "rose" to "#F472B6", "pink" to "#EC4899", "magenta" to "#FF00FF", "red" to "#EF4444", "crimson" to "#DC143C",
+        "maroon" to "#800000", "violet" to "#A78BFA", "purple" to "#9333EA", "indigo" to "#4B0082", "blue" to "#3B82F6",
+        "navy" to "#000080", "orange" to "#FB923C", "peach" to "#FFCBA4", "yellow" to "#FACC15", "cream" to "#FFF5DC",
+        "beige" to "#F5F5DC", "tan" to "#D2B48C", "brown" to "#92400E", "chocolate" to "#D2691E", "white" to "#F8FAFC",
+        "silver" to "#C0C0C0", "gray" to "#94A3B8", "grey" to "#94A3B8", "ink" to "#162235", "black" to "#111827",
+    )
+    private val HEX_COLOR = Regex("#[0-9a-fA-F]{6}")
+    private val ON = setOf("on", "true")
+    private val OFF = setOf("off", "false", "none", "transparent")
+    private val FOREVER = setOf("0", "forever", "infinite", "infinity", "inf", "permanent", "always")
+    private const val MAX_TTL_MS = 600_000L
+    private val NUMBER_OPTIONS = mapOf(
+        "size" to 4f..10_000f, "wrap" to 10f..10_000f, "spacing" to -200f..1000f,
+        "weight" to 100f..900f, "opacity" to 0.05f..1f, "rotate" to -360f..360f,
+    )
+    private val CHOICE_OPTIONS = mapOf(
+        "align" to setOf("left", "center", "right"),
+        "anchor" to setOf("nw", "n", "ne", "w", "center", "e", "sw", "s", "se"),
+        "anim" to setOf("none", "fade", "pop", "slide", "pulse", "shake"),
+        "tool" to INK_TOOLS.keys + setOf("pen", "marker"),
+    )
+    private val SWITCH_OPTIONS = setOf("italic", "underline", "strike")
+    private val EFFECT_OPTIONS = setOf("outline", "shadow", "glow", "bg") // on, off or a color
+    private val STYLE_OPTIONS = NUMBER_OPTIONS.keys + CHOICE_OPTIONS.keys + SWITCH_OPTIONS + EFFECT_OPTIONS + setOf("font", "gradient", "fill")
+    private val OVERLAY_OPTIONS = STYLE_OPTIONS + setOf("color", "width", "ttl")
+
+    /** #RRGGBB for a color name or code, null for anything else. */
+    fun hexColor(name: String): String? = COLORS[name.lowercase()] ?: name.takeIf { HEX_COLOR.matches(it) }
+
+    /** Null means unusable. The option is then left out, because a styling typo must not cost the user the text itself. */
+    private fun styleOption(key: String, raw: String): String? {
+        val value = raw.trim()
+        val low = value.lowercase()
+        val number = NUMBER_OPTIONS[key]
+        return when {
+            number != null -> {
+                val n = if (key == "weight") mapOf("normal" to "400", "bold" to "700")[low] ?: low else low
+                n.replace(Regex("(?:px|pt|deg|°)$"), "").toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(number)?.toString()
+            }
+            key in CHOICE_OPTIONS -> low.takeIf { it in CHOICE_OPTIONS.getValue(key) }
+            key == "font" -> value.take(64).ifEmpty { null }
+            low in ON -> "on".takeIf { key in SWITCH_OPTIONS || key in EFFECT_OPTIONS }
+            low in OFF -> "off".takeIf { key in SWITCH_OPTIONS || key in EFFECT_OPTIONS }
+            key in SWITCH_OPTIONS -> null
+            else -> hexColor(value)
+        }
+    }
+
     private val CODE_FENCE_RE = Regex("^```.*$")
     private val LEADING_BULLET_RE = Regex("^(?:[-*•]|\\d+[.)])\\s+")
 
     fun matchInstantStop(utterance: String): Boolean {
         val norm = utterance.trim().lowercase()
             .replace(Regex("[\\s。，！？,.!?…~～、]+"), "")
-        return norm in STOP_PHRASES
+        return norm in STOP_PHRASES || STOP_PATTERN.matches(norm)
     }
 
     fun matchInstantExit(utterance: String): Boolean {
@@ -62,7 +133,7 @@ object ActionParser {
 
     fun matchInstantClear(utterance: String): ActionCommand? {
         val norm = utterance.trim().lowercase()
-        if (norm == "clear" || CLEAR_KEYWORDS.any { norm.contains(it) }) {
+        if (norm.replace(Regex("[\\s。，！？,.!?…~～、]+"), "") in CLEAR_PHRASES || CLEAR_KEYWORDS.any { norm.contains(it) }) {
             return ActionCommand(verb = "clear", raw = "clear", isOverlay = true)
         }
         return null
@@ -134,20 +205,25 @@ object ActionParser {
         val pos = mutableListOf<String>()
         for (tok in argsRaw) {
             val eq = tok.indexOf('=')
-            if (eq > 0 && tok.substring(0, eq).lowercase() in setOf("color", "width", "ttl", "bg", "tool")) {
+            if (eq > 0 && tok.substring(0, eq).lowercase() in OVERLAY_OPTIONS) {
                 opts[tok.substring(0, eq).lowercase()] = tok.substring(eq + 1)
             } else {
                 pos.add(tok)
             }
         }
-        val color = opts["color"] ?: "coral"
-        val strokeW = opts["width"]?.toFloatOrNull()?.coerceIn(1.5f, 32f) ?: 4.5f
-        val ttl = (opts["ttl"]?.toLongOrNull() ?: 10_000L).coerceIn(800L, 20_000L)
+        val style = opts.filterKeys { it in STYLE_OPTIONS }
+            .mapNotNull { (key, value) -> styleOption(key, value)?.let { key to it } }.toMap()
+        val color = opts["color"]?.takeIf { hexColor(it) != null } ?: style["fill"] ?: if (verbRaw == "label") "" else "coral"
+        // 0 = the tool's own width.
+        val strokeW = opts["width"]?.lowercase()?.removeSuffix("px")?.toFloatOrNull()?.takeIf { it > 0f }?.coerceIn(1f, 400f) ?: 0f
+        val ttl = opts["ttl"]?.lowercase()?.removeSuffix("ms").let { raw ->
+            if (raw in FOREVER) 0L else raw?.toFloatOrNull()?.toLong()?.coerceIn(800L, MAX_TTL_MS)
+        }
         val hasOverlayStyle = opts.isNotEmpty()
 
         return try {
             when (verbRaw) {
-                "noop" -> ActionCommand(verb = "noop", raw = line)
+                "noop", "standby" -> ActionCommand(verb = verbRaw, raw = line)
                 "escalate" -> ActionCommand(verb = "escalate", raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
                 "wait", "sleep" -> {
@@ -165,20 +241,23 @@ object ActionParser {
                 "caption" -> {
                     val text = pos.joinToString(" ").trim()
                     if (text.isBlank()) null else ActionCommand(
-                        verb = "caption", raw = line, text = text, color = color, ttlMs = ttl, isOverlay = true
+                        verb = "caption", raw = line, text = text, color = color,
+                        ttlMs = if (ttl == 0L) 20_000L else (ttl ?: 10_000L).coerceIn(2000L, 20_000L), isOverlay = true
                     )
                 }
                 "label" -> {
                     if (pos.size < 3) return null
-                    ActionCommand(
+                    val text = pos.drop(2).joinToString(" ")
+                    if (text.isBlank()) null else ActionCommand(
                         verb = "label",
                         raw = line,
                         x = pos[0].toFloat(),
                         y = pos[1].toFloat(),
-                        text = pos.drop(2).joinToString(" "),
+                        text = text,
                         color = color,
-                        ttlMs = ttl,
+                        ttlMs = ttl ?: (text.length * 100L).coerceIn(10_000L, 40_000L), // text needs time to be read
                         isOverlay = true,
+                        style = style,
                     )
                 }
                 "click", "tap" -> {
@@ -243,7 +322,7 @@ object ActionParser {
                     val url = extractRestPayload(line, tokens[0], pos)
                     if (url.isBlank()) null else ActionCommand(verb = "open_url", raw = line, text = url)
                 }
-                "pen", "marker", "stroke", "curve", "line" -> {
+                "pen", "marker", "stroke", "curve", "line", in INK_TOOLS -> {
                     val nums = pos.mapNotNull { it.toFloatOrNull() }
                     if (nums.size < 4) return null
                     val pts = mutableListOf<Pair<Float, Float>>()
@@ -252,15 +331,17 @@ object ActionParser {
                         pts.add(nums[idx] to nums[idx + 1])
                         idx += 2
                     }
-                    val overlayOnly = verbRaw == "pen" || verbRaw == "marker" || hasOverlayStyle
+                    val overlayOnly = verbRaw == "pen" || verbRaw == "marker" || verbRaw in INK_TOOLS || hasOverlayStyle
+                    val tool = verbRaw.takeIf { it in INK_TOOLS } ?: style["tool"]
                     ActionCommand(
-                        verb = if (overlayOnly) (if (verbRaw == "marker") "marker" else "pen") else "stroke",
+                        verb = if (overlayOnly) INK_TOOLS[tool] ?: if (verbRaw == "marker") "marker" else "pen" else "stroke",
                         raw = line,
                         points = pts,
                         color = color,
                         width = strokeW,
-                        ttlMs = ttl,
+                        ttlMs = ttl ?: 10_000L,
                         isOverlay = overlayOnly,
+                        style = if (tool == null) style else style + ("tool" to tool),
                     )
                 }
                 "circle" -> {
@@ -283,8 +364,9 @@ object ActionParser {
                         points = pts,
                         color = color,
                         width = strokeW,
-                        ttlMs = ttl,
+                        ttlMs = ttl ?: 10_000L,
                         isOverlay = hasOverlayStyle,
+                        style = style,
                     )
                 }
                 "ellipse" -> {
@@ -317,8 +399,9 @@ object ActionParser {
                         points = pts,
                         color = color,
                         width = strokeW,
-                        ttlMs = ttl,
+                        ttlMs = ttl ?: 10_000L,
                         isOverlay = hasOverlayStyle,
+                        style = style,
                     )
                 }
                 else -> null

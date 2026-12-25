@@ -2,12 +2,15 @@ package ai.miniskydive.app.service
 
 import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.ActionCommand
+import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
+import ai.miniskydive.app.brain.Heard
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.ui.Box
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.MainActivity
 import android.Manifest
@@ -54,11 +57,29 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private var rootContainer: LinearLayout? = null
     private var rootParams: WindowManager.LayoutParams? = null
     private var bubbleCard: TextView? = null
+    private var capsule: LinearLayout? = null
     private var statusBadge: TextView? = null
     private var stopButton: TextView? = null
     private var inputDrawer: LinearLayout? = null
     private var promptInput: EditText? = null
     private var hideBubbleRunnable: Runnable? = null
+
+    /** What the capsule shows only while it is unfolded. */
+    private val foldedAway = mutableListOf<View>()
+    private var unfolded = false
+
+    /** More than 0 while the assistant itself touches the screen. */
+    private var agentTouches = 0
+
+    @Volatile
+    private lateinit var settings: AgentSettings
+
+    private val idleCheck = object : Runnable {
+        override fun run() {
+            brain.sleepIfIdle(voiceController.isBusy)
+            mainHandler.postDelayed(this, 500L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,34 +87,34 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         super.onCreate()
         isRunningService = true
         prefs = AppPreferences(this)
+        settings = prefs.load()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         brain = SkydiveMobileBrain(
             bridge = this,
-            settingsProvider = { prefs.load() },
+            settingsProvider = { settings },
             transport = transport,
+            dataDir = noBackupFilesDir,
         )
         voiceController = VoiceInputController(
             context = this,
-            settingsProvider = { prefs.load() },
+            settingsProvider = { settings },
             transport = transport,
-            onSpeechStart = {
+            onTranscript = { text, startedAt, endedAt ->
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
-                    brain.onVoiceSpeechDetected()
+                    val heard = when (val h = brain.onSpeech(text, startedAt, endedAt)) {
+                        is Heard.Command -> h.text
+                        is Heard.Overheard -> h.text
+                        else -> return@post // not said to the assistant, so it is not shown either
+                    }
+                    // A command that is carried out here at once has already shown its own answer.
+                    if (brain.isRunning()) showFloatingBubble(getString(R.string.bubble_voice, heard), autoHideMs = 4500L)
                 }
             },
-            onTranscript = { text, isPartial ->
+            onNotice = { text, ms ->
                 mainHandler.post {
-                    if (!isRunningService || !brain.isLiveListening()) return@post
-                    showFloatingBubble(getString(R.string.bubble_voice, text), autoHideMs = 4500L)
-                    brain.onUserUtterance(text, isPartial = isPartial)
-                }
-            },
-            onStatusError = { err ->
-                mainHandler.post {
-                    if (!isRunningService) return@post
-                    showFloatingBubble(err, autoHideMs = 6000L)
+                    if (isRunningService) showFloatingBubble(text, autoHideMs = ms)
                 }
             }
         )
@@ -114,10 +135,17 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         voiceController.prewarmAsync()
         setVoiceLive(hasMicPermission())
+        mainHandler.post(idleCheck)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        settings = prefs.load() // the settings screen starts the service again after every change
+        brain.refreshState()
         when (intent?.action) {
+            ACTION_ENROLL_VOICE -> {
+                if (!brain.isLiveListening()) setVoiceLive(true)
+                if (brain.isLiveListening()) voiceController.enrollVoice(wakeWord())
+            }
             ACTION_STOP_SERVICE -> {
                 shutdownAndExit()
                 return START_NOT_STICKY
@@ -157,6 +185,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
         super.onDestroy()
     }
+
+    private fun wakeWord(): String = settings.wakeWords.firstOrNull() ?: getString(R.string.app_name)
 
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -237,6 +267,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             PixelFormat.TRANSLUCENT
         )
         windowManager.addView(ink, inkLp)
+        ink.barBox = {
+            capsule?.takeIf { it.isShown }?.let { bar ->
+                val at = IntArray(2).also(bar::getLocationOnScreen)
+                val origin = IntArray(2).also(ink::getLocationOnScreen)
+                val left = (at[0] - origin[0]).toFloat()
+                val top = (at[1] - origin[1]).toFloat()
+                Box(left, top, left + bar.width, top + bar.height)
+            }
+        }
         inkView = ink
 
         val container = object : LinearLayout(this) {
@@ -253,8 +292,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setOnTouchListener { _, ev ->
-                if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && inputDrawer?.visibility == View.VISIBLE) {
+                if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && agentTouches == 0) {
                     closeInputDrawer()
+                    setUnfolded(false)
                 }
                 false
             }
@@ -284,7 +324,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         container.addView(drawer, drawerLp)
         inputDrawer = drawer
 
-        val capsule = LinearLayout(this).apply {
+        val capsule = LinearLayout(this).also { this.capsule = it }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(7), dp(10), dp(7))
@@ -299,12 +339,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = roundedBg("#2610B981", "#10B981", radiusDp = 18f, strokeDp = 1f)
             setOnClickListener {
-                if (brain.isRunning()) {
+                if (!unfolded) {
+                    setUnfolded(true)
+                    if (brain.isLiveListening()) brain.wake() // opened by hand, so it need not be called as well
+                } else if (brain.isRunning()) {
                     closeInputDrawer()
                     brain.interrupt("capsule_badge_stop")
                     setVoiceLive(false)
+                } else if (brain.isLiveListening() && !brain.gate.isAwake) {
+                    brain.wake()
                 } else if (brain.isLiveListening()) {
-                    brain.interrupt("pause_toggle", silent = true)
                     setVoiceLive(false)
                 } else {
                     setVoiceLive(true)
@@ -357,6 +401,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
         capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
 
+        foldedAway += listOf(kbdBtn, setBtn, closeBtn)
+
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -370,10 +416,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
 
         enableCapsuleDrag(capsule, container, lp)
+        enableCapsuleDrag(badge, container, lp) // folded, there is little else to hold
         container.addView(capsule)
         windowManager.addView(container, lp)
         rootContainer = container
         rootParams = lp
+        setUnfolded(false)
     }
 
     private fun buildTextInputDrawer(): LinearLayout {
@@ -399,7 +447,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             if (txt.isNotEmpty()) {
                 input.setText("")
                 closeInputDrawer()
-                brain.onUserUtterance(txt, isPartial = false)
+                brain.onUserUtterance(txt)
             }
         }
         val closeDrawerBtn = pillIconButton("✕") {
@@ -412,6 +460,13 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     private fun closeInputDrawer() {
         inputDrawer?.visibility = View.GONE
+        setOverlayFocusable(false)
+    }
+
+    /** Folded, the capsule shows only its state, and the stop button while a task runs. */
+    private fun setUnfolded(open: Boolean) {
+        unfolded = open
+        foldedAway.forEach { it.visibility = if (open) View.VISIBLE else View.GONE }
         setOverlayFocusable(false)
     }
 
@@ -434,6 +489,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        } else if (unfolded) {
+            UNFOLDED_FLAGS
         } else {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         }
@@ -501,6 +558,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         rootContainer = null
+        capsule = null
+        foldedAway.clear()
         inkView?.let {
             try {
                 windowManager.removeView(it)
@@ -529,9 +588,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
-        return svc.performCommand(cmd, snapshot) { px, py ->
-            inkView?.showTouchRipple(px, py)
+        agentTouches++
+        try {
+            return svc.performCommand(cmd, snapshot) { px, py ->
+                inkView?.showTouchRipple(px, py)
+            }
+        } finally {
+            mainHandler.postDelayed({ agentTouches-- }, 300L) // the touch may be reported to us a little later
         }
+    }
+
+    override fun clearTemporaryOverlay() {
+        inkView?.clearTemporary()
     }
 
     override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {
@@ -544,11 +612,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
     }
 
-    override fun onStateChanged(state: BrainState, detail: String) {
+    override fun onStateChanged(state: BrainState) {
         mainHandler.post {
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
                 BrainState.LISTENING -> Triple(getString(R.string.state_listening), "#10B981", "#10B981")
+                BrainState.STANDBY -> Triple(getString(R.string.state_standby, wakeWord()), "#94A3B8", "#64748B")
                 BrainState.WORKING -> Triple(getString(R.string.state_working), "#38BDF8", "#38BDF8")
                 BrainState.PLANNING -> Triple(getString(R.string.state_planning), "#818CF8", "#818CF8")
                 BrainState.PAUSED -> Triple(getString(R.string.state_paused), "#F59E0B", "#F59E0B")
@@ -588,6 +657,12 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         private const val NOTIF_ID = 8790
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
+        const val ACTION_ENROLL_VOICE = "ai.miniskydive.app.ENROLL_VOICE"
+
+        /** A touch anywhere else is reported to the capsule, which then folds. */
+        private const val UNFOLDED_FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
         @Volatile
         var isRunningService: Boolean = false
