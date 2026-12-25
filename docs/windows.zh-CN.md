@@ -1,6 +1,6 @@
 # MiniSkydive Windows 10/11 (x64) 使用指南
 
-MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，提供底部悬浮条、全屏鼠标穿透透明墨迹 / 字幕 / **虚拟 AI 鼠标光标（Virtual AI Cursor）**画布（`WS_EX_LAYERED | WS_EX_TRANSPARENT`，在 Win10 2004+ / Win11 上自动开启截图自排除以防光标遮挡视觉识别）、高分屏 Per-Monitor DPI v2 零偏移坐标映射、Win32 `SendInput` 中文/Emoji 直接输入、原生全双工 **OpenAI Realtime** 与 **Google Gemini Live** 实时流式接口（自动兼容 Clash / v2rayN 系统代理），以及内置离线 `SenseVoice-Small int8` 本地流式语音识别。
+MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，提供底部悬浮条、全屏鼠标穿透透明墨迹 / 字幕 / **虚拟 AI 鼠标光标（Virtual AI Cursor）**画布（`WS_EX_LAYERED | WS_EX_TRANSPARENT`，默认在 OBS 显示器采集和屏幕共享中可见（可在“设置 → 通用”中关闭），但始终不会出现在智能体自己的截图里，以免光标遮挡视觉识别）、高分屏 Per-Monitor DPI v2 零偏移坐标映射、Win32 `SendInput` 中文/Emoji 直接输入、原生全双工 **OpenAI Realtime** 与 **Google Gemini Live** 实时流式接口（自动兼容 Clash / v2rayN 系统代理），以及内置离线 `SenseVoice-Small int8` 本地流式语音识别。
 
 智能体也可以把文字直接显示在屏幕上最合适的位置，而不再总是出现在悬浮条上方。直接说出想要的效果即可（“在屏幕中间用金色发光大字显示”）：字体、字号、粗细、斜体 / 下划线 / 删除线、字间距、对齐、旋转、不透明度、颜色或渐变、描边、阴影、发光、底板、入场动画与停留时长。文字和绘图最长可停留 10 分钟，也可以一直保留到您移除为止（“一直显示在那里”）：让智能体清除屏幕，或在画笔面板中点击 **清除标注**。新的请求和“停止”不会移除它们，退出应用则会。
 

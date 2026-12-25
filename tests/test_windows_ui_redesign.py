@@ -421,7 +421,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
     client.theme_pref, client.ui_language_pref = "dark", "ko"
-    client.virtual_cursor_enabled = client.route_replies_to_captions = True
+    client.virtual_cursor_enabled = client.route_replies_to_captions = client.show_in_recordings = True
     drawn = []
     client._draw_detail = lambda _page, tab: drawn.append(tab)
 

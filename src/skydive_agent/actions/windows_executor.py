@@ -15,12 +15,17 @@ import ctypes
 import io
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
+from concurrent.futures import Future
+from ctypes import wintypes
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -714,6 +719,134 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
+_OVERLAY_PROP = "MiniSkydiveOverlay"
+_MAX_SKIPPED_WINDOWS = 24  # MagSetWindowFilterList refuses a longer list
+_overlay_affinity = 0
+
+
+def mark_overlay_window(hwnd: int) -> None:
+    """Leave a window out of the agent's own screenshots. `show_overlays_to_recorders` decides about all others."""
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    user32.SetPropW(wintypes.HWND(hwnd), _OVERLAY_PROP, wintypes.HANDLE(1))
+    if _overlay_affinity:
+        user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), _overlay_affinity)
+
+
+def show_overlays_to_recorders(visible: bool) -> None:
+    """Show or hide this process's marked windows, open and future ones, in OBS and screen sharing."""
+    global _overlay_affinity
+    _overlay_affinity = 0 if visible else 0x11  # WDA_NONE, WDA_EXCLUDEFROMCAPTURE
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+
+    def visit(hwnd: int, _param: int) -> bool:
+        if user32.GetPropW(wintypes.HWND(hwnd), _OVERLAY_PROP):
+            user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), _overlay_affinity)  # refused for other processes
+        return True
+
+    user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit), 0)  # type: ignore[attr-defined]
+
+
+def _windows_to_skip() -> list[int]:
+    """Visible marked windows of any process, topmost first: the brain and the client can both take the screenshot.
+
+    Empty without any. Otherwise led by the windows other programs protect from capture, as a magnifier may show them.
+    """
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    marked: list[int] = []
+    protected: list[int] = []
+
+    def visit(hwnd: int, _param: int) -> bool:
+        window, affinity = wintypes.HWND(hwnd), wintypes.DWORD()
+        if user32.IsWindowVisible(window):
+            if user32.GetPropW(window, _OVERLAY_PROP):
+                marked.append(hwnd)
+            elif user32.GetWindowDisplayAffinity(window, ctypes.byref(affinity)) and affinity.value:
+                protected.append(hwnd)
+        return True
+
+    user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit), 0)  # type: ignore[attr-defined]
+    return protected + marked if marked else []
+
+
+class _MagImageHeader(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint),
+        ("height", ctypes.c_uint),
+        ("format", ctypes.c_byte * 16),
+        ("stride", ctypes.c_uint),
+        ("offset", ctypes.c_uint),
+        ("cbSize", ctypes.c_size_t),
+    ]
+
+
+class _Magnifier(threading.Thread):
+    """Screenshots without chosen windows, through a magnifier control that is never shown.
+
+    Creating the control takes 0.1 s or more, so one is kept. Only the thread that created it may use it, and that
+    thread has to pump messages, or other programs that broadcast a message would wait for it.
+    """
+
+    _WM_APP = 0x8000
+
+    def __init__(self) -> None:
+        super().__init__(name="overlay-free-capture", daemon=True)
+        self.jobs: queue.SimpleQueue[tuple[Future[Image.Image], int, int, list[int]]] = queue.SimpleQueue()
+        self.ready = threading.Event()
+        self.start()
+
+    def grab(self, w: int, h: int, skip: list[int]) -> Image.Image:
+        self.ready.wait(3)
+        job: Future[Image.Image] = Future()
+        self.jobs.put((job, w, h, skip))
+        post = ctypes.windll.user32.PostThreadMessageW  # type: ignore[attr-defined]
+        if not self.is_alive() or not post(self.native_id, self._WM_APP, 0, 0):
+            raise RuntimeError("The magnifier thread is not running")
+        return job.result(1)
+
+    def run(self) -> None:
+        user = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+        try:
+            mag = ctypes.WinDLL("magnification")  # type: ignore[attr-defined]
+            user.CreateWindowExW.restype = wintypes.HWND
+            if not mag.MagInitialize():
+                return
+            # LAYERED | TOOLWINDOW | NOACTIVATE, popup, not visible
+            host = user.CreateWindowExW(0x08080080, "Static", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+            control = wintypes.HWND(user.CreateWindowExW(
+                0, "Magnifier", "", 0x50000000, 0, 0, 1, 1, wintypes.HWND(host), None, None, None))
+            shot: list[Image.Image] = []
+
+            def scaled(_hwnd, src, header, _dst, _dst_header, _unclipped, _clipped, _dirty) -> bool:
+                data = ctypes.string_at(src + header.offset, header.stride * header.height)
+                shot.append(Image.frombuffer("RGB", (header.width, header.height), data, "raw", "BGRX", header.stride, 1))
+                return True
+
+            callback = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
+                wintypes.BOOL, wintypes.HWND, ctypes.c_void_p, _MagImageHeader, ctypes.c_void_p, _MagImageHeader,
+                wintypes.RECT, wintypes.RECT, wintypes.HANDLE)(scaled)
+            if not control or not mag.MagSetImageScalingCallback(control, callback):
+                return
+        finally:
+            self.ready.set()
+
+        msg = wintypes.MSG()
+        while user.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.hWnd or msg.message != self._WM_APP:
+                user.DispatchMessageW(ctypes.byref(msg))
+                continue
+            job, w, h, skip = self.jobs.get()
+            shot.clear()
+            user.SetWindowPos(control, None, 0, 0, w, h, 0x14)  # NOZORDER | NOACTIVATE
+            if (mag.MagSetWindowFilterList(control, 0, len(skip), (wintypes.HWND * len(skip))(*skip))  # 0: exclude
+                    and mag.MagSetWindowSource(control, wintypes.RECT(0, 0, w, h)) and shot and shot[0].size == (w, h)):
+                job.set_result(shot[0])
+            else:
+                job.set_exception(RuntimeError("The magnifier returned no picture"))
+
+
+_magnifier = lru_cache(maxsize=1)(_Magnifier)
+
+
 def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
     """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
@@ -722,12 +855,26 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
 
     rgb: Image.Image | None = None
     try:
-        import mss  # type: ignore[import-not-found]
+        for _ in range(3):
+            rgb, skip = None, _windows_to_skip()
+            if not skip:
+                break
+            _, _, w, h = get_windows_primary_bounds()
+            # shortcut: past 24 windows the lowest ones stay in the picture. Join labels too if so many show up at once
+            rgb = _magnifier().grab(w, h, skip[:_MAX_SKIPPED_WINDOWS])
+            if set(_windows_to_skip()) <= set(skip):  # Otherwise a new stroke or caption may have slipped in
+                break
+    except Exception:  # A screenshot with our own overlay in it beats none
+        rgb = None
 
-        with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(mon)
-            rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    try:
+        if rgb is None:
+            import mss  # type: ignore[import-not-found]
+
+            with mss.mss() as sct:
+                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                raw = sct.grab(mon)
+                rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 

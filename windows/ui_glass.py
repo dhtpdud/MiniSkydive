@@ -13,6 +13,8 @@ import threading
 from ctypes import wintypes as wt
 from uuid import UUID
 
+from skydive_agent.actions.windows_executor import mark_overlay_window
+
 P, F, U = ct.c_void_p, ct.c_float, ct.c_uint32
 
 
@@ -258,9 +260,11 @@ class _Ink:
         # WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE | TOPMOST
         self.hwnd = user.CreateWindowExW(0x080800A8, "Static", "", 0x80000000,
                                          0, 0, 1, 1, None, None, None, None)
-        if not self.hwnd or (exclude and not user.SetWindowDisplayAffinity(P(self.hwnd), 0x11)):
+        if not self.hwnd:
             self.close()
             raise ct.WinError()
+        if exclude:
+            mark_overlay_window(self.hwnd)
 
     def sync(self, x, y, w, h):
         rect, point = wt.RECT(), wt.POINT()
@@ -567,7 +571,7 @@ def fit(win, width):
 
 
 def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None, clear=False):
-    """Keep the native glass and optional ink layer in step with a Tk window."""
+    """Keep the native glass and optional ink layer in step with a Tk window. `exclude` hides them from the agent."""
     if not _enabled():
         return
     if not hasattr(_local, "engine"):
@@ -636,7 +640,7 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
             if win.glass_surface is None:
                 win.glass_surface = _Surface(_local.engine, owner, radius, pad, refract=bool(win.glass_fill))
                 if exclude:
-                    user.SetWindowDisplayAffinity(P(win.glass_surface.hwnd), 0x11)
+                    mark_overlay_window(win.glass_surface.hwnd)
             surface = win.glass_surface
             alpha = .055 if win.glass_clear else win.glass_opacity
             if win.glass_fill and (surface.fill != win.glass_fill or surface.opacity != alpha):
