@@ -131,6 +131,7 @@ class ContextConfig:
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
+    keep_requests: bool = False  # True = carry on with ongoing requests ("subtitle every line") after a restart
 
 
 @dataclass

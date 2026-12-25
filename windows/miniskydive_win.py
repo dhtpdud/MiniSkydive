@@ -393,6 +393,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.ui_language_pref = str(saved_init.get("ui_language") or "auto")
         self.theme_pref = str(saved_init.get("theme") or "auto")
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
+        self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
         self.tasks_history: list[dict[str, Any]] = []
         self._reply_expiry: float = 0.0
         self.session_id: str = ""
@@ -1327,6 +1328,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
+        if "keep_requests" in saved:
+            cfg_payload["keep_requests"] = bool(saved["keep_requests"])
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
@@ -1379,6 +1382,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             return
         if isinstance(cfg.get("virtual_cursor"), bool):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
+        if isinstance(cfg.get("keep_requests"), bool):
+            self.keep_requests_enabled = cfg["keep_requests"]
         voice = cfg.get("voice")
         if isinstance(voice, dict):
             words = voice.get("wake_words") or []

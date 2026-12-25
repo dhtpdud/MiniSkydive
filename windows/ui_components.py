@@ -272,14 +272,15 @@ class RichWindowsUIMixin:
         def toggle():
             value = not getattr(self, attr)
             setattr(self, attr, value)
-            if attr == "virtual_cursor_enabled":
-                if not value:
-                    self._clear_virtual_cursor()
-                self._save_settings_fn({"virtual_cursor": value})
-                self._post_config({"virtual_cursor": value})
-            else:
+            if attr == "route_replies_to_captions":
                 self._save_settings_fn({attr: value})
                 self._clear_rich_caption()
+            else:  # the brain needs to know these too
+                if attr == "virtual_cursor_enabled" and not value:
+                    self._clear_virtual_cursor()
+                key = attr.removesuffix("_enabled")
+                self._save_settings_fn({key: value})
+                self._post_config({key: value})
             draw()
 
         draw()
@@ -1718,7 +1719,7 @@ class RichWindowsUIMixin:
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
-                    self.virtual_cursor_enabled, self.route_replies_to_captions)
+                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.keep_requests_enabled)
         return ()
 
     def _is_stale(self, tab):
@@ -1825,6 +1826,9 @@ class RichWindowsUIMixin:
         group = self._group(body, "grp_behavior")
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
+        self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
+        self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),
+                    justify="left").pack(anchor="w", pady=(0, sp(7)))
 
     def _permissions(self, body):
         sp, t = self._sp, self._t

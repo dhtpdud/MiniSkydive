@@ -369,6 +369,29 @@ class HistoryStore:
         self._append_line(f"[{format_ts(ts)}] [USER:{source}] {text}")
         self._append_event("user_input", ts=ts, source=source, text=text)
 
+    @property
+    def _requests_path(self) -> Path:
+        return self.session_dir / "standing_requests.json"
+
+    def load_standing_requests(self) -> list[str]:
+        """The ongoing requests saved last. Empty if there are none or the file is damaged."""
+        try:
+            data = json.loads(self._requests_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return [r for r in data if isinstance(r, str) and r.strip()] if isinstance(data, list) else []
+
+    def save_standing_requests(self, requests: list[str]) -> None:
+        try:
+            if not requests:
+                self._requests_path.unlink(missing_ok=True)
+                return
+            tmp = self._requests_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(requests, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._requests_path)
+        except OSError as exc:  # a full disk must not take down the session
+            print(f"[REQUESTS] Could not save: {type(exc).__name__}", flush=True)
+
     def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
         ttft = f" ttft={ttft_ms:.1f}ms" if ttft_ms is not None else ""
         self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}]")

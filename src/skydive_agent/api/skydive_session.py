@@ -667,6 +667,14 @@ class SkydiveAppSession:
             fresh_frame_provider=self._capture_fresh_frame,
         )
         self.runtime.on_event(self._on_runtime_event)
+        # Ongoing requests that outlive a restart (`keep_requests`)
+        self._keep_requests: bool = cfg.context.keep_requests
+        self._kept_requests: list[str] = []  # as last loaded or saved
+        self._requests_task: asyncio.Task[None] | None = None
+        self._requests_current: bool = False  # the running task has already updated the list itself
+        if self._keep_requests and (kept := self.runtime.history.load_standing_requests()):
+            self._kept_requests = kept
+            self.runtime.restore_standing_requests(kept)
         self.speaker = base_runtime.speaker  # shared, so a reconnect does not reload the model
         # Last voice command, so speech that continues it extends it instead of replacing it
         self._voice_goal: str = ""
@@ -691,7 +699,45 @@ class SkydiveAppSession:
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
+    def _save_requests(self) -> None:
+        requests = list(self.runtime._active_watch_items)
+        if self._keep_requests and requests != self._kept_requests:
+            self.runtime.history.save_standing_requests(requests)
+            self._kept_requests = requests
+
+    def _cancel_requests_update(self) -> None:
+        if self._requests_task is not None:
+            self._requests_task.cancel()
+            self._requests_task = None
+
+    def _update_requests(self) -> None:
+        """Ask the model in the background which requests stay in force, so that the screen watch is not held up."""
+        self._cancel_requests_update()
+        rt = self.runtime
+
+        async def update() -> None:
+            before = list(rt._active_watch_items)
+            try:
+                requests = await rt.reflector.list_standing_requests(current=before, memory=rt.memory)
+            except Exception as exc:
+                print(f"[REQUESTS] Kept the previous list: {exc}", flush=True)
+                return
+            if rt._active_watch_items == before:  # else a screen alert has updated it meanwhile
+                rt._active_watch_items = requests
+                self._save_requests()
+
+        self._requests_task = asyncio.create_task(update())
+
     async def notify_config_updated(self) -> None:
+        if self._keep_requests != self.runtime.cfg.context.keep_requests:
+            self._keep_requests = self.runtime.cfg.context.keep_requests
+            if self._keep_requests:
+                self._save_requests()
+                if self.runtime._user_request_count:  # what was asked before the switch counts too
+                    self._update_requests()
+            else:
+                self._cancel_requests_update()
+                self._kept_requests = []  # `/v1/config` has deleted the file
         if self._realtime is not None:
             await self._realtime.on_config_updated()
         # Switched off while asleep. Switching it on needs nothing here: _sleep_if_idle takes over.
@@ -1033,7 +1079,10 @@ class SkydiveAppSession:
         try:
             if ev.type == "task.started":
                 self._step_fast_said = False
-                if ev.data.get("source") == "screen_watch":
+                self._requests_current = False
+                if ev.data.get("source") != "screen_watch":
+                    self._cancel_requests_update()  # out of date now, and it would slow the new request down
+                else:
                     self._task_serial += 1
                     tid = str(self._task_serial)
                     self._active_task_id = tid
@@ -1053,6 +1102,9 @@ class SkydiveAppSession:
                     await self.set_label("Working", detail="Action")
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
+            elif ev.type == "reflection.state_cleanup":
+                self._requests_current = True
+                self._save_requests()
             elif ev.type == "history.recalling":
                 await self.set_label("Working", detail="Search")
             elif ev.type == "history.recalled":
@@ -1108,8 +1160,18 @@ class SkydiveAppSession:
                     reason=status,
                 )
                 await self._settle_label()
+                # Subtitles may come faster than the model answers: they must neither restart the question nor add one
+                # each. A screen reaction that clicked may have finished a one-time request, though.
+                asking = self._requests_task is not None and not self._requests_task.done()
+                skip = ev.data.get("source") == "screen_watch" and (
+                    asking or self._requests_current or not ev.data.get("gui"))
+                if self._keep_requests and not skip and status not in ("stopped", "error"):
+                    self._update_requests()
             elif ev.type == "task.stopped":
                 stop_reason = str(ev.data.get("reason") or "user_stop")
+                if not stop_reason.startswith(("superseded", "live_stop")):
+                    self._cancel_requests_update()  # or its late answer would bring back what Esc has just cleared
+                self._save_requests()
                 stop_outcome = (
                     "superseded"
                     if stop_reason in ("superseded_by_new_input", "superseded_by_partial_speech", "superseded_by_instant_partial")
@@ -1691,7 +1753,8 @@ class SkydiveAppSession:
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
         # normal browsing, throttle and then switch to silent zero-LLM HistoryStore archiving so context
         # never bloats to 70K+ tokens while Computer Memory (`recall_history`) retains 100% app history.
-        if self._consecutive_watch_noops >= 6:
+        # A request kept across restarts stays on the slower checks instead: its video or game may start much later.
+        if self._consecutive_watch_noops >= 6 and not (self._keep_requests and self.runtime._active_watch_items):
             if ratio >= 0.18 and (now - self._last_bg_archive_at) >= 5.0:
                 self._last_bg_archive_at = now
                 compact = SkyDiveRuntime._downscale_frame(watch_frame, ag.watch_max_edge)

@@ -118,6 +118,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "Behavior",
         "sw_cursor": "Show the virtual AI cursor",
         "sw_caption": "Show short replies and voice transcripts as captions",
+        "sw_keep_requests": "Keep ongoing requests after a restart",
+        "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
+                              "MiniSkydive starts. Tell it to stop, or press Stop or Esc × 2, and it forgets them. "
+                              "Makes more AI calls while it is on.",
         "perm_mic": "Microphone",
         "perm_mic_desc": "Manage microphone access for desktop apps in Windows.",
         "perm_screen": "Overlay capture protection",
@@ -289,6 +293,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "交互",
         "sw_cursor": "显示虚拟 AI 光标",
         "sw_caption": "用底部字幕显示简短回复和语音转写",
+        "sw_keep_requests": "重启后继续执行持续性要求",
+        "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
+                              "让它停下，或按停止键或 Esc × 2，就会忘记。开启后会更频繁地调用 AI。",
         "perm_mic": "麦克风",
         "perm_mic_desc": "允许桌面应用使用麦克风。",
         "perm_screen": "标注层截图保护",
@@ -460,6 +467,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "동작",
         "sw_cursor": "가상 AI 커서 표시",
         "sw_caption": "짧은 답변과 음성 인식 내용을 자막으로 표시",
+        "sw_keep_requests": "계속 하라고 한 일을 재시작 후에도 이어가기",
+        "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "
+                              "그만하라고 말하거나 중지 버튼 또는 Esc × 2를 누르면 잊습니다. "
+                              "켜 두면 AI를 더 자주 호출합니다.",
         "perm_mic": "마이크",
         "perm_mic_desc": "Windows에서 데스크톱 앱의 마이크 접근을 관리합니다.",
         "perm_screen": "오버레이 캡처 방지",
