@@ -14,7 +14,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
 from ..actions.executor import (
@@ -30,6 +30,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.windows_executor import capture_windows_thumbnail
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..audio.wake import SpeakerVerifier
@@ -56,6 +57,16 @@ _FAST_OUTPUT = (
     "or `standby` + `done` when the user wants you to stop or rest "
     "(never output `noop` to a direct user request). No thinking or prose."
 )
+# When a click counts as done (shares are of the screen area):
+_CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the real result still to come
+_SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
+_CLICK_QUIET_S = 0.04  # How long it must hold still
+
+
+def _changed_share(a: Image.Image, b: Image.Image) -> float:
+    """Share (0..1) of the pixels that clearly differ between two grayscale images."""
+    diff = ImageChops.difference(a, b).histogram()
+    return sum(diff[17:]) / sum(diff)
 
 
 class SkyDiveRuntime:
@@ -469,6 +480,27 @@ class SkyDiveRuntime:
         self._latest_frame = saved
         self._notify_frame_sync(saved, label)
         return saved
+
+    async def _wait_for_click_result(self) -> None:
+        """Wait until the screen has clearly changed and then held still, at most `post_action_settle_ms`."""
+        max_s = self.cfg.agent.post_action_settle_ms / 1000.0
+        try:
+            async with asyncio.timeout(max_s):
+                try:
+                    before = still = await asyncio.to_thread(capture_windows_thumbnail)
+                    still_since = time.monotonic()
+                    while True:
+                        taken_at = time.monotonic()
+                        now = await asyncio.to_thread(capture_windows_thumbnail)
+                        if _changed_share(still, now) >= _SCREEN_STILL:
+                            still, still_since = now, taken_at
+                        elif taken_at - still_since >= _CLICK_QUIET_S and _changed_share(before, now) >= _CLICK_MIN_CHANGE:
+                            return
+                except Exception as exc:
+                    print(f"[SCREEN] Cannot watch for the click's result, waiting {max_s:g}s instead: {exc}", flush=True)
+                    await asyncio.sleep(max_s)  # Ended by the timeout
+        except TimeoutError:
+            pass
 
     async def _capture_post_action_frame(
         self,
@@ -1470,9 +1502,8 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                had_gui_action = any(
-                    r.command.verb not in _NON_GUI_VERBS for r in step_results
-                )
+                gui_verbs = {r.command.verb for r in step_results} - _NON_GUI_VERBS
+                had_gui_action = bool(gui_verbs)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
@@ -1480,7 +1511,13 @@ class SkyDiveRuntime:
                 if had_gui_action:
                     any_gui_executed_in_task = True
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                    # On a screen that was already moving (video), a change does not show that the click worked.
+                    # One streamed frame may be the previous click's result, so moving means two or more.
+                    screen_moving = len(self._live_stream_frames) >= 2
+                    if gui_verbs == {"click"} and not screen_moving and self._resolved_target() == "windows":
+                        await self._wait_for_click_result()
+                    else:
+                        await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
