@@ -223,6 +223,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                         key=lambda w: bool(re.search("[\uac00-\ud7a3]", w)) != (rt.cfg.asr.language == "ko"),
                     ),
                     "idle_timeout_s": rt.cfg.voice.idle_timeout_s,
+                    "auto_standby": bool(rt.cfg.voice.auto_standby),
                     "enrolled": rt.speaker.enrolled,
                 },
                 "capture": {
@@ -308,6 +309,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     pass
             if isinstance(voice_in.get("wake_enabled"), bool):
                 r.cfg.voice.wake_enabled = voice_in["wake_enabled"]
+            if isinstance(voice_in.get("auto_standby"), bool):
+                r.cfg.voice.auto_standby = voice_in["auto_standby"]
             if wake_words:  # without a word nothing could ever wake it
                 r.cfg.voice.wake_words = wake_words
             if voice_in.get("idle_timeout_s") is not None:

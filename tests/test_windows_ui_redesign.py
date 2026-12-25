@@ -289,6 +289,7 @@ def test_config_validation_and_secret_placeholders():
         "capture_jpeg_quality": "96", "capture_max_edge": "1280", "device_target": "windows",
         "asr_mode": "http", "asr_model": "speech", "asr_endpoint": "https://example.invalid",
         "token": "", "asr_api_key": "", "wake_enabled": "1", "wake_words": " , ", "wake_idle": "30",
+        "wake_standby": "0",
     }.items():
         client._form[key] = Mock()
         client._form[key].get.return_value = value
@@ -309,7 +310,8 @@ def test_config_validation_and_secret_placeholders():
     assert payload["capture"] == {"max_edge": 1280, "jpeg_quality": 81}
     assert payload["effort"] == record["effort"] == "high"
     assert payload["voice"] == record["voice"] == {
-        "wake_enabled": True, "wake_words": ["헤이 스카이", "자비스", "hey sky"], "idle_timeout_s": 30.0}
+        "wake_enabled": True, "wake_words": ["헤이 스카이", "자비스", "hey sky"], "idle_timeout_s": 30.0,
+        "auto_standby": False}
     client._saving = False
     client._form["wake_enabled"].get.return_value = ""  # the brain never told us: do not switch it off
     client._save_form()
@@ -476,7 +478,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._settings_win = win = MagicMock(pages={}, nav_painters=dict.fromkeys(("api", "general", "shortcuts")))
     client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
         "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
-        "wake_enabled", "wake_idle")}
+        "wake_enabled", "wake_idle", "wake_standby")}
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False

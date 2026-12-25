@@ -87,6 +87,7 @@ def _voice_fields(voice):
         "wake_enabled": "" if on is None else str(int(on)),
         "wake_words": ", ".join(_COMMAS.sub(" ", w) for w in voice.get("wake_words") or []),
         "wake_idle": f"{voice.get('idle_timeout_s', 30):g}",
+        "wake_standby": str(int(voice.get("auto_standby", True))),
     }
 
 
@@ -1336,7 +1337,8 @@ class RichWindowsUIMixin:
             record.update(capture_max_edge=edge, capture_jpeg_quality=quality)
             if f["wake_enabled"].get():
                 record["voice"] = {"wake_enabled": f["wake_enabled"].get() == "1", "wake_words": words,
-                                   "idle_timeout_s": float(f["wake_idle"].get())}
+                                   "idle_timeout_s": float(f["wake_idle"].get()),
+                                   "auto_standby": f["wake_standby"].get() == "1"}
             self.max_edge, self.jpeg_quality = edge, quality
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
@@ -1565,6 +1567,10 @@ class RichWindowsUIMixin:
                 self._segmented(self._row(asr, "lbl_wake_idle", 41),
                                 [(s, t("opt_seconds", n=s)) for s in sorted({"10", "30", "60", "180", idle}, key=float)],
                                 idle, pick("wake_idle"))
+                self._segmented(self._row(asr, "lbl_wake_standby", 41), [("1", t("opt_on")), ("0", t("opt_off"))],
+                                f["wake_standby"].get(), pick("wake_standby"))
+                self._label(asr, t("desc_wake_standby"), 12, color="secondary",
+                            wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
         row = self._row(asr, "lbl_my_voice", 42)
         if self.voice_enrolled:
             self._button(row, t("btn_clear"), lambda: self._enroll_voice("delete"), kind="danger").pack(side="right")
@@ -1726,7 +1732,8 @@ class RichWindowsUIMixin:
         f = self._form
         if tab == "api":
             # The fields follow their variables by themselves, apart from the hint in a blank one.
-            return ([f[k].get() for k in ("url", "dialect", "effort", "asr_mode", "wake_enabled", "wake_idle")],
+            return ([f[k].get() for k in ("url", "dialect", "effort", "asr_mode", "wake_enabled", "wake_idle",
+                                       "wake_standby")],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
                     dict(self._has_secret), self._token_saved(), self._models,
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)

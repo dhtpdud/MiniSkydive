@@ -98,6 +98,10 @@ def test_wake_settings_can_be_changed_and_bad_values_are_ignored(tmp_path):
         got = client.post("/v1/config", json={"voice": voice}).json()["voice"]
         return got["wake_enabled"], got["wake_words"], got["idle_timeout_s"]
 
+    assert client.get("/v1/config").json()["voice"]["auto_standby"] is True
+    assert client.post("/v1/config", json={"voice": {"auto_standby": False}}).json()["voice"]["auto_standby"] is False
+    assert client.post("/v1/config", json={"voice": {"auto_standby": "yes"}}).json()["voice"]["auto_standby"] is False
+
     assert post(wake_enabled=True, wake_words=[" 자비스 ", "", "?!", 3], idle_timeout_s=60) == (True, ["자비스"], 60.0)
     assert post(wake_enabled="no", wake_words=[" ,"], idle_timeout_s="soon") == (True, ["자비스"], 60.0)
     assert post(wake_words="자비스", idle_timeout_s=0) == (True, ["자비스"], 5.0)
@@ -503,9 +507,32 @@ def test_told_to_rest_it_is_on_standby_at_once(tmp_path):
     asyncio.run(run())
 
 
-def test_standby_while_a_video_talks(tmp_path):
+def test_with_auto_standby_off_only_being_told_to_rest_puts_it_on_standby(tmp_path):
     async def run():
-        session, llm = _scripted_session(tmp_path, '<gate>\nstandby\ndone "volume down"')
+        session, llm = _scripted_session(
+            tmp_path, 'standby\nopen_url "https://youtu.be/x"', 'done "playing"',
+            'standby\nsay "고양이예요"\ndone "answered"', 'standby\ndone "resting"',
+        )
+        session.runtime.cfg.voice.auto_standby = False
+        await _say(session, "고양이 영상 틀어줘")
+        await _until(lambda: session._active_task_id is None and session.status_label == "Listening")
+        assert session._awake and len(llm.replies) == 2
+        await _say(session, "이 영상 뭐야")  # media is playing, so the model says `standby` here too
+        await _until(lambda: session._active_task_id is None and session.status_label == "Listening")
+        assert session._awake and len(llm.replies) == 1
+        await _say(session, "이제 좀 쉬어")
+        await _until(lambda: session._active_task_id is None and session.status_label == "Idle")
+        assert not session._awake
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("auto_standby, done", [(True, "volume down"), (False, "resting")])
+def test_standby_while_a_video_talks(tmp_path, auto_standby, done):
+    async def run():
+        session, llm = _scripted_session(tmp_path, f'<gate>\nstandby\ndone "{done}"')
+        session.runtime.cfg.voice.auto_standby = auto_standby
         await _say(session, "소리 좀 줄여줘")
         t = np.arange(24000) / 24000
         talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
