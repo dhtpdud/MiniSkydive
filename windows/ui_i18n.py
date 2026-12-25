@@ -118,6 +118,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "Behavior",
         "sw_cursor": "Show the virtual AI cursor",
         "sw_caption": "Show short replies and voice transcripts as captions",
+        "sw_recordings": "Show captions and drawings in OBS and screen sharing",
         "sw_keep_requests": "Keep ongoing requests after a restart",
         "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
                               "MiniSkydive starts. Tell it to stop, or press Stop or Esc × 2, and it forgets them. "
@@ -130,9 +131,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_routes": "Writes down how a finished task was done and uses it as a hint for similar requests. When it is full, what has not been used for longest goes first. The AI only reads what may help with your request.",
         "perm_mic": "Microphone",
         "perm_mic_desc": "Manage microphone access for desktop apps in Windows.",
-        "perm_screen": "Overlay capture protection",
-        "perm_screen_desc": "Keeps ink and the AI cursor out of screen captures.",
-        "st_enabled": "Enabled",
         "perm_uipi": "Administrator access",
         "perm_uipi_std": "Restart as administrator to interact with elevated windows.",
         "perm_uipi_elev": "MiniSkydive is running as administrator.",
@@ -179,7 +177,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "test_ok": "Connected in {s}s. Image input works.",
         "test_no_vision": "Connected, but this model could not read an image. MiniSkydive needs a vision model.",
         "perm_group": "Windows privacy & access",
-        "st_unknown": "Unverified",
         "hk_group_bar": "With the floating bar focused",
         "hk_group_global": "During a connected session",
         # Runtime notices
@@ -299,6 +296,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "交互",
         "sw_cursor": "显示虚拟 AI 光标",
         "sw_caption": "用底部字幕显示简短回复和语音转写",
+        "sw_recordings": "在 OBS 录制和屏幕共享中显示字幕与标注",
         "sw_keep_requests": "重启后继续执行持续性要求",
         "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
                               "让它停下，或按停止键或 Esc × 2，就会忘记。开启后会更频繁地调用 AI。",
@@ -310,9 +308,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_routes": "把完成任务的步骤记成文字，遇到类似要求时作为提示参考。容量满后先删除最久未用的。AI 只读取与当前要求相关的部分。",
         "perm_mic": "麦克风",
         "perm_mic_desc": "允许桌面应用使用麦克风。",
-        "perm_screen": "标注层截图保护",
-        "perm_screen_desc": "在截图中隐藏屏幕标注和虚拟光标。",
-        "st_enabled": "已开启",
         "perm_uipi": "管理员权限",
         "perm_uipi_std": "操作高权限窗口需要以管理员身份重启。",
         "perm_uipi_elev": "MiniSkydive 正以管理员身份运行。",
@@ -359,7 +354,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "test_ok": "连接成功，用时 {s} 秒，支持图像输入。",
         "test_no_vision": "已连接，但该模型无法识别图像。MiniSkydive 需要视觉模型。",
         "perm_group": "Windows 隐私与访问",
-        "st_unknown": "未确认",
         "hk_group_bar": "悬浮栏获得焦点时",
         "hk_group_global": "会话连接期间",
         # Runtime notices
@@ -479,6 +473,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "동작",
         "sw_cursor": "가상 AI 커서 표시",
         "sw_caption": "짧은 답변과 음성 인식 내용을 자막으로 표시",
+        "sw_recordings": "OBS 녹화·화면 공유에 자막과 그림 표시",
         "sw_keep_requests": "계속 하라고 한 일을 재시작 후에도 이어가기",
         "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "
                               "그만하라고 말하거나 중지 버튼 또는 Esc × 2를 누르면 잊습니다. "
@@ -491,9 +486,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_routes": "성공한 작업의 순서를 글로 저장해 두고, 비슷한 요청을 받으면 참고합니다. 용량이 차면 가장 오래 안 쓴 것부터 지웁니다. AI는 요청과 관련 있는 것만 골라 읽습니다.",
         "perm_mic": "마이크",
         "perm_mic_desc": "Windows에서 데스크톱 앱의 마이크 접근을 관리합니다.",
-        "perm_screen": "오버레이 캡처 방지",
-        "perm_screen_desc": "화면 캡처에 화면 표시와 AI 커서가 나오지 않게 합니다.",
-        "st_enabled": "켜짐",
         "perm_uipi": "관리자 권한",
         "perm_uipi_std": "관리자 권한으로 실행된 창을 제어하려면 관리자 권한으로 다시 시작하세요.",
         "perm_uipi_elev": "MiniSkydive가 관리자 권한으로 실행 중입니다.",
@@ -540,7 +532,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "test_ok": "{s}초 만에 연결했습니다. 이미지 입력이 작동합니다.",
         "test_no_vision": "연결했지만 이 모델은 이미지를 읽지 못합니다. MiniSkydive에는 비전 모델이 필요합니다.",
         "perm_group": "Windows 개인 정보 및 접근 권한",
-        "st_unknown": "확인되지 않음",
         "hk_group_bar": "플로팅 바가 선택된 상태",
         "hk_group_global": "세션 연결 중",
         # Runtime notices

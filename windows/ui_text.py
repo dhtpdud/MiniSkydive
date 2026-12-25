@@ -15,6 +15,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter
 
+from skydive_agent.actions.windows_executor import mark_overlay_window
+
 P = ct.c_void_p
 _ALIGN = {"left": 0, "center": 1, "right": 2}
 _FADE_OUT = 0.25
@@ -229,7 +231,7 @@ class TextLayer:
     """One label on screen. It animates, expires and frees its window by itself. Use it on the Tk thread only."""
 
     def __init__(self, root: Any, image: Image.Image, x: int, y: int, *, opacity: float = 1.0, anim: str = "fade",
-                 ttl: float = 10.0, hide_from_capture: bool = True, below: int | None = None) -> None:
+                 ttl: float = 10.0, below: int | None = None) -> None:
         user, _ = _api()
         self.root, self.image, self.x, self.y = root, image, x, y
         self.opacity, self.anim, self.ttl = opacity, anim, ttl
@@ -238,8 +240,7 @@ class TextLayer:
         self.hwnd = user.CreateWindowExW(0x080800A8, "Static", "", 0x80000000, x, y, 1, 1, None, None, None, None)
         if not self.hwnd:
             raise ct.WinError(ct.get_last_error())
-        if hide_from_capture:  # The agent must not mistake its own text for the screen
-            user.SetWindowDisplayAffinity(P(self.hwnd), 0x11)
+        mark_overlay_window(self.hwnd)  # The agent must not mistake its own text for the screen
         self.born = time.monotonic()
         try:
             self._show(*motion(anim, 0))
@@ -269,6 +270,24 @@ class TextLayer:
         if not user.UpdateLayeredWindow(P(self.hwnd), None, ct.byref(at), ct.byref(wt.SIZE(w, h)), self.dib.dc,
                                         ct.byref(wt.POINT(0, 0)), 0, ct.byref(blend), 2):
             raise ct.WinError(ct.get_last_error())
+
+    def absorb(self, above: list[TextLayer]) -> None:
+        """Paint the layers lying on this one into it and close them. They then expire together, the last one decides."""
+        layers = [self, *above]
+        left, top = min(layer.x for layer in layers), min(layer.y for layer in layers)
+        sheet = Image.new("RGBA", (max(layer.x + layer.image.width for layer in layers) - left,
+                                   max(layer.y + layer.image.height for layer in layers) - top))
+        for layer in layers:
+            image = layer.image
+            if layer.opacity < 1:
+                image = image.copy()
+                image.putalpha(image.getchannel("A").point(lambda a, share=layer.opacity: round(a * share)))
+            sheet.alpha_composite(image, (layer.x - left, layer.y - top))
+        self.ttl = max(layer.born + layer.ttl for layer in layers) - self.born
+        self.image, self.x, self.y, self.opacity, self.scale = sheet, left, top, 1.0, None
+        self._show(*motion(self.anim, time.monotonic() - self.born))
+        for layer in above:
+            layer.close()
 
     def _tick(self) -> None:
         self.job = None

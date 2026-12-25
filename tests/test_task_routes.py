@@ -325,6 +325,39 @@ def test_text_whose_typing_failed_is_kept_out_too(tmp_path):
     assert _saved() == ["#1 로그인: … 붙여넣기 > 로그인"]
 
 
+def test_what_people_said_meanwhile_is_not_part_of_the_question(tmp_path):
+    async def run():
+        rt = _runtime(tmp_path, llm := _LLM())
+        answer = llm.stream_fast_action
+
+        def overhearing(messages):
+            if not llm.prompts:
+                rt.hear("엄마 생일 선물은 비밀이야")
+            return answer(messages)
+
+        llm.stream_fast_action = overhearing
+        await _ask(rt)
+        assert "비밀" in llm.prompts[1] and "비밀" not in llm.asked[0] and GOAL in llm.asked[0]
+
+    asyncio.run(run())
+
+
+def test_a_task_is_learned_even_if_someone_spoke_during_the_final_check(tmp_path):
+    async def run():
+        rt = _runtime(tmp_path, llm := _LLM())
+        check = llm.reflect_low_thinking
+
+        async def interrupted(messages):
+            rt.hear("여보세요?")  # False once the task is over
+            return await check(messages)
+
+        llm.reflect_low_thinking = interrupted
+        assert (await _ask(rt))["status"] == "completed"
+        assert len(llm.prompts) == 5 and _saved() == [LINE]
+
+    asyncio.run(run())
+
+
 def test_screen_watch_partial_speech_and_api_sessions_stay_out_of_it(tmp_path):
     async def run():
         buf = BytesIO()

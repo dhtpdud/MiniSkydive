@@ -25,6 +25,7 @@ import time
 import urllib.request
 import webbrowser
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,9 @@ from skydive_agent.actions.windows_executor import (
     enable_windows_dpi_awareness,
     get_windows_primary_bounds,
     is_windows_admin_or_high_integrity,
+    mark_overlay_window,
     relaunch_windows_as_admin,
+    show_overlays_to_recorders,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
@@ -199,7 +202,7 @@ def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
 
 
 def _make_win32_click_through(hwnd: int) -> None:
-    """Apply `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + colorkey + capture exclusion."""
+    """Apply `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + colorkey + exclusion from the agent's screenshots."""
     if sys.platform != "win32" or not hwnd:
         return
     GWL_EXSTYLE = -20
@@ -208,7 +211,6 @@ def _make_win32_click_through(hwnd: int) -> None:
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_NOACTIVATE = 0x08000000
     LWA_COLORKEY = 0x00000001
-    WDA_EXCLUDEFROMCAPTURE = 0x00000011
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     user32.SetWindowLongW(
@@ -222,12 +224,8 @@ def _make_win32_click_through(hwnd: int) -> None:
             user32.SetLayeredWindowAttributes(hwnd, 0x00030201, 255, LWA_COLORKEY)
         except Exception:
             pass
-    # Exclude HUD ink & Virtual AI Cursor from screen capture on Win10 2004+ / Win11 so VLM never sees its own cursor badge
-    if hasattr(user32, "SetWindowDisplayAffinity"):
-        try:
-            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-        except Exception:
-            pass
+    # The VLM never sees its own ink, captions and cursor badge
+    mark_overlay_window(hwnd)
 
 
 class _XRectangle(ctypes.Structure):
@@ -393,6 +391,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.ui_language_pref = str(saved_init.get("ui_language") or "auto")
         self.theme_pref = str(saved_init.get("theme") or "auto")
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
+        self.show_in_recordings = bool(saved_init.get("show_in_recordings", True))
+        if not self.show_in_recordings and sys.platform == "win32":
+            show_overlays_to_recorders(False)
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
         self.route_min_actions = saved_init.get("route_min_actions", 3)
         self.route_max_mb = saved_init.get("route_max_mb", 10)
@@ -1192,6 +1193,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             old.ttl = max(old.ttl, layer.born + ttl_s - old.born)
                     self._ink_layers.append(layer)
                     self._extend_and_record([], ttl_s)
+                    self._join_old_ink()
                     return
                 except Exception as exc:  # A plain line beats no line
                     print(f"[WIN-INK] Falling back to the ink canvas: {exc!r}", flush=True)
@@ -1200,6 +1202,19 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 self._extend_and_record([self.canvas.create_polygon(*pts, fill=fill, smooth=True)], ttl_s)
             lid = self.canvas.create_line(*pts, fill=color, width=width, capstyle="round", joinstyle="round", smooth=True)
             self._extend_and_record([lid], ttl_s)
+
+    def _join_old_ink(self) -> None:
+        """Every stroke is a window, and the agent's screenshot can skip only 24 of them. Join the older ones."""
+        if len(self._ink_layers) <= 12:
+            return
+        joined = []
+        # Only neighbors of one kind: the order stays, and `keep_pinned` still finds what the user asked to keep
+        for _, run in groupby(self._ink_layers[:-4], key=lambda layer: (layer.ttl == math.inf, layer.lasting)):
+            first, *above = run
+            if above:
+                first.absorb(above)
+            joined.append(first)
+        self._ink_layers = joined + self._ink_layers[-4:]
 
     def _extend_and_record(self, ids: list[int], ttl_s: float) -> None:
         now = time.monotonic()
