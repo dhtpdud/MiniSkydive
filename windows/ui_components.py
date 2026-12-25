@@ -1719,7 +1719,8 @@ class RichWindowsUIMixin:
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
-                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.keep_requests_enabled)
+                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.keep_requests_enabled,
+                    self.route_min_actions, self.route_max_mb)
         return ()
 
     def _is_stale(self, tab):
@@ -1828,6 +1829,22 @@ class RichWindowsUIMixin:
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
         self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
         self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),
+                    justify="left").pack(anchor="w", pady=(0, sp(7)))
+        group = self._group(body, "grp_routes")
+
+        def choose(key):
+            def apply(value):
+                setattr(self, key, int(value))
+                self._save_settings_fn({key: int(value)})
+                self._post_config({key: int(value)})
+                self._draw_settings()
+            return apply
+
+        for key, opt, choices in (("route_min_actions", "opt_times", (1, 2, 3, 5)), ("route_max_mb", "opt_mb", (1, 5, 10, 20))):
+            current = getattr(self, key)
+            self._segmented(self._row(group, "lbl_" + key, 43),
+                            [(str(n), t(opt, n=n)) for n in sorted({*choices, current})], str(current), choose(key))
+        self._label(group, t("desc_routes"), 12, color="secondary", wraplength=sp(420),
                     justify="left").pack(anchor="w", pady=(0, sp(7)))
 
     def _permissions(self, body):

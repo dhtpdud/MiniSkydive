@@ -472,6 +472,7 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
     asr = MockASR("Click center and type test")
     cfg = AppConfig(vad=VADConfig(backend="energy", start_ms=60, hangover_ms=150, speech_dbfs=-30.0))
     cfg.context.runs_dir = str(tmp_path)
+    cfg.context.route_min_actions = 99  # else the background question about the task counts as a model call too
     rt = SkyDiveRuntime(cfg, llm=llm, asr=asr, history=HistoryStore(tmp_path, session_id="ff-base"))
     app = create_app(runtime=rt)
 

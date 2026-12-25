@@ -335,13 +335,35 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
     monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
                         lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "",
-                                 "voice": {"wake_enabled": False}, "keep_requests": True})
+                                 "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
     assert posted[0][1]["voice"] == {"wake_enabled": False}
     assert posted[0][1]["keep_requests"] is True
+    assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
+
+
+def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config_file():
+    from unittest.mock import MagicMock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_save_settings_fn", "_post_config",
+                 "_draw_settings"):
+        setattr(client, name, MagicMock())
+    client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
+    client.ui_language_pref, client.theme_pref = "ko", "dark"
+    client.route_min_actions, client.route_max_mb = 2, 7
+    client._general_fields(MagicMock())
+    (_, times, now, pick_times), (_, sizes, size, pick_size) = [c.args for c in client._segmented.call_args_list[-2:]]
+    assert ([v for v, _ in times], now) == (["1", "2", "3", "5"], "2")
+    assert ([v for v, _ in sizes], size) == (["1", "5", "7", "10", "20"], "7")
+    pick_times("3")
+    pick_size("20")
+    assert (client.route_min_actions, client.route_max_mb) == (3, 20)
+    sent = [({"route_min_actions": 3},), ({"route_max_mb": 20},)]
+    assert [c.args for c in client._save_settings_fn.call_args_list] == [c.args for c in client._post_config.call_args_list] == sent
 
 
 def test_switches_tell_the_brain_what_it_needs_to_know():
@@ -447,6 +469,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
     client.theme_pref, client.ui_language_pref = "dark", "ko"
     client.virtual_cursor_enabled = client.route_replies_to_captions = client.keep_requests_enabled = True
+    client.route_min_actions, client.route_max_mb = 2, 10
     drawn = []
     client._draw_detail = lambda _page, tab: drawn.append(tab)
 
