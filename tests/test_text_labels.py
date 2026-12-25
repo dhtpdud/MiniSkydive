@@ -225,6 +225,19 @@ def test_a_broken_drawing_does_not_stop_the_ui_loop(capsys):
     assert "WIN-INK" in capsys.readouterr().out
 
 
+def test_a_failed_event_does_not_stop_the_ui_loop():
+    client = _client(ui_queue=queue.Queue(), stop_flag=threading.Event(), root=Mock(), _caption_expiry=0.0,
+                     _cursor_expiry=0.0, _caption_win=None, _refresh_overlay_platform_mask=Mock())
+    after_it = Mock()
+    client.ui_queue.put(("ui_callback", Mock(side_effect=ValueError)))
+    client.ui_queue.put(("ui_callback", after_it))
+    with pytest.raises(ValueError):  # Tk logs it
+        client._ui_tick()
+    client.root.after.assert_called_once_with(40, client._ui_tick)
+    client._ui_tick()
+    after_it.assert_called_once()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="GDI draws the glyphs")
 def test_renderer_fits_the_screen_and_draws_real_glyphs():
     area = (1280, 720)

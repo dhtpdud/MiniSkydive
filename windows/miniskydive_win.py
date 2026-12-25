@@ -1232,6 +1232,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._ink_items.append(([oid], time.monotonic() + 0.45))
 
     def _ui_tick(self) -> None:
+        try:
+            self._ui_step()
+        finally:  # Tk logs the error. One failed event must not end this loop, and the whole bar with it.
+            if not self.stop_flag.is_set():
+                self.root.after(40, self._ui_tick)
+
+    def _ui_step(self) -> None:
         now = time.monotonic()
         # Drain incoming events from network thread
         while True:
@@ -1323,9 +1330,6 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
         if sys.platform != "win32":
             self._refresh_overlay_platform_mask()
-
-        if not self.stop_flag.is_set():
-            self.root.after(40, self._ui_tick)
 
     def _hydrate_saved_settings_to_backend(self) -> None:
         saved = _load_saved_win_settings()
