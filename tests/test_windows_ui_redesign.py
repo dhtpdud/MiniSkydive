@@ -958,6 +958,59 @@ def test_glass_is_independent_of_system_theme_and_persists(tmp_path, monkeypatch
     assert ui_i18n.tr("en", "opt_glass") == "Clear Glass"
 
 
+KEYS = {"token": "sk-one", "asr_api_key": "sk-two", "api_keys": {"https://a.example:443": "sk-one", "https://b.example:443": "sk-three"}}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows account encryption")
+def test_saved_keys_are_encrypted_and_plain_ones_are_converted_at_start(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(miniskydive_win, "_win_settings_path", lambda: path)
+    monkeypatch.setattr(miniskydive_win, "_load_tk_or_fallback", lambda _url: (None, None))
+    monkeypatch.setattr(miniskydive_win, "MiniSkydiveWindowsClient", Mock())
+    monkeypatch.setattr(sys, "argv", ["miniskydive_win.py"])
+
+    path.write_text(json.dumps({"model": "m", **KEYS}), encoding="utf-8")  # written by an older version
+    for _start in range(2):
+        miniskydive_win.main()
+        assert "sk-" not in path.read_text(encoding="utf-8")
+        assert miniskydive_win._load_saved_win_settings() == {"model": "m", **KEYS}
+    miniskydive_win._save_win_settings({"theme": "dark", "token": ""})  # "" means the server needs no key
+    assert miniskydive_win._load_saved_win_settings() == {"model": "m", "theme": "dark", **KEYS, "token": ""}
+    assert [p.name for p in tmp_path.iterdir()] == ["settings.json"]
+
+    # An older version ran in between: it cannot see "secrets" and saves only the key entered there.
+    later = {"token": "sk-later", "api_keys": {"https://a.example:443": "sk-later"}}
+    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | later), encoding="utf-8")
+    miniskydive_win.main()
+    assert "sk-" not in path.read_text(encoding="utf-8")
+    loaded = miniskydive_win._load_saved_win_settings()
+    assert loaded["token"] == "sk-later"
+    assert loaded["api_keys"] == {"https://a.example:443": "sk-later", "https://b.example:443": "sk-three"}
+
+    path.write_text("{broken", encoding="utf-8")
+    miniskydive_win.main()
+    assert path.read_text(encoding="utf-8") == "{broken"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows account encryption")
+def test_keys_this_account_cannot_read_are_kept_until_new_ones_are_entered(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(miniskydive_win, "_win_settings_path", lambda: path)
+    path.write_text(json.dumps({"model": "m", "secrets": "AAAA"}), encoding="utf-8")  # copied from another PC
+    miniskydive_win._save_win_settings({"theme": "dark"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"model": "m", "secrets": "AAAA", "theme": "dark"}
+    assert "enter them again" in capsys.readouterr().out
+    miniskydive_win._save_win_settings({"token": "sk-new"})
+    assert miniskydive_win._load_saved_win_settings() == {"model": "m", "theme": "dark", "token": "sk-new"}
+
+    before = path.read_bytes()
+    monkeypatch.setattr(miniskydive_win, "_dpapi", lambda *_a, **_k: 1 / 0)
+    miniskydive_win._save_win_settings({"token": "sk-plain"})
+    assert path.read_bytes() == before  # never falls back to plain text
+
+
 def test_clear_glass_keeps_ink_opaque_and_matte_transparent():
     from PIL import Image
 

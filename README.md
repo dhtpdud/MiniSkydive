@@ -135,6 +135,8 @@ Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API
 | **Runtime HTTP API** | Live-switch without restarting via `GET` / `POST http://127.0.0.1:8790/v1/config` |
 
 > **Local API security (v0.2.1+):** the brain on `127.0.0.1:8790` refuses requests from other web pages (cross-site `fetch` / WebSocket) and DNS-rebinding hostnames, so a malicious site open in your browser cannot change the model URL or send instructions. Native clients, `curl`, and the built-in `/console` page work as before. To let a trusted web page use the API, add its origin to `[server] allowed_origins` in `config.toml` (or `SKYDIVE_ALLOWED_ORIGINS`). Keep `[server] host = "127.0.0.1"`: the API has no login.
+>
+> **Saved API keys (Windows):** the app encrypts the keys in `%LOCALAPPDATA%\MiniSkydive\settings.json` for your Windows account (DPAPI). Another account or PC cannot read them, so enter them again after moving the file. Programs that run under your own account still can.
 
 ```bash
 # Example 1: HTTP Vision LLM (/v1/chat/completions) + Virtual AI Cursor
