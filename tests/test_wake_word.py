@@ -317,6 +317,11 @@ def test_only_speech_that_follows_closely_continues_a_command(tmp_path):
         await _say(session, "취소 버튼도 눌러줘.")
         assert started[-1] == "취소 버튼 눌러줘 취소 버튼도 눌러줘."
 
+        # Talk that never pauses for long is a conversation, not one endless sentence
+        session._voice_began_at -= 20.0
+        await _say(session, "어제 드라마 봤어?")
+        assert started[-1] == "어제 드라마 봤어?"
+
     asyncio.run(run())
 
 
@@ -345,10 +350,12 @@ class _ScriptedLLM:
     last_usage, last_ttft_ms = {}, 1.0
 
     def __init__(self, *replies):
-        self.replies, self.reflections = list(replies), 0
+        self.replies, self.reflections, self.prompts = list(replies), 0, []
+        self.on_reflect, self.completed = lambda: None, True
         self.gate = asyncio.Event()  # every "<gate>" in a reply waits for its own `gate.set()`
 
     async def stream_fast_action(self, messages):
+        self.prompts.append(messages[-1]["content"])
         for line in self.replies.pop(0).splitlines():
             if line == "<gate>":
                 await self.gate.wait()
@@ -358,7 +365,10 @@ class _ScriptedLLM:
 
     async def reflect_low_thinking(self, messages):
         self.reflections += 1
-        return LLMCallResult('{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+        self.on_reflect()
+        return LLMCallResult(
+            json.dumps({"task_completed": self.completed, "should_continue": False, "next_action_plan": ""})
+        )
 
 
 def _scripted_session(tmp_path, *replies, wake=True):
@@ -376,6 +386,81 @@ async def _until(condition):
             await asyncio.sleep(0.01)
 
 
+def test_it_keeps_working_while_people_talk(tmp_path):
+    async def run():
+        session, llm = _scripted_session(
+            tmp_path, '<gate>\nopen_app "chrome"', '<gate>\nopen_url "https://a.b"', 'done "opened"'
+        )
+        await _say(session, "크롬에서 뉴스 열어줘")
+        session._voice_ended_at -= 3.0  # what follows is not the rest of that sentence
+        session.ws.sent.clear()
+        t = np.arange(24000) / 24000
+        talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
+        await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)
+        llm.gate.set()
+        await _until(lambda: len(llm.prompts) == 2)  # acted and went on in the middle of that talk
+        assert session.runtime.vad.in_speech and session.status_label == "Working"
+        assert session.ws.of("live.activity") == []  # clients would show "Hearing" instead of the work
+
+        await _say(session, "어제 그 드라마 봤어?")
+        await _say(session, "어제 헤이 스카이 광고 봤어?")  # talks about it, not to it
+        llm.gate.set()
+        await _until(lambda: session._active_task_id is None)
+        assert [(u["task_id"], u["state"]) for u in session.ws.of("task.updated")] == [("1", "done")]
+        heard = str(llm.prompts[2])
+        assert "크롬에서 뉴스 열어줘" in heard and "어제 그 드라마 봤어?" in heard and "어제 헤이 스카이 광고 봤어?" in heard
+        assert "Otherwise ignore it" in heard
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "said",
+    [["멈춰"], ["헤이 스카이 메모장 열어줘"], ["음 헤이 스카이 메모장 열어줘"], ["헤이 스카이", "메모장 열어줘"]],
+    ids=["stop", "called", "called after a filler", "called first"],
+)
+def test_what_is_surely_meant_for_it_ends_the_running_task_at_once(tmp_path, said):
+    async def run():
+        session, llm = _scripted_session(tmp_path, "<gate>", "<gate>")
+        await _say(session, "크롬 열어줘")
+        session._voice_ended_at -= 3.0
+        for text in said:
+            await _say(session, text)
+        updates = session.ws.of("task.updated")
+        assert [u["state"] for u in updates if u["task_id"] == "1"] == ["active", "stopped"]
+        assert updates[-1]["title"] == said[-1].rpartition("헤이 스카이 ")[2] and updates[-1]["state"] == "active"
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("replies", "reflections", "completed"),
+    [(["noop"], 1, True), (["noop"], 1, False), (['open_app "notepad"', 'done "both"'], 2, True)],
+    ids=["chatter", "chatter, not completed", "request"],
+)
+def test_what_is_said_while_it_checks_its_work_is_still_heard(tmp_path, replies, reflections, completed):
+    async def run():
+        session, llm = _scripted_session(tmp_path, 'open_app "chrome"', 'done "opened"', *replies)
+
+        def on_reflect():
+            llm.on_reflect = lambda: None
+            assert session.runtime.hear("메모장도 열어줘")
+            for i in range(20):  # a busy screen must not push it out
+                session.runtime.push_live_stream_update(frame=session._provide_latest_frame(i), change_ratio=0.5)
+
+        llm.on_reflect, llm.completed = on_reflect, completed
+        await _say(session, "크롬 열어줘")
+        await _until(lambda: session._active_task_id is None)
+        assert "메모장도 열어줘" in str(llm.prompts[2]) and llm.replies == [] and llm.reflections == reflections
+        assert session.ws.of("task.updated")[-1]["state"] == ("done" if completed else "stopped")
+        assert not session.runtime.hear("메모장도 열어줘")  # nothing runs any more: it is a new request
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
 def test_the_sound_of_a_video_it_started_is_not_taken_for_the_user(tmp_path):
     async def run():
         session, llm = _scripted_session(
@@ -385,7 +470,7 @@ def test_the_sound_of_a_video_it_started_is_not_taken_for_the_user(tmp_path):
         await _until(lambda: len(llm.replies) == 1)  # the video plays, the task is not over yet
         assert not session._awake and session.status_label == "Working"
         await _say(session, "여러분 안녕하세요 구독 눌러주세요")  # the video
-        assert session._active_task_id == "1" and session.runtime._resume_event.is_set()
+        assert session._active_task_id == "1"
         llm.gate.set()
         await _until(lambda: session._active_task_id is None)
         await _until(lambda: session.status_label == "Idle")
@@ -418,18 +503,16 @@ def test_told_to_rest_it_is_on_standby_at_once(tmp_path):
     asyncio.run(run())
 
 
-def test_standby_does_not_wait_for_the_video_to_stop_talking(tmp_path):
+def test_standby_while_a_video_talks(tmp_path):
     async def run():
         session, llm = _scripted_session(tmp_path, '<gate>\nstandby\ndone "volume down"')
         await _say(session, "소리 좀 줄여줘")
         t = np.arange(24000) / 24000
         talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
         await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)
-        assert session.runtime.vad.in_speech and not session.runtime._resume_event.is_set()
+        assert session.runtime.vad.in_speech
         llm.gate.set()
-        async with asyncio.timeout(2):  # speech holds other actions back for up to 6 s
-            while session._active_task_id is not None:
-                await asyncio.sleep(0.01)
+        await _until(lambda: session._active_task_id is None)
         assert not session._awake and session.ws.of("live.activity")[-1]["active"] is False
         await session.runtime.aclose()
 
@@ -579,7 +662,7 @@ def test_other_voices_neither_wake_nor_interrupt_nor_act_early(tmp_path):
         session.runtime._state = "running"
         await _say(session, "메모장 열어줘", seconds=0.9)
         assert len(started) == 2
-        assert session.runtime._resume_event.is_set() and session.status_label == "Working"
+        assert session.status_label == "Working"
 
     asyncio.run(run())
 
@@ -617,14 +700,10 @@ def test_enrollment_takes_the_next_five_long_utterances_without_acting(tmp_path)
         ]
         assert len(taken) == 5 and started == [] and session._enroll is None
 
-        # Starting while speech holds a task paused resumes it; stopping reports the end of the enrollment
-        session._awake = True
-        session.runtime._state = "running"
-        session.runtime.set_soft_pause(True)
+        # Stopping reports the end of the enrollment
         await session.handle_json(json.dumps({"type": "voice.enroll", "data": {}}))
         while session._enroll is None:
             await asyncio.sleep(0.01)
-        assert session.runtime._resume_event.is_set()
         session._discard_pending_speech()
         await session._enroll_task
         assert session.ws.of("voice.enroll.state")[-1] == {"status": "failed", "enrolled": False}
