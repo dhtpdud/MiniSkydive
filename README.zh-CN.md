@@ -135,6 +135,8 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 | **运行时 HTTP 接口** | 无需重启，通过 `GET` / `POST http://127.0.0.1:8790/v1/config` 动态热切换 |
 
 > **本地接口安全（v0.2.1 起）：** `127.0.0.1:8790` 上的本地服务会拒绝来自其他网页的跨站请求（跨站 `fetch` / WebSocket）和 DNS 重绑定域名，浏览器里打开的恶意网站无法修改模型地址或下发指令。原生客户端、`curl` 和内置 `/console` 页面不受影响。如需让可信网页调用接口，请在 `config.toml` 的 `[server] allowed_origins`（或环境变量 `SKYDIVE_ALLOWED_ORIGINS`）中加入其 origin。请保持 `[server] host = "127.0.0.1"`：该接口没有登录校验。
+>
+> **已保存的 API 密钥（Windows）：** 应用会使用你的 Windows 账户（DPAPI）加密 `%LOCALAPPDATA%\MiniSkydive\settings.json` 中的密钥。其他账户或电脑无法读取，因此移动该文件后需要重新输入。以你自己账户运行的程序仍可读取。
 
 ```bash
 # 示例 1：常规 HTTP 视觉推理模型（/v1/chat/completions）+ 虚拟 AI 鼠标
