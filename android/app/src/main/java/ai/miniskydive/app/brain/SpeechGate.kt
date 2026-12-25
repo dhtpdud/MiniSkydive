@@ -17,17 +17,18 @@ fun isVoiceFiller(text: String): Boolean {
 
 /** The text (before, after) the first wake word, or null if it was not said. */
 fun splitWakeWord(text: String, words: List<String>): Pair<String, String>? {
-    for (word in words) {
+    val hits = words.mapNotNull { word ->
         val letters = word.filter { it.isLetterOrDigit() }
-        if (letters.isEmpty()) continue
+        if (letters.isEmpty()) return@mapNotNull null
         // Speech recognition varies in spacing and punctuation ("헤이스카이", "헤이, 스카이야"), so only the letters have to match.
         val pattern = letters.toList().joinToString("[^\\p{L}\\p{N}]*") { Regex.escape(it.toString()) } +
             "(?:[야아](?![\\p{L}\\p{N}]))?(?![A-Za-z])"
-        val hit = Regex(pattern, RegexOption.IGNORE_CASE).find(text) ?: continue
-        return text.substring(0, hit.range.first).trim { !it.isLetterOrDigit() } to
-            text.substring(hit.range.last + 1).trimStart { !it.isLetterOrDigit() }
+        Regex(pattern, RegexOption.IGNORE_CASE).find(text)?.range
     }
-    return null
+    // The longest of those that start first: "스카이" must not leave the "헤이" of "헤이 스카이" as something said before.
+    val hit = hits.minWithOrNull(compareBy({ it.first }, { -it.last })) ?: return null
+    return text.substring(0, hit.first).trim { !it.isLetterOrDigit() } to
+        text.substring(hit.last + 1).trimStart { !it.isLetterOrDigit() }
 }
 
 /** What to do with something that the open microphone heard. */

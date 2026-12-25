@@ -40,6 +40,20 @@ class SpeechTest {
     }
 
     @Test
+    fun theOrderOfTheWakeWordsDoesNotMatter() {
+        val defaults = AgentSettings.DEFAULT_WAKE_WORDS
+        for (words in listOf(listOf("스카이?") + defaults, defaults + "스카이?")) {
+            assertEquals("" to "멈춰", splitWakeWord("헤이 스카이, 멈춰", words))
+            assertEquals("" to "멈춰", splitWakeWord("스카이, 멈춰", words))
+            assertEquals("" to "메모장에 헤이 스카이라고 적어 줘", splitWakeWord("스카이, 메모장에 헤이 스카이라고 적어 줘", words))
+
+            settings = AgentSettings(wakeWords = words)
+            say("헤이 스카이, 크롬 열어 줘")
+            assertEquals("it ends a running task", Heard.Command("멈춰", false), say("헤이 스카이, 멈춰", after = 30.0, running = true))
+        }
+    }
+
+    @Test
     fun onlyTheWakeWordStartsAnythingUntilItWasSaid() {
         assertEquals(Heard.Ignored, say("크롬 열어 줘"))
         assertEquals(Heard.Command("크롬 열어 줘", false), say("헤이 스카이, 크롬 열어 줘"))
