@@ -198,6 +198,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "keep_requests": bool(rt.cfg.context.keep_requests),
+                "route_min_actions": rt.cfg.context.route_min_actions,
+                "route_max_mb": rt.cfg.context.route_max_mb,
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -288,6 +290,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.agent.virtual_cursor = vcur_in
             if isinstance(body.get("keep_requests"), bool):
                 r.cfg.context.keep_requests = body["keep_requests"]
+            for key, most in (("route_min_actions", 20), ("route_max_mb", 20)):
+                if body.get(key) is not None:
+                    try:
+                        setattr(r.cfg.context, key, max(1, min(most, int(body[key]))))
+                    except (TypeError, ValueError):
+                        pass
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))

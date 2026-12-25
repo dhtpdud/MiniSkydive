@@ -128,10 +128,12 @@ class ContextConfig:
     max_summary_chars: int = 3200
     image_token_estimate: int = 900
     runs_dir: str = "runs"
-    persistent_desktop_memory: bool = True
+    persistent_desktop_memory: bool = True  # Also learns how repeated desktop tasks are done (task_routes.jsonl)
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
     keep_requests: bool = False  # True = carry on with ongoing requests ("subtitle every line") after a restart
+    route_min_actions: int = 3  # Learn how a task is done if doing it once took at least this many screen actions
+    route_max_mb: int = 10  # Size of task_routes.jsonl; the model sees only what may help with the request
 
 
 @dataclass

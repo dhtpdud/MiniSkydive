@@ -122,6 +122,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
                               "MiniSkydive starts. Tell it to stop, or press Stop or Esc × 2, and it forgets them. "
                               "Makes more AI calls while it is on.",
+        "grp_routes": "Task memory",
+        "lbl_route_min_actions": "Learn tasks with at least this many screen actions",
+        "opt_times": "{n}",
+        "lbl_route_max_mb": "Maximum size",
+        "opt_mb": "{n} MB",
+        "desc_routes": "Writes down how a finished task was done and uses it as a hint for similar requests. When it is full, what has not been used for longest goes first. The AI only reads what may help with your request.",
         "perm_mic": "Microphone",
         "perm_mic_desc": "Manage microphone access for desktop apps in Windows.",
         "perm_screen": "Overlay capture protection",
@@ -296,6 +302,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "sw_keep_requests": "重启后继续执行持续性要求",
         "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
                               "让它停下，或按停止键或 Esc × 2，就会忘记。开启后会更频繁地调用 AI。",
+        "grp_routes": "任务记忆",
+        "lbl_route_min_actions": "单个任务操作屏幕几次以上才记住",
+        "opt_times": "{n} 次",
+        "lbl_route_max_mb": "最大容量",
+        "opt_mb": "{n} MB",
+        "desc_routes": "把完成任务的步骤记成文字，遇到类似要求时作为提示参考。容量满后先删除最久未用的。AI 只读取与当前要求相关的部分。",
         "perm_mic": "麦克风",
         "perm_mic_desc": "允许桌面应用使用麦克风。",
         "perm_screen": "标注层截图保护",
@@ -471,6 +483,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "
                               "그만하라고 말하거나 중지 버튼 또는 Esc × 2를 누르면 잊습니다. "
                               "켜 두면 AI를 더 자주 호출합니다.",
+        "grp_routes": "작업 메모리",
+        "lbl_route_min_actions": "한 작업에 화면 조작이 몇 번 이상이면 저장",
+        "opt_times": "{n}번",
+        "lbl_route_max_mb": "최대 용량",
+        "opt_mb": "{n} MB",
+        "desc_routes": "성공한 작업의 순서를 글로 저장해 두고, 비슷한 요청을 받으면 참고합니다. 용량이 차면 가장 오래 안 쓴 것부터 지웁니다. AI는 요청과 관련 있는 것만 골라 읽습니다.",
         "perm_mic": "마이크",
         "perm_mic_desc": "Windows에서 데스크톱 앱의 마이크 접근을 관리합니다.",
         "perm_screen": "오버레이 캡처 방지",

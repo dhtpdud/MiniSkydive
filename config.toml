@@ -36,6 +36,8 @@ prefill_on_rollover = true
 image_token_estimate = 900
 runs_dir = "runs"
 keep_requests = false  # true = carry on with ongoing requests ("subtitle every English line") after a restart
+route_min_actions = 3  # learn how a task is done if doing it once took at least this many screen actions
+route_max_mb = 10      # size limit of what it has learned (task_routes.jsonl)
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR

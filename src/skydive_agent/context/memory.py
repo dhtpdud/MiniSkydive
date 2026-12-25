@@ -227,6 +227,10 @@ class SharedKVCacheMemory32K:
             MemoryTurn(role="assistant", text=text, frame=None, ts=ts if ts is not None else time.time(), tag=tag)
         )
 
+    def tagged_texts(self, tag: str) -> list[str]:
+        """Texts of the turns with this tag that are still in the window, oldest first."""
+        return [t.text for t in self._turns if t.tag == tag]
+
     def _build_compaction_pair(self) -> list[MemoryTurn]:
         max_chars = max(400, self.cfg.max_summary_chars)
         kept_lines: list[str] = []

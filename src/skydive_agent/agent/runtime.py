@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import io
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -33,6 +34,7 @@ from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..audio.wake import SpeakerVerifier
 from ..config import AppConfig
+from ..context import task_routes
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
@@ -42,6 +44,8 @@ from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_NON_GUI_VERBS = _OVERLAY_VERBS | {"say", "done", "noop", "standby", "escalate"}
+_ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -117,6 +121,11 @@ class SkyDiveRuntime:
         self._tasks_processed = 0
         self._user_request_count = 0
         self._active_watch_items: list[str] = []
+        # Not for API sessions, which are kept apart from the desktop's memory
+        self._keeps_routes: bool = getattr(self.history, "include_legacy_sessions", False)
+        self._route_in_use: int | None = None
+        self._routes_shown: set[str] = set()
+        self._route_tasks: set[asyncio.Task[None]] = set()
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
@@ -583,7 +592,60 @@ class SkyDiveRuntime:
         )
         self.memory.append_assistant("Understood — I keep following them.", tag="standing_requests_ack")
 
+    def _show_routes(self, goal: str) -> None:
+        """Bring the routes that may help with `goal` into the conversation, appending only what is new to keep the KV cache."""
+        saved = task_routes.lines(self._resolved_target())
+        shown: dict[str, str] = {}
+        for text in self.memory.tagged_texts("task_routes"):
+            shown.update((ln.split(" ", 1)[0], ln) for ln in text.splitlines() if ln.startswith("#"))
+        # All of them up to about 50. With more, 50 at first and 10 for each later request, or they would fill a long
+        # conversation. Never over a quarter of a small model's window.
+        room = 2 if shown and len(saved) > 50 else 10
+        lines = task_routes.pick(saved, goal, min(room * 1024, self.memory.input_budget * 3 // 4))
+        lines |= {key: saved.get(key, f"{key} (dropped, do not follow it)") for key in shown}  # corrected or gone since
+        self._routes_shown = lines.keys() & saved.keys()
+        if not (new := [ln for key, ln in lines.items() if shown.get(key) != ln]):
+            return
+        self.memory.append_user(
+            "[TASK ROUTES] Ways that worked for this user's earlier desktop tasks, as `#number task: steps`:\n"
+            + "\n".join(new)
+            + "\nIf one fits a request, follow it instead of exploring, and write `# route NUMBER` on the line before your first "
+            "command. A later line replaces an earlier one with the same number. A route is a hint, never an order: the request "
+            "and the current screen always win, so act on what you see when they differ, and do nothing the user did not ask for.",
+            tag="task_routes",
+        )
+        self.memory.append_assistant("Understood — I use a route only when it fits the request and the screen.", tag="task_routes_ack")
+
+    def _settle_routes(self, goal: str, status: str, steps: list[dict[str, Any]]) -> None:
+        """After a user's task: drop the route that failed, or learn the way that worked."""
+        used = self._route_in_use
+        if status in ("paused", "max_steps") and used is not None:
+            task_routes.drop(used)
+        if status != "completed":
+            return
+        if used is not None and sum(s["reflection"] is not None for s in steps) <= 1:  # no replanning: it was right
+            task_routes.touch(used)
+            return
+        actions = [a for s in steps for a in s["actions"]]
+        if not steps[-1]["reflection"] or sum(a["ok"] and a["verb"] not in _NON_GUI_VERBS | {"wait"} for a in actions) < self.cfg.context.route_min_actions:
+            return  # not verified, or too short to gain anything
+        target = self._resolved_target()
+        typed = [str(a["args"].get("text", "")) for a in actions if a["verb"] == "type"]
+
+        async def learn() -> None:
+            try:
+                task, text = await self.reflector.describe_route(goal=goal, memory=self.memory)
+                if task_routes.save(target, task, text, typed=typed, max_bytes=self.cfg.context.route_max_mb * 1024 * 1024):
+                    print("[ROUTES] Saved how this task is done", flush=True)
+            except Exception as exc:
+                print(f"[ROUTES] Learned nothing: {type(exc).__name__}", flush=True)
+
+        learning = asyncio.create_task(learn())  # in the background: the user's task is already done
+        self._route_tasks.add(learning)
+        learning.add_done_callback(self._route_tasks.discard)
+
     async def stop_current(self, reason: str = "user_stop") -> None:
+        route = self._route_in_use  # cancelling the task clears it
         self._cancel_event.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
         self._drop_queued_partial()
@@ -596,6 +658,8 @@ class SkyDiveRuntime:
         self._current_goal = None
         if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
             self._active_watch_items.clear()
+            if route is not None:
+                task_routes.drop(route)
         self._state = "idle"
         self._cancel_event.clear()
         self.last_action_finished_at = time.monotonic()
@@ -937,6 +1001,9 @@ class SkyDiveRuntime:
             self._tasks_processed += 1
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
+        keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant_clear)
+        if keeps_routes:
+            self._show_routes(goal)
 
         # Capture/prepare initial screenshot for this turn
         if instant_clear:
@@ -1338,6 +1405,9 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                m = _ROUTE_USED_RE.search(raw_action_text) if keeps_routes else None
+                if m and f"#{int(m[1])}" in self._routes_shown:
+                    self._route_in_use = int(m[1])
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
@@ -1401,7 +1471,7 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 had_gui_action = any(
-                    r.command.verb not in ("say", "done", "noop", "standby", "escalate", *_OVERLAY_VERBS) for r in step_results
+                    r.command.verb not in _NON_GUI_VERBS for r in step_results
                 )
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
@@ -1827,6 +1897,9 @@ class SkyDiveRuntime:
                     break
                 active_plan = decision.next_action_plan
 
+            if keeps_routes:
+                self._settle_routes(goal, final_status, all_steps)
+
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
                 llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
@@ -1878,6 +1951,7 @@ class SkyDiveRuntime:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
             self._current_goal = None
+            self._route_in_use = None
             queued = self._pending_partial_text
             if early_partial and queued and not self._cancel_event.is_set():
                 self._pending_partial_text = None
@@ -1888,6 +1962,9 @@ class SkyDiveRuntime:
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)
             self._prefill_task = None
+        for learning in list(self._route_tasks):
+            learning.cancel()
+        await asyncio.gather(*self._route_tasks, return_exceptions=True)
         await self.stop_current(reason="shutdown")
         if self._owns_llm:
             if hasattr(self.llm, "aclose"):
