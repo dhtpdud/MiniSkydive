@@ -714,6 +714,63 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
+def _grab_primary_display(shrink: int = 1) -> Image.Image:
+    """Copy the primary display with GDI, keeping one pixel in `shrink` each way."""
+    _, _, w, h = get_windows_primary_bounds()
+    out_w, out_h = max(1, w // shrink), max(1, h // shrink)
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    hdc_screen = user32.GetDC(0)
+    if not hdc_screen:
+        raise RuntimeError("Win32 GetDC(0) failed (desktop may be locked / UAC secure desktop active)")
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    bmi = _BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = out_w
+    bmi.bmiHeader.biHeight = -out_h  # negative = top-down DIB
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = BI_RGB
+    bits_ptr = ctypes.c_void_p()
+    hbmp = gdi32.CreateDIBSection(
+        hdc_mem,
+        ctypes.byref(bmi),
+        DIB_RGB_COLORS,
+        ctypes.byref(bits_ptr),
+        None,
+        0,
+    )
+    if not hbmp or not bits_ptr.value:
+        if hdc_mem:
+            gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+        raise RuntimeError("Win32 CreateDIBSection failed")
+    old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+    try:
+        if shrink == 1:
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+        else:
+            gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR: skip pixels instead of averaging them
+            ok = gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_screen, 0, 0, w, h, SRCCOPY)
+        if not ok:
+            raise RuntimeError("Win32 BitBlt failed")
+        buf_bytes = ctypes.string_at(bits_ptr.value, out_w * out_h * 4)
+        return Image.frombuffer("RGBA", (out_w, out_h), buf_bytes, "raw", "BGRA", 0, 1).convert("RGB")
+    finally:
+        gdi32.SelectObject(hdc_mem, old_obj)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+
+
+def capture_windows_thumbnail() -> Image.Image:
+    """Quarter-size grayscale copy of the primary display, to notice changes: much cheaper than a screenshot."""
+    if sys.platform != "win32":
+        raise RuntimeError("capture_windows_thumbnail is only available on Windows")
+    enable_windows_dpi_awareness()
+    return _grab_primary_display(shrink=4).convert("L")
+
+
 def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
     """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
@@ -732,46 +789,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
         rgb = None
 
     if rgb is None:
-        _, _, w, h = get_windows_primary_bounds()
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
-        hdc_screen = user32.GetDC(0)
-        if not hdc_screen:
-            raise RuntimeError("Win32 GetDC(0) failed (desktop may be locked / UAC secure desktop active)")
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-        bmi = _BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h  # negative = top-down DIB
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        bits_ptr = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(
-            hdc_mem,
-            ctypes.byref(bmi),
-            DIB_RGB_COLORS,
-            ctypes.byref(bits_ptr),
-            None,
-            0,
-        )
-        if not hbmp or not bits_ptr.value:
-            if hdc_mem:
-                gdi32.DeleteDC(hdc_mem)
-            user32.ReleaseDC(0, hdc_screen)
-            raise RuntimeError("Win32 CreateDIBSection failed")
-        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
-        try:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
-            if not ok:
-                raise RuntimeError("Win32 BitBlt failed")
-            buf_bytes = ctypes.string_at(bits_ptr.value, w * h * 4)
-            rgb = Image.frombuffer("RGBA", (w, h), buf_bytes, "raw", "BGRA", 0, 1).convert("RGB")
-        finally:
-            gdi32.SelectObject(hdc_mem, old_obj)
-            gdi32.DeleteObject(hbmp)
-            gdi32.DeleteDC(hdc_mem)
-            user32.ReleaseDC(0, hdc_screen)
+        rgb = _grab_primary_display()
 
     pw, ph = rgb.size
     longest = max(pw, ph)
