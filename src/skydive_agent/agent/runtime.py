@@ -45,6 +45,11 @@ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
+_HEARD_NOTE = (
+    "Heard near the microphone while you work, oldest first. It may be meant for you, or be people talking to each other, "
+    "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this "
+    "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
+)
 _FAST_OUTPUT = (
     "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
     "or stream the full sequence of screen overlay lines followed by done, "
@@ -110,8 +115,6 @@ class SkyDiveRuntime:
         self._current_goal: str | None = None
         self._state: str = "idle"
         self._cancel_event = asyncio.Event()
-        self._resume_event = asyncio.Event()
-        self._resume_event.set()  # set = running; cleared = soft-paused while user is speaking
         self._last_reflection: ReflectionDecision | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
@@ -126,6 +129,8 @@ class SkyDiveRuntime:
         self._live_stream_frames: list[ScreenFrame] = []
         self._live_stream_event = asyncio.Event()
         self._live_speech_event = asyncio.Event()
+        # Said during the user's task and not read by it yet; None = no such task is running
+        self._heard_speech: list[str] | None = None
 
     @property
     def session_id(self) -> str:
@@ -559,12 +564,14 @@ class SkyDiveRuntime:
                     triggered.append({"text": asr_ev.text, **info})
         return triggered
 
-    def set_soft_pause(self, paused: bool) -> None:
-        """Pause/resume action dispatch immediately when user starts speaking (barge-in) without losing KV cache."""
-        if paused:
-            self._resume_event.clear()
-        else:
-            self._resume_event.set()
+    def hear(self, speech: str) -> bool:
+        """Let the user's running task read, at its next step, what was said meanwhile. False = no such task runs."""
+        if self._heard_speech is None:
+            return False
+        self._heard_speech.append(speech)
+        self._live_speech_event.set()
+        self._live_stream_event.set()
+        return True
 
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
@@ -575,7 +582,7 @@ class SkyDiveRuntime:
 
     async def stop_current(self, reason: str = "user_stop") -> None:
         self._cancel_event.set()
-        self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
+        self._heard_speech = None
         self._drop_queued_partial()
         task = self._active_task
         if task is not None and not task.done():
@@ -619,13 +626,12 @@ class SkyDiveRuntime:
             await self.stop_current(reason="superseded_by_new_input")
 
         self._cancel_event.clear()
-        self._resume_event.set()
         self._drop_queued_partial()
         self._early_instant_history.clear()
         self._live_stream_notes.clear()
         self._live_stream_frames.clear()
         self._live_stream_event.clear()
-        self._live_speech_event.clear()
+        self._heard_speech = []
         self._current_goal = goal
         self._state = "running"
         self.history.log_user_input(goal, source=source)
@@ -699,7 +705,6 @@ class SkyDiveRuntime:
             await self.stop_current(reason="superseded_by_partial_speech")
 
         self._cancel_event.clear()
-        self._resume_event.set()
         self._pending_partial_text = None
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
@@ -793,28 +798,19 @@ class SkyDiveRuntime:
     def push_live_stream_update(
         self,
         *,
-        speech: str | None = None,
-        frame: ScreenFrame | None = None,
+        frame: ScreenFrame,
         change_ratio: float = 0.0,
     ) -> None:
-        """Feed live incremental speech or visual screen changes directly into an active inference loop."""
-        updated = False
-        if speech and speech.strip():
-            self._live_stream_notes.append(f"Live partial speech: {speech.strip()}")
-            self._live_speech_event.set()
-            updated = True
-        if frame is not None:
-            if not self._live_stream_frames or frame.jpeg_bytes != self._live_stream_frames[-1].jpeg_bytes:
-                self._live_stream_frames.append(frame)
-                if len(self._live_stream_frames) > 24:
-                    self._live_stream_frames = self._live_stream_frames[-24:]
-            if change_ratio > 0:
-                self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
-            updated = True
+        """Feed visual screen changes directly into an active inference loop."""
+        if not self._live_stream_frames or frame.jpeg_bytes != self._live_stream_frames[-1].jpeg_bytes:
+            self._live_stream_frames.append(frame)
+            if len(self._live_stream_frames) > 24:
+                self._live_stream_frames = self._live_stream_frames[-24:]
+        if change_ratio > 0:
+            self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
         if len(self._live_stream_notes) > 8:
             self._live_stream_notes = self._live_stream_notes[-8:]
-        if updated:
-            self._live_stream_event.set()
+        self._live_stream_event.set()
 
     async def submit_screen_watch(
         self,
@@ -833,7 +829,6 @@ class SkyDiveRuntime:
             self._prefill_task = None
 
         self._cancel_event.clear()
-        self._resume_event.set()
         self._current_goal = "[proactive screen watch]"
         self._state = "watching"
         self._active_task = asyncio.create_task(
@@ -989,6 +984,9 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        request = goal  # `goal` also carries what was heard since
+        heard: list[str] = []
+        settled = ""  # how the request itself ended, while only what was heard since keeps the task going
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1004,6 +1002,11 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                self._live_speech_event.clear()
+                if self._heard_speech:
+                    heard = (heard + self._heard_speech)[-8:]
+                    self._heard_speech.clear()
+                    goal = f"{request}\n{_HEARD_NOTE}\n" + "\n".join(f'- "{said}"' for said in heard)
 
                 # ============================================================
                 # (a) FAST NO-COT ACTION PHASE (Closed Loop):
@@ -1125,7 +1128,6 @@ class SkyDiveRuntime:
                     if self._live_stream_notes:
                         stream_notes = "Live stream updates:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
                         self._live_stream_notes.clear()
-                    self._live_speech_event.clear()
                     plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                     fast_user_text = (
@@ -1168,7 +1170,6 @@ class SkyDiveRuntime:
                     if self._live_stream_notes:
                         stream_notes = "Live stream updates during planning:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
                         self._live_stream_notes.clear()
-                    self._live_speech_event.clear()
                     recall_block = (
                         f"\nRecalled excerpts from {self.history.history_path}:\n{recalled_history}\n"
                         if recalled_history
@@ -1229,12 +1230,6 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
-                        # `standby` must not wait for speech to end: that speech may be the very video it is for
-                        if not self._resume_event.is_set() and cmd.verb != "standby":
-                            try:
-                                await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
-                            except TimeoutError:
-                                self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
@@ -1399,6 +1394,7 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
+                    settled = ""
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
@@ -1509,6 +1505,8 @@ class SkyDiveRuntime:
                     and (fast_emitted_done or (not had_gui_action and had_overlay))
                 ):
                     needs_reflect = False
+                if settled and not fast_escalated:
+                    needs_reflect = False
 
                 # Proactive screen-watch pure commentary/alert (`say` without GUI clicks/errors/escalate):
                 # `say "..."` already streamed immediately to the user (0ms added alert latency).
@@ -1555,7 +1553,13 @@ class SkyDiveRuntime:
                         "actions": [r.to_dict() for r in step_results],
                         "reflection": None,
                     })
-                    final_status = "completed"
+                    if self._heard_speech and step < self.cfg.agent.max_steps_per_task:
+                        settled = settled or "completed"
+                        pending_fast_frame = post_frame
+                        pending_fast_summary = "; ".join(r.command.raw for r in step_results)
+                        from_reflect = False
+                        continue
+                    final_status = settled or "completed"
                     break
 
                 # ============================================================
@@ -1808,12 +1812,16 @@ class SkyDiveRuntime:
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
-                    final_status = "completed"
-                    break
-                if not decision.should_continue:
-                    final_status = "paused"
+                if decision.task_completed or not decision.should_continue:
+                    final_status = "completed" if decision.task_completed else "paused"
+                    if self._heard_speech and step < self.cfg.agent.max_steps_per_task:
+                        settled, final_status = final_status, "max_steps"
+                        active_plan = "nothing is left to do for the request itself; emit `done` unless what was heard since asks you for more"
+                        continue
                     break
                 active_plan = decision.next_action_plan
+
+            self._heard_speech = None  # from here on speech is a new request
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
@@ -1835,7 +1843,7 @@ class SkyDiveRuntime:
 
             result = {
                 "status": final_status,
-                "goal": goal,
+                "goal": request,
                 "total_steps": step,
                 "history_file": str(self.history.history_path),
                 "steps": all_steps,
@@ -1843,17 +1851,18 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
             if acted_any:
-                await self._emit("task.completed", status=final_status, goal=goal, total_steps=step)
+                await self._emit("task.completed", status=final_status, goal=request, total_steps=step)
             return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await self._emit("error", message=str(exc), goal=goal, step=step)
+            self._heard_speech = None
+            await self._emit("error", message=str(exc), goal=request, step=step)
             if acted_any:
-                await self._emit("task.completed", status="error", goal=goal, total_steps=step)
+                await self._emit("task.completed", status="error", goal=request, total_steps=step)
             return {
                 "status": "error",
-                "goal": goal,
+                "goal": request,
                 "total_steps": step,
                 "error": str(exc),
                 "history_file": str(self.history.history_path),

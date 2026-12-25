@@ -568,8 +568,8 @@ def test_event_driven_wait_wakes_immediately_on_live_audio_or_screen_and_partial
         task = asyncio.create_task(rt.submit_text("Start live observation", source="voice", wait=True))
         await asyncio.sleep(0.05)
         from skydive_agent.types import ScreenFrame
+        assert rt.hear("now go!")
         rt.push_live_stream_update(
-            speech="now go!",
             frame=ScreenFrame(jpeg_bytes=_jpeg(), width=320, height=180, seq=99),
             change_ratio=0.12,
         )
@@ -577,7 +577,7 @@ def test_event_driven_wait_wakes_immediately_on_live_audio_or_screen_and_partial
         dt = time.perf_counter() - t0
         assert res["status"] == "completed"
         assert dt < 0.8  # Woke immediately instead of sleeping full 2.0s!
-        assert any("Live partial speech: now go!" in p and "Live screen changed" in p for p in llm.fast_prompts)
+        assert any("- \"now go!\"" in p and "Live screen changed" in p for p in llm.fast_prompts)
         assert "Saw live update!" in replies
         await rt.aclose()
 
