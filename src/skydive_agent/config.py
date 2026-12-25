@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import subprocess
@@ -192,7 +193,7 @@ class VoiceConfig:
 
 @dataclass
 class AgentConfig:
-    max_steps_per_task: int = 36
+    max_steps_per_task: float = math.inf  # No limit: a task goes on while the planner says work is left
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
