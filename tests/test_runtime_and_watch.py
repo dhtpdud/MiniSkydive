@@ -724,7 +724,7 @@ import json
 import time
 from typing import Any, AsyncIterator
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from starlette.testclient import TestClient
 
 from skydive_agent.actions.executor import CallbackExecutor
@@ -984,6 +984,113 @@ def test_post_action_frame_preserved_when_newer_motion_frames_arrive(tmp_path):
     img_parts = [p for p in llm.fast_messages[1][-1]["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
     assert len(img_parts) == 2, f"Expected both post-click frame and newer motion frame, got {len(img_parts)}"
     assert "Motion sequence attached (2 chronological frames" in _prompt_text(llm.fast_messages[1])
+
+
+_BLANK, _RESULT = (240, 240, 240), (20, 20, 20)
+_HIGHLIGHT = "a button lights up"
+
+
+def _after_action(monkeypatch, tmp_path, timeline: list[tuple[float, Any]], *, line: str = "click 100 100", moving: bool = False):
+    """Run one GUI step with a 0.4 s maximum wait; `timeline` = (seconds after the action, screen from then on).
+
+    Returns (whether the model was then shown `_RESULT`, seconds from the action to that screenshot).
+    """
+    acted_at = [0.0]
+    shot_at = [0.0]
+    looks = [0]
+
+    def screen() -> Image.Image:
+        looks[0] += 1
+        state = [st for at, st in timeline if time.monotonic() - acted_at[0] >= at][-1]
+        im = Image.new("RGB", (320, 180), _BLANK if state == _HIGHLIGHT else state)
+        if state == _HIGHLIGHT:
+            ImageDraw.Draw(im).rectangle((90, 95, 115, 105), fill=(40, 90, 220))
+        # A real screen never holds completely still: a caret or spinner differs in every copy
+        x = 8 * (looks[0] % 10)
+        ImageDraw.Draw(im).rectangle((x, 4, x + 6, 10), fill=(130, 130, 130))
+        return im
+
+    def thumbnail() -> Image.Image:
+        im = screen().convert("L")
+        time.sleep(0.02)
+        return im
+
+    def fresh(seq: int) -> ScreenFrame:
+        shot_at[0] = time.monotonic()
+        buf = io.BytesIO()
+        screen().save(buf, format="JPEG", quality=75)
+        return ScreenFrame(jpeg_bytes=buf.getvalue(), width=320, height=180, seq=seq, ts=time.time() + 0.02)
+
+    async def execute(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if cmd.verb != "done":
+            for color in ((90, 0, 0), (0, 90, 0)) if moving else ():
+                rt.push_live_stream_update(frame=ScreenFrame(_fresh_jpeg(color), 320, 180, seq=1), change_ratio=0.3)
+            acted_at[0] = time.monotonic()
+        return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+    class _OneActionLLM(_ToggleLLM):
+        async def stream_fast_action(self, messages):
+            self.fast_messages.append(list(messages))
+            yield f"{line}\n" if len(self.fast_messages) == 1 else 'done "ok"\n'
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", thumbnail)
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.dry_run = False
+    cfg.agent.device_target = "windows"
+    cfg.agent.post_action_settle_ms = 400
+    llm = _OneActionLLM()
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=llm,
+        asr=MockASR(),
+        executor=CallbackExecutor(execute),
+        history=HistoryStore(tmp_path, session_id="after-action"),
+        fresh_frame_provider=fresh,
+    )
+    assert asyncio.run(rt.submit_text("open it", wait=True))["status"] == "completed"
+    images = [part for part in llm.fast_messages[1][-1]["content"] if part.get("type") == "image_url"]
+    with Image.open(io.BytesIO(base64.b64decode(images[0]["image_url"]["url"].split(",", 1)[1]))) as im:
+        dark = im.convert("L").getpixel((300, 170)) < 80  # A corner, away from the red click marker
+    return dark, shot_at[0] - acted_at[0]
+
+
+def test_click_goes_on_as_soon_as_its_result_is_on_screen(monkeypatch, tmp_path):
+    shown, waited = _after_action(monkeypatch, tmp_path, [(0.0, _BLANK), (0.05, _RESULT)])
+    assert shown
+    assert waited < 0.3
+
+
+def test_click_highlight_alone_does_not_end_the_wait(monkeypatch, tmp_path):
+    """The button lights up at once, its window opens later: the model must see the window."""
+    shown, _ = _after_action(monkeypatch, tmp_path, [(0.0, _BLANK), (0.03, _HIGHLIGHT), (0.3, _RESULT)])
+    assert shown
+
+
+@pytest.mark.parametrize(
+    "timeline, how",
+    [
+        ([(0.0, _BLANK)], {}),
+        ([(0.0, _BLANK), (0.05, _RESULT)], {"line": "press enter"}),
+        ([(0.0, _BLANK), (0.05, _RESULT)], {"moving": True}),
+    ],
+    ids=["nothing changed", "not a click", "video playing"],
+)
+def test_full_wait_when_a_change_cannot_tell(monkeypatch, tmp_path, timeline, how):
+    _, waited = _after_action(monkeypatch, tmp_path, timeline, **how)
+    assert 0.38 <= waited < 0.6
+
+
+def test_click_waits_in_full_when_the_screen_cannot_be_read(monkeypatch, tmp_path):
+    def locked() -> Image.Image:
+        raise RuntimeError("desktop is locked")
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", locked)
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.post_action_settle_ms = 200
+    rt = SkyDiveRuntime(cfg, llm=_ToggleLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="locked"))
+    t0 = time.monotonic()
+    asyncio.run(rt._wait_for_click_result())
+    assert 0.18 <= time.monotonic() - t0 < 0.4
 
 
 # === test_design2_design3_and_game.py ===

@@ -198,7 +198,7 @@ class AgentConfig:
     adb_path: str = "adb"
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
-    post_action_settle_ms: int = 250
+    post_action_settle_ms: int = 250  # On Windows a click waits at most this long: less once its result is on screen
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)

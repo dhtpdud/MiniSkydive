@@ -79,7 +79,7 @@ fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
 dry_run = false
-post_action_settle_ms = 180
+post_action_settle_ms = 180  # on Windows a click waits at most this long: less once its result is on screen
 post_action_fresh_timeout_ms = 400
 auto_capture_screen = true
 # Continuous visual screen-change trigger (audio + vision dual-driven)
