@@ -662,11 +662,12 @@ class SkyDiveRuntime:
             task_routes.drop(used)
         if status != "completed":
             return
-        if used is not None and sum(s["reflection"] is not None for s in steps) <= 1:  # no replanning: it was right
+        verdicts = [s["reflection"] for s in steps if s["reflection"]]  # the last step has none if people spoke during the check
+        if used is not None and len(verdicts) <= 1:  # no replanning: it was right
             task_routes.touch(used)
             return
         actions = [a for s in steps for a in s["actions"]]
-        if not steps[-1]["reflection"] or sum(a["ok"] and a["verb"] not in _NON_GUI_VERBS | {"wait"} for a in actions) < self.cfg.context.route_min_actions:
+        if not verdicts or not verdicts[-1]["task_completed"] or sum(a["ok"] and a["verb"] not in _NON_GUI_VERBS | {"wait"} for a in actions) < self.cfg.context.route_min_actions:
             return  # not verified, or too short to gain anything
         target = self._resolved_target()
         typed = [str(a["args"].get("text", "")) for a in actions if a["verb"] == "type"]

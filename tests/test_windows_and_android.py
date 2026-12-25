@@ -608,6 +608,9 @@ class _FakeWin32Env:
                 env.window_styles[hwnd] = val
                 return val
 
+            def SetPropW(self, *_args: Any) -> int:
+                return 1
+
         class Gdi32:
             def CreateCompatibleDC(self, _hdc: int) -> int:
                 return 22
@@ -635,6 +638,67 @@ class _FakeWin32Env:
                 return 0
 
         self.windll = SimpleNamespace(user32=User32(), gdi32=Gdi32(), shcore=Shcore())
+
+
+def test_overlays_can_be_hidden_from_recorders(monkeypatch):
+    marked, affinity = {5}, {5: 0, 6: 0}
+
+    class User32:
+        def SetPropW(self, hwnd: Any, *_args: Any) -> None:
+            marked.add(hwnd.value)
+
+        def GetPropW(self, hwnd: Any, _name: str) -> bool:
+            return hwnd.value in marked
+
+        def SetWindowDisplayAffinity(self, hwnd: Any, value: int) -> None:
+            affinity[hwnd.value] = value
+
+        def EnumWindows(self, visit: Any, _param: int) -> None:
+            for hwnd in (5, 6):
+                visit(hwnd, 0)
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=User32()), raising=False)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *_types: lambda visit: visit, raising=False)
+    monkeypatch.setattr(win_mod, "_overlay_affinity", 0)
+    win_mod.show_overlays_to_recorders(False)
+    win_mod.mark_overlay_window(7)  # a stroke drawn while the switch is off
+    assert affinity == {5: 0x11, 6: 0, 7: 0x11}
+    win_mod.show_overlays_to_recorders(True)
+    assert affinity[5] == 0
+
+
+def test_the_agent_skips_overlay_windows_that_recorders_show(monkeypatch):
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", _FakeWin32Env(640, 360).windll, raising=False)
+    monkeypatch.setitem(sys.modules, "mss", None)
+    monkeypatch.setattr(win_mod, "_windows_to_skip", lambda: list(range(1, 31)))
+    skipped: list[list[int]] = []
+
+    def grab(w: int, h: int, skip: list[int]) -> Image.Image:
+        skipped.append(skip)
+        if len(skipped) == 2:
+            raise RuntimeError("no picture")
+        return Image.new("RGB", (w, h), (0, 200, 0))
+
+    monkeypatch.setattr(win_mod, "_magnifier", lambda: SimpleNamespace(grab=grab))
+    colors = []
+    for _ in range(2):
+        with Image.open(io.BytesIO(capture_windows_screen(max_edge=320, jpeg_quality=90).jpeg_bytes)) as im:
+            colors.append(im.convert("RGB").getpixel((160, 90)))
+    assert skipped[0] == list(range(1, 25))  # the API refuses more than 24, the topmost come first
+    assert colors[0][1] > 180 and colors[0][2] < 20
+    assert colors[1][2] > 180  # no picture from the magnifier: the plain screenshot takes over
+
+    listings = iter([[1], [1, 2], [1, 2], [2]])  # a stroke appears during the first grab, another one expires later
+    monkeypatch.setattr(win_mod, "_windows_to_skip", lambda: next(listings))
+    skipped[:] = [[], []]
+    capture_windows_screen(max_edge=320, jpeg_quality=90)
+    assert skipped[2:] == [[1], [1, 2]]
+
+    # Nor may the thumbnail that watches for a click's result take our own caption for that result
+    monkeypatch.setattr(win_mod, "_windows_to_skip", lambda: [1])
+    thumbnail = win_mod.capture_windows_thumbnail()
+    assert thumbnail.size == (160, 90) and thumbnail.getpixel((5, 5)) > 100  # green, as the magnifier gave it
 
 
 def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):

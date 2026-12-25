@@ -22,7 +22,11 @@ else:
     import ui_theme as theme
     from ui_i18n import resolve_language, status_label_text, tr
 
-from skydive_agent.actions.windows_executor import is_windows_admin_or_high_integrity, relaunch_windows_as_admin
+from skydive_agent.actions.windows_executor import (
+    is_windows_admin_or_high_integrity,
+    relaunch_windows_as_admin,
+    show_overlays_to_recorders,
+)
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
 
 KEY_COLOR = "#010203"
@@ -272,7 +276,10 @@ class RichWindowsUIMixin:
         def toggle():
             value = not getattr(self, attr)
             setattr(self, attr, value)
-            if attr == "route_replies_to_captions":
+            if attr == "show_in_recordings":
+                self._save_settings_fn({attr: value})
+                show_overlays_to_recorders(value)
+            elif attr == "route_replies_to_captions":
                 self._save_settings_fn({attr: value})
                 self._clear_rich_caption()
             else:  # the brain needs to know these too
@@ -1719,8 +1726,8 @@ class RichWindowsUIMixin:
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
-                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.keep_requests_enabled,
-                    self.route_min_actions, self.route_max_mb)
+                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings,
+                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb)
         return ()
 
     def _is_stale(self, tab):
@@ -1827,6 +1834,7 @@ class RichWindowsUIMixin:
         group = self._group(body, "grp_behavior")
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
+        self._switch(self._row(group, "sw_recordings", 42), "show_in_recordings")
         self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
         self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),
                     justify="left").pack(anchor="w", pady=(0, sp(7)))
@@ -1851,9 +1859,6 @@ class RichWindowsUIMixin:
         sp, t = self._sp, self._t
         group = self._group(body, "perm_group")
         elevated = sys.platform == "win32" and is_windows_admin_or_high_integrity()
-        affinity = ctypes.c_uint()
-        if sys.platform == "win32":
-            ctypes.windll.user32.GetWindowDisplayAffinity(self._hwnd_of(self.overlay_win), ctypes.byref(affinity))
 
         def row(key, detail):
             holder = self._row(group, height=88)
@@ -1866,10 +1871,6 @@ class RichWindowsUIMixin:
 
         mic = row("perm_mic", "perm_mic_desc")
         self._button(mic, t("btn_open_privacy"), lambda: webbrowser.open("ms-settings:privacy-microphone")).pack(side="right")
-        screen = row("perm_screen", "perm_screen_desc")
-        protected = affinity.value == 0x11
-        self._label(screen, t("st_enabled" if protected else "st_unknown"), 12,
-                    color="emerald" if protected else "secondary").pack(side="right")
         admin = row("perm_uipi", "perm_uipi_elev" if elevated else "perm_uipi_std")
 
         def restart():
