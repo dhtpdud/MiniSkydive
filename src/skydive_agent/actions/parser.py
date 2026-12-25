@@ -452,6 +452,11 @@ _DSML_PARAM_RE = re.compile(
 )
 
 
+def is_resting(cmd: ActionCommand) -> bool:
+    """`done "resting"`: the prompts ask for these words when the user told the assistant to stop or rest."""
+    return cmd.verb == "done" and str(cmd.args.get("text", "")).strip().lower().startswith("resting")
+
+
 def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     params = {k.strip().lower(): v.strip() for k, v in _DSML_PARAM_RE.findall(inner)}
     v = verb.strip().lower()

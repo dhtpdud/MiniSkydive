@@ -186,6 +186,7 @@ class VoiceConfig:
         default_factory=lambda: ["헤이 스카이", "페이 스카이", "케이 스카이", "에이 스카이", "hey sky"]
     )
     idle_timeout_s: float = 30.0  # Seconds without a running task before the wake word is needed again
+    auto_standby: bool = True  # Need the wake word again before it plays sound; "rest" does that either way
     # Only used once a voice is enrolled: cosine similarity an utterance needs to count as that person
     speaker_threshold: float = 0.5
     speaker_model_path: str = ""  # Empty = download to the user data dir at first enrollment

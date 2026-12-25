@@ -36,7 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, match_instant_clear, match_instant_partial_prep
+from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, is_resting, match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
@@ -370,8 +370,10 @@ class _SkydiveWireExecutor:
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
 
-        if verb == "standby":
+        # `standby` may only be about sound; `done "resting"` is what the prompts ask for when the user wants rest
+        if is_resting(cmd) or (verb == "standby" and self._session.runtime.cfg.voice.auto_standby):
             await self._session.go_standby()
+        if verb == "standby":
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
         # Visual-only commands never wait for an OS command acknowledgement,
