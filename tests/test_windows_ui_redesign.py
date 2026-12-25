@@ -814,14 +814,38 @@ def test_typography_uses_static_fallback_without_variation_axes(monkeypatch):
         fallback.assert_called_with(52, bold=True, mono=mono, latin=latin, hangul=False)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="uses the fonts that ship with Windows")
-@pytest.mark.parametrize("variable_font", [True, False])
-def test_hangul_is_drawn_with_real_glyphs(monkeypatch, variable_font):
-    if not variable_font:  # Windows versions without Noto fall back to Malgun Gothic
+@pytest.fixture(params=[True, False])
+def windows_fonts(request, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("uses the fonts that ship with Windows")
+    if not request.param:  # Windows versions without Noto fall back to Malgun Gothic
         monkeypatch.setattr(ui_theme, "_text_face", lambda size, weight, latin, mono, hangul: ui_theme.load_pil_font(
             size, bold=weight >= 580, latin=latin, hangul=hangul))
+
+
+@pytest.mark.parametrize("pair", ["가힣", "ㅋㅎ"])
+def test_hangul_is_drawn_with_real_glyphs(windows_fonts, pair):
     # Missing glyphs are all the same box
-    assert ui_theme.typography("가", 15, "#000000").tobytes() != ui_theme.typography("힣", 15, "#000000").tobytes()
+    first, second = (ui_theme.typography(c, 15, "#000000").tobytes() for c in pair)
+    assert first != second
+
+
+def test_emoji_are_drawn_in_color_beside_the_text(windows_fonts):
+    def draw(text, px=16, **kw):
+        return ui_theme.typography(text, px, "#FFFFFF", **kw)
+
+    # Missing glyphs are all the same box, in the text color
+    assert draw("😀").tobytes() != draw("🎉").tobytes()
+    assert draw("😀").convert("RGB").getextrema() != ((255, 255),) * 3
+    assert draw("★ 1").convert("RGB").getextrema() == ((255, 255),) * 3
+    # Pillow cannot join sequences, and must not draw boxes for the joiners
+    for joined, plain in (("❤️", "❤"), ("👍🏽", "👍"), ("👨‍👩‍👧", "👨"), ("1️⃣", "1")):
+        assert draw(joined).tobytes() == draw(plain).tobytes()
+    for px in (12, 16, 20, 24, 32):
+        for text in ("안녕", "Done"):
+            line, mixed = draw(text, px), draw(f"{text} 😀", px)
+            assert mixed.height == line.height and mixed.width > line.width
+        assert draw("안녕하세요 😀 반가워요 🎉 " * 3, px, max_width=px * 10).width <= px * 10
 
 
 def test_glass_text_shadow_is_local_and_does_not_wrap():
