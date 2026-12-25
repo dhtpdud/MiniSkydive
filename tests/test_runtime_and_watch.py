@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 
 from skydive_agent.actions.executor import CallbackExecutor
 from skydive_agent.agent.runtime import SkyDiveRuntime
@@ -1488,7 +1489,7 @@ from PIL import Image
 
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
-from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, VADConfig
+from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, LLMConfig, VADConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
 
@@ -1538,3 +1539,68 @@ def test_task_summary_includes_total_steps(tmp_path):
     assert res["status"] == "completed"
     assert res["total_steps"] == 1
     assert len(res["steps"]) == 1
+
+
+class _WorkLeftLLM(_TotalStepsSayDoneLLM):
+    """The planner says work is left until `turns` (what the fast model answers, one per step) has run out."""
+
+    def __init__(self, turns):
+        self.turns, self.left = iter(turns), True
+        self.cfg = LLMConfig(base_url="https://api.example.com/v1")  # public: old images are dropped
+        self.steps, self.checks, self.images, self.prompts = 0, [], [], []
+
+    async def stream_fast_action(self, messages):
+        self.steps += 1
+        self.prompts.append(_prompt_text(messages[-1:]))
+        self.images.append(sum(p["type"] == "image_url" for m in messages if isinstance(m["content"], list) for p in m["content"]))
+        turn = next(self.turns, None)
+        if turn and turn.startswith("wait"):  # the other player's move is animated
+            for n in range(4):
+                self.rt.push_live_stream_update(frame=ScreenFrame(_fresh_jpeg((self.steps, n * 60, 90)), 800, 500), change_ratio=0.1)
+        self.left = turn is not None
+        yield turn or 'done "ok"\n'
+
+    async def reflect_low_thinking(self, messages) -> LLMCallResult:
+        self.checks.append(self.steps)
+        verdict = {"task_completed": not self.left, "should_continue": self.left, "next_action_plan": "go on" if self.left else ""}
+        return LLMCallResult(content=json.dumps(verdict), elapsed_ms=1.0)
+
+
+def _run_work_left(tmp_path, turns):
+    async def _run():
+        cfg = AppConfig(
+            vad=VADConfig(backend="energy"),
+            context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
+            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always"),
+        )
+        rt = SkyDiveRuntime(
+            cfg,
+            llm=(llm := _WorkLeftLLM(turns)),
+            asr=MockASR(),
+            history=HistoryStore(tmp_path, session_id="left"),
+            frame_provider=lambda seq: ScreenFrame(_total_steps_jpeg(), 800, 500, seq=seq),
+        )
+        llm.rt = rt
+        res = await rt.submit_text("끝까지 해", wait=True)
+        await rt.aclose()
+        return res, llm
+
+    return asyncio.run(_run())
+
+
+def test_a_long_task_goes_on_while_work_is_left_and_the_planner_keeps_checking_it(tmp_path):
+    # A turn-based game: one move, then waiting for the other player
+    res, llm = _run_work_left(tmp_path, [f"click {n} 10\n" if n % 2 else "wait 1\n" for n in range(150)])
+    assert res["status"] == "completed" and res["total_steps"] == 151
+    assert max(b - a for a, b in zip([0, *llm.checks], llm.checks)) <= 36
+    assert max(llm.images) <= 45  # over 100 is refused by some models
+    assert "Step: 35" in llm.prompts[34] and "Step: 35/" not in llm.prompts[34]  # seeing a limit made the model give up near it
+
+
+def test_the_shipped_config_sets_no_step_limit():
+    assert load_config(Path(__file__).parents[1] / "config.toml").agent.max_steps_per_task == AgentConfig().max_steps_per_task == float("inf")
+
+
+def test_a_task_ends_when_the_model_only_talks_although_the_planner_says_go_on(tmp_path):
+    res, _llm = _run_work_left(tmp_path, ["click 10 10\n"] + ['say "어디를 누를까요?"\ndone "asked"\n'] * 50)
+    assert res["status"] == "paused" and res["total_steps"] <= 5

@@ -62,6 +62,9 @@ _FAST_OUTPUT = (
     "or `standby` + `done` when the user wants you to stop or rest "
     "(never output `noop` to a direct user request). No thinking or prose."
 )
+_TALK_VERBS = {"say", "label", "caption", "done", "noop", "standby", "escalate"}
+_MAX_TALK_ROUNDS = 3  # Planner rounds in a row that only talked, with nothing done on screen or with a tool
+_MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
 # When a click counts as done (shares are of the screen area):
 _CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the real result still to come
 _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
@@ -951,6 +954,17 @@ class SkyDiveRuntime:
             return await self._active_task
         return {"status": "watching", "change_ratio": round(change_ratio, 4)}
 
+    def _prune_images(self, limit: int) -> None:
+        """Drop old images once there are more than `limit`, on public APIs only: they get every image again each step."""
+        llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
+        is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+        if (
+            is_public_wan
+            and not getattr(self.llm, "_dedup_enabled", False)
+            and self.memory.stats()["attached_images"] > limit
+        ):
+            self.memory.prune_old_images(keep_recent_frames=3)
+
     def _schedule_background_prefill(self) -> None:
         """After model output finishes & window rolled over, warm-prefill the new compacted prefix in background."""
         if not self.cfg.context.prefill_on_rollover or not self.memory.needs_prefill:
@@ -1079,6 +1093,8 @@ class SkyDiveRuntime:
 
         step = 0
         burst_steps = 0
+        planned_at = 0  # step of the last planner check
+        talk_rounds = 0
         all_steps: list[dict[str, Any]] = []
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
@@ -1112,6 +1128,8 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                if step > 1:
+                    self._prune_images(_MAX_TASK_IMAGES)
                 self._live_speech_event.clear()
                 if self._heard_speech:
                     heard = (heard + self._heard_speech)[-8:]
@@ -1190,7 +1208,7 @@ class SkyDiveRuntime:
                         f"User request ({source}): {goal}\n"
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}\n"
                         + _FAST_OUTPUT
                     )
                 elif step == 1:
@@ -1205,7 +1223,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"{intro} ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}\n"
                         + _FAST_OUTPUT
                     )
                 elif not from_reflect:
@@ -1245,7 +1263,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                        f"Step: {step} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
                         f"{post_action_stale_note}{stream_notes}"
@@ -1291,7 +1309,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}\n"
                         f"{think_update_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
@@ -1571,6 +1589,8 @@ class SkyDiveRuntime:
                     or (not had_gui_action and not only_standby)
                     or repeated_same_action
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
+                    # `wait` holds the burst cap back, so clicks between waits would never reach the planner
+                    or (step - planned_at >= 3 * self.cfg.agent.fast_burst_max_steps)
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
 
@@ -1712,6 +1732,7 @@ class SkyDiveRuntime:
                     if drained_pre_reflect:
                         post_frame = drained_pre_reflect[-1]
 
+                acted = any(r.command.verb not in _TALK_VERBS for r in burst_action_results)
                 think_captured_frames: list[ScreenFrame] = []
                 think_stop = asyncio.Event()
 
@@ -1767,6 +1788,7 @@ class SkyDiveRuntime:
                     )
                     burst_action_results = []
                     burst_steps = 0
+                    planned_at = step
                     recent_signatures.clear()
                     consecutive_waits = 0
                     from_reflect = True
@@ -1932,7 +1954,8 @@ class SkyDiveRuntime:
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
-                if decision.task_completed or not decision.should_continue:
+                talk_rounds = 0 if acted or tool_rounds else talk_rounds + 1
+                if decision.task_completed or not decision.should_continue or talk_rounds >= _MAX_TALK_ROUNDS:
                     final_status = "completed" if decision.task_completed else "paused"
                     if self._heard_speech and step < self.cfg.agent.max_steps_per_task:
                         settled, final_status = final_status, "max_steps"
@@ -1947,16 +1970,8 @@ class SkyDiveRuntime:
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
-                llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
-                is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
-                if (
-                    is_public_wan
-                    and not getattr(self.llm, "_dedup_enabled", False)
-                    and not early_partial
-                    and not proactive_watch
-                    and self.memory.stats()["attached_images"] > 6
-                ):
-                    self.memory.prune_old_images(keep_recent_frames=3)
+                if not early_partial and not proactive_watch:
+                    self._prune_images(6)
                 if self.memory.should_idle_rollover():
                     if self.memory.rollover_for_prefill():
                         st = self.memory.stats()

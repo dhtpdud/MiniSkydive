@@ -275,7 +275,7 @@ class RealtimeSessionBridge:
         *,
         cfg_getter: Callable[[], LLMConfig],
         coord_space_getter: Callable[[], str],
-        max_steps_getter: Callable[[], int],
+        max_steps_getter: Callable[[], float],
         latest_frame_getter: Callable[[], ScreenFrame | None],
         fresh_frame_capturer: Callable[[int], Awaitable[ScreenFrame | None]],
         action_executor: Callable[[ActionCommand, ScreenFrame | None], Awaitable[ActionResult]],
@@ -634,7 +634,7 @@ class RealtimeSessionBridge:
             self._reset_turn_state(reset_steps=False)
             await self._set_label("Working", "Action")
             cont_prompt = (
-                f"[Step {self._step_count}/{max_steps} executed. Inspect the updated screen above: "
+                f"[Step {self._step_count} executed. Inspect the updated screen above: "
                 'emit the next required action line(s), or `done "completed"` if the goal is achieved.]'
             )
             if self.provider == "openai_realtime":
