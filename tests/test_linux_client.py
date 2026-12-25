@@ -143,6 +143,21 @@ def test_linux_target_executor_verbs_and_companion_ui(monkeypatch):
     lc._quit_app()
 
 
+def test_a_failed_event_does_not_stop_the_linux_ui_loop():
+    import pytest
+
+    lc = MiniSkydiveLinuxClient("ws://127.0.0.1:8790/v1/session", tk_module=_HeadlessLinuxTkStub)
+    scheduled = []
+    lc.root.after = lambda ms, fn: scheduled.append((ms, fn))
+    lc.ui_queue.put(("cursor", ("left", 0, "move")))
+    lc.ui_queue.put(("status", "Offline"))
+    with pytest.raises(ValueError):  # Tk logs it
+        lc._ui_tick()
+    assert scheduled == [(35, lc._ui_tick)]
+    lc._ui_tick()
+    assert lc.state_lbl.get() == "OFFLINE"
+
+
 # ---------------------------------------------------------------------------
 # 2. HTTP OpenAI & Gemini Official Endpoint Compatibility + Dialect Detection
 # ---------------------------------------------------------------------------

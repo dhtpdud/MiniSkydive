@@ -474,8 +474,14 @@ class RichWindowsUIMixin:
             self.root.geometry(f"+{self._bar_xy[0]}+{self._bar_xy[1]}")
         return w
 
+    def _focused(self):
+        try:
+            return self.root.focus_get()
+        except KeyError:  # Tkinter does not know the open list of a ttk.Combobox
+            return None
+
     def _aim_tools(self):
-        focused = self.root.focus_get()
+        focused = self._focused()
         keyboard = next((name for name, (label, _) in self._tools.items() if label == focused), None)
         selected = self._hover_tool or keyboard or self._active_drawer
         self._tool_size.target = float(bool(selected))
@@ -545,7 +551,7 @@ class RichWindowsUIMixin:
     def _redraw_rich_bar(self):
         sp, p, w, h, row = self._sp, self.p, self._bar_w, self._bar_h, self._row_y
         text, accent, busy, wave = self._status_visual(self.status_label)
-        focus = self.root.focus_get()
+        focus = self._focused()
         focused = focus == self.entry
         filled = bool(self._draft.get().strip())
         self.task_active = busy
@@ -1439,7 +1445,7 @@ class RichWindowsUIMixin:
         def paint(_e=None):
             if holder.winfo_width() <= sp(12):
                 return
-            focused = entry.focus_get() == entry
+            focused = self._focused() == entry
             _set_image(bg, theme.rounded(holder.winfo_width(), sp(27), sp(10), p["field"],
                                          edge=p["accent"] if focused else None, background=row["bg"]))
             if placeholder and not focused and not var.get():

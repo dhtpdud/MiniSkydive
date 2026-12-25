@@ -175,6 +175,19 @@ def test_rich_bar_keeps_stop_available_for_backend_phase():
     assert not client._status_visual(client.status_label)[2]
 
 
+def test_open_dropdown_list_does_not_break_the_bar():
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.root, client._animate_glass = Mock(), Mock()
+    client.root.focus_get.side_effect = KeyError("popdown")  # what Tkinter does while a ttk.Combobox list is open
+    client._tools, client._tool_size = {}, ui_components._Spring()
+    client._hover_tool = client._active_drawer = None
+    assert client._focused() is None
+    client._aim_tools()
+    client._animate_glass.assert_called_once()
+
+
 def test_voice_enrollment_turns_the_mic_on_and_reports_every_state():
     from unittest.mock import Mock
 
