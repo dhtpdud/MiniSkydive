@@ -1121,7 +1121,7 @@ def _render_scene(w: int = 800, h: int = 500, bg=(20, 26, 38), box=None, box_col
 
 
 def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tmp_path):
-    """30 consecutive silent `proactive_watch -> noop` polls under a tight 8K context budget must:
+    """30 consecutive silent `proactive_watch -> noop` polls under a tight 9K context budget must:
     1) add ZERO turns to rolling memory,
     2) trigger ZERO evictions (`prefix_epoch == 0`),
     3) preserve 100% KV-cache prefix hit and the user's earliest outer instruction verbatim.
@@ -1154,7 +1154,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
-            context=ContextConfig(max_tokens=8192, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
+            context=ContextConfig(max_tokens=9216, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
             agent=AgentConfig(
                 dry_run=True,
                 reflect_mode="smart",
@@ -1178,7 +1178,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
         assert st_before["prefix_epoch"] == 0
         committed_prefix = rt.memory.messages()
 
-        # 2. 30 consecutive screen changes that produce `noop` (~30,000 tokens if polluted -> would evict 8K window!)
+        # 2. 30 consecutive screen changes that produce `noop` (~30,000 tokens if polluted -> would evict 9K window!)
         for i in range(1, 31):
             fr = ScreenFrame(
                 jpeg_bytes=_render_scene(bg=(20 + i, 26, 38), box=[100 + i * 5, 100, 220 + i * 5, 180]),
@@ -1487,7 +1487,8 @@ import json
 
 from PIL import Image
 
-from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.runtime import _FAST_OUTPUT, SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, LLMConfig, VADConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
@@ -1547,7 +1548,8 @@ class _WorkLeftLLM(_TotalStepsSayDoneLLM):
     def __init__(self, turns):
         self.turns, self.left = iter(turns), True
         self.cfg = LLMConfig(base_url="https://api.example.com/v1")  # public: old images are dropped
-        self.steps, self.checks, self.images, self.prompts = 0, [], [], []
+        self.steps, self.checks, self.images, self.prompts, self.asked = 0, [], [], [], []
+        self.deep = []
 
     async def stream_fast_action(self, messages):
         self.steps += 1
@@ -1560,18 +1562,23 @@ class _WorkLeftLLM(_TotalStepsSayDoneLLM):
         self.left = turn is not None
         yield turn or 'done "ok"\n'
 
+    def stream_deep_action(self, messages):
+        self.deep.append(self.steps + 1)
+        return self.stream_fast_action(messages)
+
     async def reflect_low_thinking(self, messages) -> LLMCallResult:
         self.checks.append(self.steps)
+        self.asked.append(_prompt_text(messages[-1:]))
         verdict = {"task_completed": not self.left, "should_continue": self.left, "next_action_plan": "go on" if self.left else ""}
         return LLMCallResult(content=json.dumps(verdict), elapsed_ms=1.0)
 
 
-def _run_work_left(tmp_path, turns):
+def _run_work_left(tmp_path, turns, mode="normal"):
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
             context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
-            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always"),
+            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always", mode=mode),
         )
         rt = SkyDiveRuntime(
             cfg,
@@ -1595,6 +1602,59 @@ def test_a_long_task_goes_on_while_work_is_left_and_the_planner_keeps_checking_i
     assert max(b - a for a, b in zip([0, *llm.checks], llm.checks)) <= 36
     assert max(llm.images) <= 45  # over 100 is refused by some models
     assert "Step: 35" in llm.prompts[34] and "Step: 35/" not in llm.prompts[34]  # seeing a limit made the model give up near it
+
+
+def test_every_game_move_is_chosen_by_the_planner(tmp_path):
+    # The fast call always runs at low effort, so a move it picks itself ignores the effort the user chose
+    move = ['escalate "my turn: choose the next move"\n', "click 40 40\n", "wait 1\n"]
+    res, llm = _run_work_left(tmp_path, ["click 10 10\n"] + move * 20)
+    assert res["status"] == "completed"
+    assert llm.checks == [*range(2, 62, 3), 62]  # once before each move, then once more when the game is over
+    assert all("next_action_plan: go on" in llm.prompts[n] for n in llm.checks[:-1])  # the move it then plays
+    assert all("turn-based game or puzzle, only the next move" in asked for asked in llm.asked)
+    assert "latest one in the conversation above is current" in llm.asked[0]  # `escalate` takes no screenshot
+    for prompt in (*(build_system_prompt(t) for t in ("macos", "windows", "linux", "android")), _FAST_OUTPUT):
+        assert "turn-based game or puzzle" in prompt and "`escalate \"my turn" in prompt
+
+
+def test_in_deep_mode_the_planner_picks_every_action_itself(tmp_path):
+    turns = [f"click {n * 9} 40\nwait 1\n" for n in range(1, 41)]
+    turns[20] = 'escalate "read the log"\n'
+    res, llm = _run_work_left(tmp_path, turns, mode="deep")
+    assert res["status"] == "completed"
+    assert llm.deep == [*range(1, 42)]
+    assert llm.checks == [21, 41]  # asked for once, then at the end: no check every few steps
+    assert all(p.startswith("[MODE: DEEP_ACTION]") and "Think first" in p and "my turn" not in p for p in llm.prompts)
+    assert "next_action_plan: go on" in llm.prompts[21]
+    assert not any("Active plan" in p for p in llm.prompts)  # it would repeat a move already made
+    for target in ("macos", "windows", "linux", "android"):
+        assert "3. `[MODE: DEEP_ACTION]`" in build_system_prompt(target)
+
+
+def test_a_deep_wait_lasts_although_the_screen_moves(tmp_path):
+    # Ending early would only ask the thinking model again. `_WorkLeftLLM` has frames waiting before a "wait" turn.
+    took = {}
+    for mode in ("normal", "deep"):
+        res, _llm = _run_work_left(tmp_path / mode, ["click 10 10\n", "wait 900\n"], mode=mode)
+        took[mode] = res["steps"][1]["actions"][0]["elapsed_ms"]
+    assert took["normal"] < 700 and took["deep"] >= 880
+
+
+def test_deep_mode_leaves_guesses_and_screen_watching_to_the_fast_model(tmp_path):
+    async def _run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=True, post_action_settle_ms=0, mode="deep"),
+                        context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False))
+        frame = ScreenFrame(_total_steps_jpeg(), 800, 500, seq=1)
+        rt = SkyDiveRuntime(cfg, llm=(llm := _WorkLeftLLM(["noop\n"] * 2)), asr=MockASR(),
+                            history=HistoryStore(tmp_path, session_id="probe"), frame_provider=lambda seq: frame)
+        await rt._run_goal("오목", source="voice_partial", early_partial=True)
+        await rt._run_goal("", source="screen_watch", proactive_watch=True, watch_frame=frame)
+        await rt.aclose()
+        return llm
+
+    llm = asyncio.run(_run())
+    assert llm.steps == 2 and not llm.deep
+    assert all(p.startswith("[MODE: FAST_ACTION]") for p in llm.prompts)
 
 
 def test_the_shipped_config_sets_no_step_limit():

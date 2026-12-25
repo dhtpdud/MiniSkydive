@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .client import own_instructions, user_instructions
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
@@ -284,6 +285,7 @@ class RealtimeSessionBridge:
         on_task_open: Callable[[str], Awaitable[None]],
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
+        common_instructions_getter: Callable[[], str] = str,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -296,6 +298,7 @@ class RealtimeSessionBridge:
         self._open_task = on_task_open
         self._close_task = on_task_close
         self._pcm24_to_16k = pcm24_to_16k
+        self._get_common_instructions = common_instructions_getter
 
         self.provider: str | None = None
         self._ws: Any = None
@@ -305,7 +308,7 @@ class RealtimeSessionBridge:
         self._closed = False
 
         self._resume_handle: str | None = None
-        self._conn_sig: tuple[str, str, str, str] | None = None
+        self._conn_sig: tuple[str, ...] | None = None
         self._openai_supports_image: bool = True
         self._last_openai_goal: str = ""
         self._last_video_sent_at: float = 0.0
@@ -329,10 +332,14 @@ class RealtimeSessionBridge:
     def active_provider(self) -> str | None:
         return resolve_realtime_provider(self._get_cfg())
 
-    def _config_signature(self, prov: str) -> tuple[str, str, str, str]:
+    def _system_prompt(self) -> str:
+        return (build_realtime_system_prompt() + user_instructions(self._get_common_instructions())
+                + own_instructions(self._get_cfg()))
+
+    def _config_signature(self, prov: str) -> tuple[str, ...]:
         cfg = self._get_cfg()
         ws_url, _ = build_realtime_endpoint(cfg, prov)
-        return (prov, ws_url, sanitize_ascii_field(cfg.model), sanitize_api_token(cfg.api_key()))
+        return (prov, ws_url, sanitize_ascii_field(cfg.model), sanitize_api_token(cfg.api_key()), self._system_prompt())
 
     async def on_config_updated(self) -> None:
         prov = self.active_provider()
@@ -672,7 +679,7 @@ class RealtimeSessionBridge:
             await self._close_task("completed", "completed")
         await self._set_label("Listening", None)
 
-    async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
+    async def _connection_loop(self, provider: str, expected_sig: tuple[str, ...]) -> None:
         import websockets
 
         self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
@@ -688,7 +695,7 @@ class RealtimeSessionBridge:
                                 "type": "session.update",
                                 "session": {
                                     "modalities": ["text"],
-                                    "instructions": build_realtime_system_prompt(),
+                                    "instructions": self._system_prompt(),
                                     "input_audio_format": "pcm16",
                                     "input_audio_transcription": {"model": "gpt-4o-mini-transcribe"},
                                     "turn_detection": {
@@ -713,7 +720,7 @@ class RealtimeSessionBridge:
                                 "temperature": 0.2,
                             },
                             "systemInstruction": {
-                                "parts": [{"text": build_realtime_system_prompt()}],
+                                "parts": [{"text": self._system_prompt()}],
                             },
                             "inputAudioTranscription": {},
                             "contextWindowCompression": {"slidingWindow": {}},

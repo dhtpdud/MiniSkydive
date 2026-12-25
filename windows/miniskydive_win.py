@@ -48,7 +48,7 @@ from skydive_agent.types import ScreenFrame
 
 if __package__:
     from . import ui_ink, ui_text
-    from .ui_components import RichWindowsUIMixin
+    from .ui_components import RichWindowsUIMixin, acting_llm
     from .ui_glass import motion_enabled
     from .ui_i18n import resolve_language, tr
     from .ui_theme import is_rich_tk
@@ -58,7 +58,7 @@ else:
         sys.path.insert(0, _WIN_DIR)
     import ui_ink
     import ui_text
-    from ui_components import RichWindowsUIMixin
+    from ui_components import RichWindowsUIMixin, acting_llm
     from ui_glass import motion_enabled
     from ui_i18n import resolve_language, tr
     from ui_theme import is_rich_tk
@@ -1347,6 +1347,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["effort"] = str(saved["effort"])
         if "token" in saved:  # "" means this server needs no key: also keep the environment's key away from it
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        if saved.get("profiles"):
+            acting = next((p for p in saved["profiles"] if p["id"] == saved.get("fast_profile")), None)
+            cfg_payload["fast_llm"] = acting_llm(acting, saved.get("api_keys") or {})
+            cfg_payload["agent_mode"] = saved.get("agent_mode", "normal")
+            cfg_payload["web_search"] = saved.get("web_search") is True
+            for key in ("instructions", "common_instructions"):
+                cfg_payload[key] = saved.get(key, "")
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         if "keep_requests" in saved:

@@ -14,7 +14,7 @@ from ..config import LLMConfig, sanitize_api_token
 from .client import UnifiedDualModeLLM
 from .realtime_bridge import probe_realtime, resolve_realtime_provider
 
-EFFORTS = ("low", "medium", "high")
+EFFORTS = ("none", "low", "medium", "high")
 
 
 class Preset(NamedTuple):
@@ -86,13 +86,13 @@ async def list_models(cfg: LLMConfig) -> dict[str, Any]:
 
 
 async def _ask(llm: UnifiedDualModeLLM, content: Any) -> str:
-    """Use both request shapes the agent depends on: the fast stream and the JSON reflection."""
+    """Use both request shapes the agent depends on, at the chosen effort: the action stream and the JSON reflection."""
     messages = [{"role": "user", "content": content}]
-    fast = "".join([part async for part in llm.stream_fast_action(messages)])
+    action = "".join([part async for part in llm.stream_deep_action(messages)])
     slow = (await llm.reflect_low_thinking(messages)).content
-    if not fast.strip() or not slow.strip():
+    if not action.strip() or not slow.strip():
         raise RuntimeError("The model returned an empty reply")
-    return fast
+    return action
 
 
 async def check_connection(cfg: LLMConfig) -> dict[str, Any]:

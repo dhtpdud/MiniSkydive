@@ -11,12 +11,14 @@ import pytest
 import websockets
 from starlette.testclient import TestClient
 
+from skydive_agent.actions.parser import LineActionParser
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.api.server import create_app
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, LLMConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
 from skydive_agent.llm.providers import PRESETS, check_connection, list_models, url_origin
 from skydive_agent.llm.realtime_bridge import resolve_realtime_provider
 
@@ -119,8 +121,8 @@ def test_local_server_without_key_lists_models_and_passes():
         result = asyncio.run(check_connection(_cfg(srv.url, reflect_reasoning_effort="high")))
         assert result["ok"] and result["vision"] is True
         assert {auth for _p, auth, _b in srv.requests} == {""}
-        fast, slow = srv.chats()
-        assert fast["stream"] and fast["reasoning_effort"] == "none"
+        action, slow = srv.chats()
+        assert action["stream"] and action["reasoning_effort"] == "high"
         assert slow["reasoning_effort"] == "high" and "chat_template_kwargs" not in slow
 
 
@@ -229,6 +231,48 @@ def test_claude_refusals_raise_instead_of_ending_the_reply_normally():
     _claude(FakeClaude({"low": ("refusal", "click(1")}), run)
 
 
+def test_a_web_search_never_breaks_a_command_or_the_plan():
+    search = [{"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}},
+              {"type": "web_search_tool_result", "tool_use_id": "s", "content": []}]
+    bodies, waits = [], []
+
+    def text(*parts):  # citations split one line into several blocks
+        return [{"type": "text", "text": part} for part in parts]
+
+    def claude(request):
+        bodies.append(json.loads(request.content))
+        waits.append(request.extensions["timeout"]["read"])
+        if not bodies[-1]["stream"]:
+            content = [*text("{let me check}"), *search, *text('{"ok": ', "1}")]
+            return httpx.Response(200, json={"type": "message", "content": content, "stop_reason": "end_turn"})
+        events = []
+        for block in [*text("Let me check."), *search, *text('say "오늘은 ', '맑아요"')]:
+            events.append({"type": "content_block_start", "content_block": {**block, "text": ""}})
+            if block["type"] == "text":
+                events.append({"type": "content_block_delta", "delta": {"type": "text_delta", "text": block["text"]}})
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    async def run(llm):
+        parser = LineActionParser()
+        commands = [c for part in [await _fast(llm)] for c in parser.feed(part)] + parser.flush()
+        assert [(c.verb, c.args["text"]) for c in commands] == [("say", "오늘은 맑아요")]
+        assert (await llm.reflect_low_thinking(CLAUDE_MESSAGES)).content == '{"ok": 1}'
+
+    _claude(claude, run, web_search=True)
+    # The same tools and rules every time, or Claude's cache of the conversation is lost.
+    assert [t["name"] for t in bodies[0]["tools"]] == ["web_search"] and bodies[0]["tools"] == bodies[1]["tools"]
+    assert bodies[0]["system"] == bodies[1]["system"] and "web_search" in bodies[0]["system"][0]["text"]
+    assert min(waits) >= 240
+
+
+@pytest.mark.parametrize("url, on", [("https://api.anthropic.com/v1", False), ("https://api.deepseek.com/v1", True),
+                                     ("http://127.0.0.1:11434/v1", True)])
+def test_no_other_server_is_ever_offered_a_web_search(url, on):
+    llm = UnifiedDualModeLLM(_cfg(url, web_search=on))
+    for payload in (llm.build_fast_action_payload(CLAUDE_MESSAGES), llm.build_low_reflect_payload(CLAUDE_MESSAGES)):
+        assert "tools" not in llm._body(payload) and payload["messages"] == CLAUDE_MESSAGES
+
+
 def test_claude_reply_that_was_all_thinking_is_asked_again_at_low_effort():
     fake = FakeClaude({"high": ("max_tokens", "")})
 
@@ -237,6 +281,81 @@ def test_claude_reply_that_was_all_thinking_is_asked_again_at_low_effort():
 
     assert _claude(fake, run, reflect_reasoning_effort="high") == '{"ok": 1}'
     assert [b["output_config"]["effort"] for b in fake.bodies] == ["high", "low"]
+
+
+def test_each_role_thinks_at_its_own_effort():
+    def sent(url, dialect="openai", effort="high"):
+        llm = UnifiedDualModeLLM(_cfg(url, dialect=dialect, reflect_reasoning_effort=effort))
+        payloads = (llm.build_fast_action_payload([]), llm.build_fast_action_payload([], effort), llm.build_low_reflect_payload([]))
+        asyncio.run(llm.aclose())
+        return payloads
+
+    # Without a profile of its own the fast call never thinks, whatever the planner's effort is.
+    for url, off in (("https://api.openai.com/v1", "none"), ("https://api.anthropic.com/v1", "low")):
+        fast, deep, slow = sent(url)
+        assert [p["reasoning_effort"] for p in (fast, deep, slow)] == [off, "high", "high"]
+        assert deep["max_tokens"] >= 16000 > fast["max_tokens"]  # hidden thinking counts against it
+        assert [p["reasoning_effort"] for p in sent(url, effort="none")] == [off] * 3
+    fast, deep, slow = sent("http://127.0.0.1:8000/v1", "deepseek")
+    assert fast["chat_template_kwargs"] == {"enable_thinking": False, "thinking_mode": "chat"}
+    assert deep["chat_template_kwargs"] == slow["chat_template_kwargs"] == {
+        "enable_thinking": True, "reasoning_effort": "high", "thinking_mode": "thinking"}
+
+
+@pytest.mark.parametrize("own_fast", [False, True])
+@pytest.mark.parametrize("dialect", ["deepseek", "openai"])  # Ollama and LM Studio use the second
+@pytest.mark.parametrize("reply, done", [
+    ("<think>maybe\nclick 5 5\n</think>\nclick 9 9\n", "click 9 9"),
+    ("maybe\nclick 5 5\n</think>\nclick 9 9\n", "click 9 9"),  # some templates open the thought themselves
+    ("<think>maybe\nclick 5 5\n", ""),  # out of tokens while thinking
+    ("click 9 9\n", "click 9 9"),
+])
+def test_a_local_model_never_acts_on_its_thoughts(reply, done, dialect, own_fast):
+    async def run(srv):
+        cfg = _cfg(srv.url, dialect=dialect, reflect_reasoning_effort="high")
+        llm = UnifiedDualModeLLM(_cfg("http://127.0.0.1:9/v1", fast=cfg) if own_fast else cfg)
+        call = llm.stream_fast_action if own_fast else llm.stream_deep_action
+        text = "".join([c async for c in call([{"role": "user", "content": "hi"}])])
+        assert not text or llm.last_ttft_ms is not None
+        await llm.aclose()
+        return text.strip()
+
+    with FakeServer(reply=reply) as srv:
+        assert asyncio.run(run(srv)) == done
+        body = srv.chats()[0]
+        assert (body["reasoning_effort"] if dialect == "openai" else body["chat_template_kwargs"]["reasoning_effort"]) == "high"
+
+
+def test_one_model_in_both_roles_is_one_connection():
+    async def run(srv):
+        hi = [{"role": "user", "content": "hi"}]
+        llm = UnifiedDualModeLLM(_cfg(srv.url, reflect_reasoning_effort="high", fast=_cfg(srv.url, reflect_reasoning_effort="medium")))
+        await llm.prefill_cache(hi)
+        [c async for c in llm.stream_fast_action(hi)]
+        [c async for c in llm.stream_deep_action(hi)]
+        assert llm.clients() == [llm]
+        llm.cfg.fast.model = "another"
+        assert [c.cfg.model for c in llm.clients()] == [llm.cfg.model, "another"]
+        await llm.aclose()
+
+    with FakeServer() as srv:
+        asyncio.run(run(srv))
+        assert [b["reasoning_effort"] for b in srv.chats()[1:]] == ["medium", "high"]  # warmed up once
+
+
+def test_two_models_share_the_smaller_window():
+    def models(request):
+        size = 8192 if request.url.port == 2 else 65536
+        return httpx.Response(200, json={"data": [{"id": "m", "max_model_len": size}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(models)) as http:
+            llm = UnifiedDualModeLLM(_cfg("http://127.0.0.1:1/v1", fast=_cfg("http://127.0.0.1:2/v1")), http_client=http)
+            assert await llm.detect_max_model_len() == 8192
+            llm.cfg.fast = None
+            assert await llm.detect_max_model_len() == 65536
+
+    asyncio.run(run())
 
 
 def test_claude_models_without_effort_still_work():
@@ -333,3 +452,114 @@ def test_endpoints_keep_the_saved_key_on_its_own_server(tmp_path):
             assert (rt.cfg.llm.base_url, rt.cfg.llm.reflect_reasoning_effort) == (own.url, "low")
             assert c.post("/v1/config", json={"effort": "high"}).json()["llm"]["effort"] == "high"
             assert c.post("/v1/config", json={"effort": "bogus"}).json()["llm"]["effort"] == "high"
+
+
+def test_the_fast_call_and_the_planner_keep_to_their_own_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKYDIVE_API_TOKEN", "sk-env")
+    messages = [{"role": "user", "content": "hi"}]
+
+    async def use(llm):
+        fast = "".join([c async for c in llm.stream_fast_action(messages)])
+        deep = "".join([c async for c in llm.stream_deep_action(messages)])
+        return fast, deep, (await llm.reflect_low_thinking(messages)).content
+
+    with FakeServer(key="sk-a", reply="A") as a, FakeServer(reply="B") as b, FakeServer() as c_srv:
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.llm = _cfg(a.url, api_key_value="sk-a")
+        rt = SkyDiveRuntime(cfg, asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
+        with TestClient(create_app(runtime=rt), base_url="http://127.0.0.1:8790") as c:
+            def save(**body):
+                a.requests.clear(), b.requests.clear()
+                return c.post("/v1/config", json=body).json()
+
+            def used():
+                assert {auth for _p, auth, _b in a.requests} <= {"Bearer sk-a"}
+                return [[(x["model"], x["reasoning_effort"]) for x in srv.chats()] for srv in (a, b)]
+
+            fast = {"dialect": "openai", "url": b.url, "model": "small", "effort": "medium", "token": "sk-b"}
+            shown = save(effort="high", agent_mode="deep", fast_llm=fast)
+            assert shown["agent_mode"] == "deep" and "sk-" not in json.dumps(shown)
+            assert shown["fast_llm"] == {"dialect": "openai", "base_url": b.url, "model": "small", "effort": "medium", "instructions": "", "web_search": False,
+                                         "has_api_key": True}
+            for llm in (rt.llm, rt.llm.for_session("s2")):
+                assert asyncio.run(use(llm)) == ("B", "A", "A")
+            assert used() == [[("m", "high")] * 4, [("small", "medium")] * 2]
+            assert {auth for _p, auth, _b in b.requests} == {"Bearer sk-b"}
+
+            # A server without a key gets neither the planner's nor the environment's.
+            assert save(fast_llm={**fast, "token": ""})["fast_llm"]["has_api_key"] is False
+            assert asyncio.run(use(rt.llm))[0] == "B"
+            assert {auth for _p, auth, _b in b.requests} == {""}
+
+            # The same server may be given without repeating the key. Testing one model never calls the other's server.
+            assert save(fast_llm={"url": a.url, "model": "small", "effort": "low"})["fast_llm"]["has_api_key"] is True
+            assert asyncio.run(use(rt.llm)) == ("A", "A", "A")
+            assert used()[0][0] == ("small", "low")
+            save(fast_llm=fast)
+            assert c.post("/v1/config/test", json={"url": c_srv.url, "model": "x", "token": "sk-c"}).json()["ok"] is True
+            assert not a.requests and not b.requests and {x["model"] for x in c_srv.chats()} == {"x"}
+
+            assert save(agent_mode="bogus")["fast_llm"]["model"] == "small"  # other clients do not send it
+            assert rt.cfg.agent.mode == "deep"
+            assert save(fast_llm=None)["fast_llm"] is None
+            assert asyncio.run(use(rt.llm)) == ("A", "A", "A")
+            assert used()[0][0] == ("m", "none")
+
+
+def test_every_model_gets_the_common_instructions_and_only_its_own(tmp_path):
+    with FakeServer() as srv:
+        cfg = AppConfig(vad=VADConfig(backend="energy"))
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.llm = _cfg(srv.url)
+        rt = SkyDiveRuntime(cfg, asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
+        plain = rt.memory.system_prompt
+
+        def sent():
+            async def use():
+                hi = [{"role": "system", "content": rt.memory.system_prompt}, {"role": "user", "content": "hi"}]
+                [c async for c in rt.llm.stream_fast_action(hi)]
+                await rt.llm.reflect_low_thinking(hi)
+                return hi
+
+            srv.requests.clear()
+            assert asyncio.run(use())[0]["content"] == rt.memory.system_prompt  # the shared history stays as it is
+            return [body["messages"][0]["content"] for body in srv.chats()]
+
+        with TestClient(create_app(runtime=rt), base_url="http://127.0.0.1:8790") as c:
+            assert sent() == [plain, plain]
+            shown = c.post("/v1/config", json={"common_instructions": " 지우기 전에 물어봐 ", "instructions": "신중하게\n생각해",
+                                               "fast_llm": {"url": srv.url, "model": "m", "instructions": "짧게 말해"}}).json()
+            assert (shown["common_instructions"], shown["llm"]["instructions"], shown["fast_llm"]["instructions"]) == (
+                "지우기 전에 물어봐", "신중하게\n생각해", "짧게 말해")
+            acting, planning = sent()  # the same model, but not the same words
+            assert acting.startswith(plain) and planning.startswith(plain)
+            assert "지우기 전에 물어봐" in acting and "지우기 전에 물어봐" in planning
+            assert "짧게 말해" in acting and "신중하게" not in acting
+            assert "신중하게\n생각해" in planning and "짧게 말해" not in planning
+            same = {"url": srv.url, "model": "m", "instructions": ""}
+            shown = c.post("/v1/config", json={"instructions": "", "web_search": True, "fast_llm": {**same, "web_search": False}}).json()
+            assert shown["llm"]["web_search"] is True and shown["fast_llm"]["web_search"] is False and len(rt.llm.clients()) == 2
+            assert c.post("/v1/config", json={"fast_llm": {**same, "web_search": True}}).json()["llm"]["web_search"] is True
+            assert len(rt.llm.clients()) == 1
+            c.post("/v1/config", json={"effort": "high"})  # other clients do not send them
+            assert "지우기 전에 물어봐" in sent()[0]
+            c.post("/v1/config", json={"common_instructions": "", "instructions": "", "fast_llm": None})
+            assert sent() == [plain, plain]
+
+
+def test_changed_instructions_reach_a_realtime_model():
+    cfg, common = LLMConfig(dialect="openai_realtime", base_url="wss://api.openai.com/v1/realtime", instructions="짧게"), ["물어봐"]
+    unused = dict.fromkeys(("coord_space_getter", "max_steps_getter", "latest_frame_getter", "fresh_frame_capturer", "action_executor",
+                            "event_emitter", "label_setter", "on_task_open", "on_task_close", "pcm24_to_16k"))
+    bridge = RealtimeSessionBridge(cfg_getter=lambda: cfg, common_instructions_getter=lambda: common[0], **unused)
+    before = bridge._config_signature("openai_realtime")
+    assert "짧게" in bridge._system_prompt() and "물어봐" in bridge._system_prompt()
+    common[0] = ""
+    assert "물어봐" not in bridge._system_prompt() and bridge._config_signature("openai_realtime") != before  # reconnects
+
+
+def test_a_larger_model_gets_its_window_back(tmp_path):
+    rt = SkyDiveRuntime(AppConfig(vad=VADConfig(backend="energy")), asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
+    assert rt.memory.set_server_max_model_len(8192) == 8192
+    assert rt.memory.set_server_max_model_len(None) == rt.cfg.context.max_tokens

@@ -197,6 +197,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                "agent_mode": rt.cfg.agent.mode,
+                "common_instructions": rt.cfg.agent.common_instructions,
                 "keep_requests": bool(rt.cfg.context.keep_requests),
                 "route_min_actions": rt.cfg.context.route_min_actions,
                 "route_max_mb": rt.cfg.context.route_max_mb,
@@ -206,8 +208,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
                     "effort": rt.cfg.llm.reflect_reasoning_effort,
+                    "instructions": rt.cfg.llm.instructions,
+                    "web_search": rt.cfg.llm.web_search,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
+                },
+                "fast_llm": (fast := rt.cfg.llm.fast) and {
+                    "dialect": fast.dialect,
+                    "base_url": fast.base_url,
+                    "model": fast.model,
+                    "effort": fast.reflect_reasoning_effort,
+                    "instructions": fast.instructions,
+                    "web_search": fast.web_search,
+                    "has_api_key": bool(fast.api_key()),
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
@@ -248,9 +261,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             ("api_key", "api_key"),
             ("dialect", "dialect"),
             ("effort", "effort"),
+            ("instructions", "instructions"),
         ):
             if dst_k not in llm_in and isinstance(body.get(src_k), str):
                 llm_in[dst_k] = body[src_k]
+        if "web_search" in body:
+            llm_in.setdefault("web_search", body["web_search"])
         if "base_url" not in llm_in and isinstance(llm_in.get("url"), str):
             llm_in["base_url"] = llm_in["url"]
         if "api_key" not in llm_in and isinstance(llm_in.get("token"), str):
@@ -289,6 +305,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if body.get("agent_mode") in ("normal", "deep"):
+                r.cfg.agent.mode = body["agent_mode"]
+            if isinstance(body.get("common_instructions"), str):
+                r.cfg.agent.common_instructions = body["common_instructions"].strip()
+                r.sync_target_prompt()
             if isinstance(body.get("keep_requests"), bool):
                 r.cfg.context.keep_requests = body["keep_requests"]
             for key, most in (("route_min_actions", 20), ("route_max_mb", 20)):
@@ -322,6 +343,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
             if llm_in.get("effort") in EFFORTS:
                 r.cfg.llm.reflect_reasoning_effort = llm_in["effort"]
+            if isinstance(llm_in.get("instructions"), str):
+                r.cfg.llm.instructions = llm_in["instructions"].strip()
+            if isinstance(llm_in.get("web_search"), bool):
+                r.cfg.llm.web_search = llm_in["web_search"]
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
                 r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):
@@ -334,6 +359,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
+            if "fast_llm" in body:  # null = the planner acts itself
+                r.cfg.llm.fast = _with_fields(r.cfg.llm, body["fast_llm"]) if isinstance(body["fast_llm"], dict) else None
+            if llm_in or "fast_llm" in body:
+                r._server_len_checked = False
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
                 r.cfg.asr.mode = asr_in["mode"].strip()
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():
@@ -352,28 +381,35 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
 
-    async def _draft_llm(req: Request) -> LLMConfig:
-        """Unsaved form values. A saved key only ever goes to the server it was saved for."""
-        body = await req.json()
+    def _with_fields(cur: LLMConfig, body: dict[str, Any]) -> LLMConfig:
+        """`cur` for another model. A saved key only ever goes to the server it was saved for."""
         fields = {k: _clean_ascii_field(body[k]) for k in ("dialect", "url", "model", "effort", "token")
                   if isinstance(body.get(k), str)}
-        cur = rt.cfg.llm
         draft = replace(
             cur,
+            fast=None,
             dialect=fields.get("dialect") or cur.dialect,
             base_url=(fields.get("url") or cur.base_url).rstrip("/"),
+            instructions=body["instructions"].strip() if isinstance(body.get("instructions"), str) else cur.instructions,
+            web_search=body["web_search"] if isinstance(body.get("web_search"), bool) else cur.web_search,
             model=fields.get("model", cur.model),  # keep a blank: the live model may belong to another provider
             reflect_reasoning_effort=(
                 fields["effort"] if fields.get("effort") in EFFORTS else cur.reflect_reasoning_effort
             ),
-            fallback_base_url="",  # a dead server must not pass the test through the fallback
-            timeout_s=max(cur.timeout_s, 240.0),  # a local model may first have to load from disk
         )
         if fields.get("token"):
             draft.api_key_value, draft.api_key_cleared = fields["token"], False
         elif url_origin(draft.base_url) != url_origin(cur.base_url):
             draft.api_key_value, draft.api_key_cleared = "", True
         return draft
+
+    async def _draft_llm(req: Request) -> LLMConfig:
+        """Unsaved form values."""
+        return replace(
+            _with_fields(rt.cfg.llm, await req.json()),
+            fallback_base_url="",  # a dead server must not pass the test through the fallback
+            timeout_s=max(rt.cfg.llm.timeout_s, 240.0),  # a local model may first have to load from disk
+        )
 
     async def config_models(req: Request) -> JSONResponse:
         return JSONResponse(await list_models(await _draft_llm(req)))

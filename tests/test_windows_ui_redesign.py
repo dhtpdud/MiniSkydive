@@ -271,72 +271,184 @@ def test_reconnect_ends_stale_tasks_and_keeps_sessions_apart():
     assert miniskydive_win._session_task_id({"task_id": ""}) is None
 
 
-def test_config_validation_and_secret_placeholders():
+class _Var:
+    def __init__(self, value=""):
+        self.set(value)
+
+    def set(self, value):
+        self.value = str(value)
+
+    def get(self):
+        return self.value
+
+
+def _form_client(saved, **form):
+    """A client whose settings form holds `saved`, without a window. `_save_form` writes back into `saved`."""
     from unittest.mock import Mock
 
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
-    client._saving = False
-    client._save_settings_fn = Mock()
-    client._refresh_form = Mock()
-    client._post_config = Mock()
+    client.tk = Mock(StringVar=lambda master, value="": _Var(value))
+    client.root, client.out_queue, client._form = None, None, None
+    client.max_edge, client.jpeg_quality, client.ui_language_pref = 1280, 80, "en"
+    client._http_base = lambda: "http://127.0.0.1:1"
+    client._opener_ref = Mock(open=Mock(side_effect=OSError))
+    client._load_settings_fn, client._save_settings_fn = lambda: saved, Mock(side_effect=saved.update)
+    client._refresh_form, client._post_config = Mock(), Mock()
     client._clean_ascii_fn = miniskydive_win._clean_ascii_field
-    client._has_secret = {"token": True, "asr_api_key": True}
-    client._keys = {"https://api.openai.com:443": "sk-openai"}
-    client._key_origin = "https://api.openai.com:443"
-    client._form = {}
-    for key, value in {
-        "url": "https://api.openai.com/v1", "model": "m", "dialect": "openai", "effort": "high",
-        "capture_jpeg_quality": "96", "capture_max_edge": "1280", "device_target": "windows",
-        "asr_mode": "http", "asr_model": "speech", "asr_endpoint": "https://example.invalid",
-        "token": "", "asr_api_key": "", "wake_enabled": "1", "wake_words": " , ", "wake_idle": "30",
-        "wake_standby": "0",
-    }.items():
-        client._form[key] = Mock()
-        client._form[key].get.return_value = value
+    client._start_form()
+    for key, value in form.items():
+        client._form[key].set(value)
+    return client
+
+
+def _save(client, **kw):
+    client._saving = False
+    client._save_form(**kw)
+    return client._post_config.call_args.args[0]
+
+
+def test_config_validation_and_secret_placeholders():
+    openai = "https://api.openai.com:443"
+    saved = {"url": "https://api.openai.com/v1", "model": "m", "dialect": "openai", "effort": "high", "token": "sk-openai",
+             "asr_mode": "http", "asr_model": "speech", "asr_endpoint": "https://example.invalid", "asr_api_key": "sk-asr"}
+    client = _form_client(saved, capture_jpeg_quality="96", wake_enabled="1", wake_words=" , ",
+                          wake_standby="0")
     client._save_form()
     assert client._notice == "saved_no_wake_word" and not client._save_settings_fn.called
-    client._form["wake_words"].get.return_value = "헤이 스카이, 자비스，hey sky,"
+    client._form["wake_words"].set("헤이 스카이, 자비스，hey sky,")
     client._save_form()
     assert client._notice == "saved_bad_capture"
     client._save_settings_fn.assert_not_called()
     client._post_config.assert_not_called()
-    client._form["capture_jpeg_quality"].get.return_value = "81"
-    client._save_form()
-    record = client._save_settings_fn.call_args.args[0]
-    assert "token" not in record and "asr_api_key" not in record
-    payload, target = client._post_config.call_args.args
-    assert "token" not in payload and "api_key" not in payload["asr"]
+    client._form["capture_jpeg_quality"].set("81")
+    payload = _save(client)
+    record, target = client._save_settings_fn.call_args.args[0], client._post_config.call_args.args[1]
+    assert "asr_api_key" not in record and "api_key" not in payload["asr"]
     assert payload["asr"]["model"] == "speech" and target == "windows"
     assert payload["capture"] == {"max_edge": 1280, "jpeg_quality": 81}
     assert payload["effort"] == record["effort"] == "high"
+    assert payload["token"] == record["token"] == "sk-openai"
     assert payload["voice"] == record["voice"] == {
         "wake_enabled": True, "wake_words": ["헤이 스카이", "자비스", "hey sky"], "idle_timeout_s": 30.0,
         "auto_standby": False}
-    client._saving = False
-    client._form["wake_enabled"].get.return_value = ""  # the brain never told us: do not switch it off
-    client._save_form()
-    assert "voice" not in client._save_settings_fn.call_args.args[0]
-    client._saving = False
-    client._save_form(quick=True)  # the small drawer does not show these
+    client._form["wake_enabled"].set("")  # the brain never told us: do not switch it off
+    assert "voice" not in _save(client)
+    _save(client, quick=True)  # the small drawer does not show these
     assert not any(k.startswith("wake") or k == "voice" for k in client._save_settings_fn.call_args.args[0])
 
     # Switching servers with a blank key must not carry the old key along, and switching back restores it.
-    client._saving = False
-    client._form["url"].get.return_value = "http://127.0.0.1:11434/v1"
+    client._form["url"].set("http://127.0.0.1:11434/v1")
     assert not client._token_saved()
-    client._save_form()
-    assert client._post_config.call_args.args[0]["token"] == ""
-    assert client._save_settings_fn.call_args.args[0]["api_keys"] == {"https://api.openai.com:443": "sk-openai"}
-    client._saving = False
-    client._form["model"].get.return_value = ""
+    assert _save(client)["token"] == ""
+    assert saved["api_keys"][openai] == "sk-openai"
+    client._form["model"].set("")
     client._post_config.reset_mock()
+    client._saving = False
     client._save_form()  # the brain would silently keep the previous provider's model
     assert client._notice == "need_model" and not client._post_config.called
-    client._form["dialect"].get.return_value = "openai_realtime"  # realtime has a default model
-    client._form["url"].get.return_value = "wss://api.openai.com/v1/realtime"
+    client._form["dialect"].set("openai_realtime")  # realtime has a default model
+    client._form["url"].set("wss://api.openai.com/v1/realtime")
     assert client._token_saved() and client._llm_draft()["token"] == "sk-openai"
+    assert _save(client)["token"] == "sk-openai"
+
+    # A key only the brain knows (from its environment) must not be cleared by saving something else.
+    client = _form_client({"url": "https://api.openai.com/v1", "model": "m", "dialect": "openai"})
+    assert "token" not in _save(client) and "api_keys" not in client._save_settings_fn.call_args.args[0]
+
+
+def test_ai_profiles_keep_their_own_server_key_model_and_effort():
+    claude, groq = "https://api.anthropic.com:443", "https://api.groq.com:443"
+    saved = {"url": "https://api.anthropic.com/v1", "model": "opus", "dialect": "openai", "effort": "high", "token": "sk-1",
+             "api_keys": {claude: "sk-1", groq: "sk-groq"}}
+    client = _form_client(saved)
+    first = client._profiles[0]["id"]  # what an older version saved
+    assert client._open == first and client._profiles[0]["name"] == "Anthropic Claude"
+    assert client._notice == "unsaved"  # until then the brain acts with as little thinking as possible
+    assert client._role("fast_profile")["id"] == first and client._role("planner_profile") is None
+    payload = _save(client)  # no planning model chosen: the action model plans too
+    assert (payload["model"], payload["effort"], payload["token"], payload["agent_mode"]) == ("opus", "high", "sk-1", "normal")
+    assert payload["fast_llm"] == {k: payload[k] for k in ("dialect", "url", "model", "effort", "web_search", "instructions", "token")}
+
+    fast = client._add_profile("openai", "https://api.anthropic.com/v1", "")
+    client._edit_profile(fast)
+    assert client._form["name"].get() == "Anthropic Claude 2"  # the drop-downs show nothing but names
+    for key, value in {"name": "빠른 하이쿠", "model": "haiku", "effort": "medium", "token": "sk-2", "web_search": "1",
+                       "instructions": " 짧게 말해.\n“예”라고 해. ", "common_instructions": "지우기 전에 물어봐.\n"}.items():
+        client._form[key].set(value)
+    client._form["fast_profile"].set(fast)
+    assert _save(client)["model"] == "haiku" == saved["model"]  # the planner follows the action model
+    client._form["planner_profile"].set(first)
+    client._form["agent_mode"].set("deep")
+    payload = _save(client)
+    assert (payload["model"], payload["token"], payload["agent_mode"]) == ("opus", "sk-1", "deep")
+    assert payload["web_search"] is False and payload["instructions"] == "" and payload["common_instructions"] == saved["common_instructions"] == "지우기 전에 물어봐."
+    assert payload["fast_llm"] == {"dialect": "openai", "url": "https://api.anthropic.com/v1", "model": "haiku",
+                                   "effort": "medium", "web_search": True, "instructions": "짧게 말해.\n“예”라고 해.", "token": "sk-2"}
+    assert [p["name"] for p in saved["profiles"]] == ["Anthropic Claude", "빠른 하이쿠"]
+    assert "sk-" not in json.dumps({k: v for k, v in saved.items() if k not in ("token", "api_keys")})
+
+    client = _form_client(saved)  # reopened
+    assert client._notice == ""
+    assert client._open == "" and client._role("fast_profile")["name"] == "빠른 하이쿠"
+    copy = client._copy_profile(client._role("fast_profile"))
+    client._edit_profile(copy)
+    assert client._form["name"].get() == "빠른 하이쿠 2" and client._llm_draft()["token"] == "sk-2"
+    assert client._form["instructions"].get() == "짧게 말해.\n“예”라고 해."
+    client._form["url"].set("https://api.groq.com/openai/v1")  # its key stays behind; this server has one of its own
+    assert client._llm_draft()["token"] == "sk-groq"
+    client._form["url"].set("https://api.x.ai/v1")
+    assert client._llm_draft()["token"] == "" and not client._token_saved()
+
+    client._edit_profile("")
+    client._profiles[1]["model"] = ""  # a folded profile in use is checked as well, and unfolded
     client._save_form()
-    assert client._post_config.call_args.args[0]["token"] == "sk-openai"
+    assert client._notice == "need_model" and client._open == fast and not client._post_config.called
+    client._delete_profile(client._role("fast_profile"))
+    assert client._role("fast_profile")["id"] == client._role("planner_profile")["id"] == first
+    client._delete_profile(client._role("planner_profile"))
+    assert client._role("planner_profile") is None and client._role("fast_profile")["id"] == copy
+    payload = _save(client)
+    assert payload["url"] == "https://api.x.ai/v1" and payload["token"] == payload["fast_llm"]["token"] == ""
+    assert saved["api_keys"] == {groq: "sk-groq", f"{copy}@{claude}": "sk-2"}  # deleted profiles take their keys along
+
+    for role in ("planner_profile", "fast_profile"):  # the brain would send this key to the server it uses now
+        client = _form_client(dict(saved))
+        blank = client._add_profile("openai", "", "x")
+        client._edit_profile(blank)
+        client._form["token"].set("sk-secret")
+        client._form[role].set(blank)
+        client._save_form()
+        assert client._notice == "need_url" and not client._post_config.called and not client._save_settings_fn.called
+    for kind in ("models", "test"):
+        client._probe(kind)
+        assert not client._probing and client._notice == "need_url"
+    client._form["url"].set("http://[broken")  # drawing the list must survive it, or it could not be corrected
+    client._store_profile()
+    assert client._profile_name("http://[broken") == "Custom"
+    payload = _save(_form_client({}))  # speech settings alone, on a fresh install
+    assert payload["asr"] == {"mode": "local"} and payload["fast_llm"] is None
+
+    client = _form_client(saved)
+    client._add_profile("gemini_live", "wss://generativelanguage.googleapis.com/ws", "")
+    client._form["planner_profile"].set(copy)
+    client._form["fast_profile"].set(client._profiles[-1]["id"])
+    payload = _save(client)  # a realtime model does both jobs
+    assert payload["fast_llm"] is None and payload["dialect"] == "gemini_live"
+
+
+def test_settings_of_an_older_version_still_take_the_live_values():
+    from io import BytesIO
+    from queue import Queue
+
+    client = _form_client({})
+    client._form, client._settings_win, client.ui_queue = None, None, Queue()
+    client._opener_ref.open.side_effect = lambda url, timeout: BytesIO(json.dumps(
+        {"llm": {"base_url": "https://api.x.ai/v1", "model": "live"}, "asr": {"mode": "http"}} if url.endswith("config") else {}).encode())
+    client._load_settings_fn = lambda: {"url": "https://api.anthropic.com/v1", "model": "opus", "dialect": "openai"}
+    client._start_form()
+    client.ui_queue.get(timeout=5)[1]()
+    assert client._notice == "unsaved" and client._reachable
+    assert client._form["asr_mode"].get() == "http" and client._form["model"].get() == "opus"
 
 
 def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
@@ -349,12 +461,21 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
 
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
     monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
-                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "",
+                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "", "agent_mode": "deep",
+                                 "profiles": [{"id": "a", "name": "빠름", "dialect": "openai", "url": "https://api.openai.com/v1",
+                                               "model": "small", "effort": "none", "web_search": "1", "instructions": "짧게"}],
+                                 "instructions": "신중하게", "common_instructions": "물어봐",
+                                 "fast_profile": "a", "api_keys": {"a@https://api.openai.com:443": "sk-a"},
                                  "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
+    assert posted[0][1]["agent_mode"] == "deep" and posted[0][1]["fast_llm"] == {
+        "dialect": "openai", "url": "https://api.openai.com/v1", "model": "small", "effort": "none",
+        "web_search": True, "instructions": "짧게", "token": "sk-a"}
+    assert posted[0][1]["web_search"] is False
+    assert (posted[0][1]["instructions"], posted[0][1]["common_instructions"]) == ("신중하게", "물어봐")
     assert posted[0][1]["voice"] == {"wake_enabled": False}
     assert posted[0][1]["keep_requests"] is True
     assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
@@ -477,8 +598,9 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._frame = lambda _parent: MagicMock()
     client._settings_win = win = MagicMock(pages={}, nav_painters=dict.fromkeys(("api", "general", "shortcuts")))
     client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
-        "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
-        "wake_enabled", "wake_idle", "wake_standby")}
+        "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
+        "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions")}
+    client._profiles, client._open, client._show_open_profile = [{"id": "a"}, {"id": "b"}], "a", False
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
@@ -514,6 +636,11 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     show("shortcuts")
     show("api")
     assert drawn == ["general", "api"]
+    for key in ("common_instructions", "instructions"):  # the text boxes do not follow their variables
+        client._form[key].get.return_value = "from the backend"
+        show("api")
+    assert drawn == ["general", "api", "api", "api"]
+    drawn[2:] = []
     client._settings_win = None
     client._prebuild_tab(win)  # a timer that outlives the window
 

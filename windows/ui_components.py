@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import json
 import math
 import re
@@ -9,8 +10,10 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 import webbrowser
 from typing import Any
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -78,6 +81,27 @@ class _Spring:
 
 
 _COMMAS = re.compile("[,，、]")
+
+
+_PROFILE = ("name", "dialect", "url", "model", "effort", "web_search", "instructions")  # saved in the open; the key is kept apart
+
+
+def profile_llm(profile, keys):
+    """What the brain needs to call a profile's model. A key was saved for one server and never goes to another."""
+    origin = url_origin(profile["url"])
+    key = profile.get("token") or keys.get(f"{profile['id']}@{origin}") or keys.get(origin, "")
+    return {**{k: profile.get(k, "") for k in _PROFILE[1:]}, "web_search": profile.get("web_search") == "1", "token": key}
+
+
+def acting_llm(profile, keys):
+    """The brain's `fast_llm`. None = its main model acts: a realtime one holds a conversation and cannot answer single calls."""
+    if profile and profile["url"] and profile["dialect"] not in REALTIME:
+        return profile_llm(profile, keys)
+    return None
+
+
+def _host(url):
+    return urlsplit(url_origin(url)).hostname  # None for an address that cannot be read
 
 
 def _voice_fields(voice):
@@ -1159,24 +1183,33 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "dialect": "deepseek", "url": "", "model": "", "effort": "low", "token": "",
-            "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "agent_mode": "normal", "common_instructions": "", "planner_profile": "", "fast_profile": "", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
         f = self._form = {k: self.tk.StringVar(master=self.root, value=saved.get(k, v)
-                          if k not in ("token", "asr_api_key") else "") for k, v in values.items()}
-        initial = {k: var.get() for k, var in f.items()}
+                          if k != "asr_api_key" else "") for k, v in values.items()}
+        f.update({k: self.tk.StringVar(master=self.root) for k in (*_PROFILE, "token")})  # the profile being edited
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
-        # LLM keys are kept per server, so switching presets never sends one provider's key to another.
-        self._key_origin = url_origin(f["url"].get())
+        # Keys are kept per profile and server; the ones an older version saved have only the server.
+        self._key_origin = url_origin(saved.get("url") or "")
         self._keys = dict(saved.get("api_keys") or {})
         if saved.get("token"):
             self._keys[self._key_origin] = saved["token"]
-        self._models = []
-        self._probing = ""
-        self._probe_result = None
-        self._notice = ""
+        self._open, self._show_open_profile = "", False
+        self._profiles = [{"web_search": "0", "instructions": "", **p, "token": ""} for p in saved.get("profiles") or []]
+        if not self._profiles:
+            self._add_profile(saved.get("dialect") or "deepseek", saved.get("url") or "", saved.get("model") or "",
+                              saved.get("effort") or "low")
+        ids = [p["id"] for p in self._profiles]
+        if f["fast_profile"].get() not in ids:
+            f["fast_profile"].set(ids[0])
+        if f["planner_profile"].get() not in ids:
+            f["planner_profile"].set("")  # the same as the acting one
+        self._edit_profile(ids[0] if len(ids) == 1 else "")
+        initial = {k: var.get() for k, var in f.items()}
+        # What an older version saved still acts with as little thinking as possible, whatever effort is shown.
+        notice = self._notice = "unsaved" if saved.get("url") and not saved.get("profiles") else ""
         self._reachable = self.out_queue is not None
         self._saving = False
         base = self._http_base()
@@ -1188,9 +1221,8 @@ class RichWindowsUIMixin:
                 with self._opener_ref.open(base + "/v1/device", timeout=1.8) as response:
                     device = json.loads(response.read())
                 llm, asr, capture = (cfg.get(key) or {} for key in ("llm", "asr", "capture"))
+                url = llm.get("base_url", cfg.get("url")) or ""
                 live = {
-                    "dialect": llm.get("dialect"), "url": llm.get("base_url", cfg.get("url")),
-                    "model": llm.get("model", cfg.get("model")), "effort": llm.get("effort"),
                     "asr_mode": asr.get("mode"),
                     "asr_endpoint": asr.get("endpoint"), "asr_model": asr.get("model"),
                     "capture_max_edge": capture.get("max_edge"), "capture_jpeg_quality": capture.get("jpeg_quality"),
@@ -1201,16 +1233,22 @@ class RichWindowsUIMixin:
                 return
 
             def populate():
-                if self._form is not f or self._notice:
+                if self._form is not f or self._notice != notice:
                     return
                 self._reachable = True
                 if self._settings_win:
                     self._update_connection()
-                self._key_origin = url_origin(live["url"] or "")
+                self._key_origin = url_origin(url)
                 self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
                                         asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
                 if any(f[k].get() != val for k, val in initial.items()):
                     return
+                if "common_instructions" not in saved:
+                    live["common_instructions"] = cfg.get("common_instructions")
+                if not saved.get("url") and not saved.get("profiles"):  # nothing saved here yet: show what the brain uses
+                    live.update(name=self._profile_name(url), dialect=llm.get("dialect"), url=url,
+                                model=llm.get("model", cfg.get("model")), effort=llm.get("effort"),
+                                web_search="1" if llm.get("web_search") else "0", instructions=llm.get("instructions"))
                 for key, value in live.items():
                     if value is not None:
                         f[key].set(value)
@@ -1246,31 +1284,103 @@ class RichWindowsUIMixin:
 
         threading.Thread(target=post, daemon=True).start()
 
+    def _profile_name(self, url):
+        """A free default name: the provider's, else the server's."""
+        preset = next((x.label for x in PRESETS if x.url == url.strip().rstrip("/")), None)
+        name = preset or _host(url) or self._t("preset_custom")
+        return self._free_name(name)
+
+    def _free_name(self, name):
+        """The drop-downs show only names, so two profiles must not share one."""
+        taken = {p["name"] for p in self._profiles if p["id"] != self._open}
+        numbered = (f"{name} {i}" for i in itertools.count(2))
+        return next(n for n in itertools.chain([name], numbered) if n not in taken)
+
+    def _add_profile(self, dialect, url, model, effort="low"):
+        self._store_profile()
+        self._open = ""
+        self._profiles.append({"id": uuid.uuid4().hex[:8], "name": self._profile_name(url), "dialect": dialect,
+                               "url": url, "model": model, "effort": effort, "web_search": "0", "instructions": "", "token": ""})
+        return self._profiles[-1]["id"]
+
+    def _typed(self, key):
+        text = self._form[key].get()
+        return text.strip() if key.endswith("instructions") else self._clean_ascii_fn(text)
+
+    def _edited(self):
+        """The profile being edited, as typed so far."""
+        fields = {k: self._typed(k) for k in (*_PROFILE[1:], "token")}
+        return {"id": self._open, "name": " ".join(self._form["name"].get().split()), **fields}
+
+    def _store_profile(self):
+        for p in self._profiles:
+            if p["id"] == self._open:
+                p.update(self._edited())
+                p["name"] = self._free_name(p["name"]) if p["name"] else self._profile_name(p["url"])
+
+    def _edit_profile(self, ident):
+        """Unfold this profile; the others show only their name and model."""
+        self._store_profile()
+        self._open, self._models = ident, []
+        self._probing, self._probe_result, self._probe_run = "", None, None  # belonged to the previous one
+        for p in self._profiles:
+            if p["id"] == ident:
+                for k in (*_PROFILE, "token"):
+                    self._form[k].set(p[k])
+
+    def _copy_profile(self, profile):
+        self._store_profile()
+        copy = {**profile, "id": uuid.uuid4().hex[:8]}
+        self._open = ""
+        copy["name"] = self._free_name(re.sub(r" \d+$", "", profile["name"]))
+        self._profiles.insert(self._profiles.index(profile) + 1, copy)
+        origin = url_origin(profile["url"])
+        if key := self._keys.get(f"{profile['id']}@{origin}"):
+            self._keys[f"{copy['id']}@{origin}"] = key
+        return copy["id"]
+
+    def _delete_profile(self, profile):
+        self._store_profile()
+        if self._open == profile["id"]:
+            self._open = ""
+        self._profiles.remove(profile)
+        origin = url_origin(profile["url"])
+        unused = origin if all(url_origin(p["url"]) != origin for p in self._profiles) else None
+        self._keys = {k: v for k, v in self._keys.items() if k != unused and not k.startswith(profile["id"] + "@")}
+        for role, other in (("fast_profile", self._profiles[0]["id"]), ("planner_profile", "")):
+            if self._form[role].get() == profile["id"]:
+                self._form[role].set(other)
+
+    def _role(self, role):
+        return next((p for p in self._profiles if p["id"] == self._form[role].get()), None)
+
     def _token_saved(self):
         origin = url_origin(self._form["url"].get())
-        return bool(self._keys.get(origin)) or (origin == self._key_origin and self._has_secret["token"])
+        saved = profile_llm({**self._edited(), "token": ""}, self._keys)["token"]
+        return bool(saved) or (origin == self._key_origin and self._has_secret["token"])
 
     def _llm_draft(self):
-        draft = {k: self._clean_ascii_fn(self._form[k].get()) for k in ("dialect", "url", "model", "effort", "token")}
-        draft["token"] = draft["token"] or self._keys.get(url_origin(draft["url"]), "")
-        return draft
+        return profile_llm(self._edited(), self._keys)
 
-    def _needs_model(self):
-        """Without this the brain would keep the previous provider's model on the new server."""
-        f = self._form
-        if f["model"].get().strip() or not f["url"].get().strip() or f["dialect"].get() in REALTIME:
-            return False
-        self._notice = "need_model"
-        self._refresh_form()
-        return True
+    def _incomplete(self, *profiles, model=True):
+        """The brain fills a blank with its live setting, so the key would go to the previous provider's server."""
+        for p in profiles:
+            missing = "need_url" if not p["url"] else "need_model" if model and not p["model"] and p["dialect"] not in REALTIME else ""
+            if missing:
+                self._notice = missing
+                if p["id"] != self._open:
+                    self._edit_profile(p["id"])
+                self._refresh_form()
+                return True
+        return False
 
     def _probe(self, kind):
         """Ask the local brain to list models or test the connection with the unsaved form values."""
-        if self._probing or (kind == "test" and self._needs_model()):
+        if self._probing or self._incomplete(self._edited(), model=kind == "test"):
             return
-        self._notice = ""
-        f, draft, url = self._form, self._llm_draft(), self._form["url"].get()
-        self._probing, self._probe_result = kind, None
+        self._notice = "unsaved" if self._notice == "unsaved" else ""
+        draft, url, this_run = self._llm_draft(), self._form["url"].get(), object()
+        self._probing, self._probe_result, self._probe_run = kind, None, this_run
         self._refresh_form()
 
         def run():
@@ -1285,7 +1395,7 @@ class RichWindowsUIMixin:
                 result = {"ok": False, "error": f"{self._t('runtime_offline')} ({exc})"}
 
             def finished():
-                if self._form is not f:
+                if self._form is None or self._probe_run is not this_run:
                     return
                 self._probing = ""
                 self._probe_result = (kind, result, draft)
@@ -1314,11 +1424,19 @@ class RichWindowsUIMixin:
         return t("test_ok", s=f"{result['ms'] / 1000:.1f}"), "emerald"
 
     def _save_form(self, quick=False):
-        if self._saving or self._needs_model():
+        if self._saving:
             return
         f = self._form
-        record = {k: self._clean_ascii_fn(v.get()) for k, v in f.items()
-                  if not k.startswith("wake_") and (k not in ("token", "asr_api_key") or v.get().strip())}
+        self._store_profile()
+        acting, planner = self._role("fast_profile"), self._role("planner_profile")
+        if not planner or any(p["dialect"] in REALTIME for p in (acting, planner)):  # a realtime model does both jobs
+            planner = acting
+        # On a fresh install the speech settings can be saved alone.
+        unset = self._key_origin == url_origin("") and not any(acting[k] for k in ("url", "model", "token"))
+        if not (unset and planner is acting) and self._incomplete(acting, planner):
+            return
+        record = {k: self._typed(k) for k, v in f.items()
+                  if not k.startswith("wake_") and k not in (*_PROFILE, "token") and (k != "asr_api_key" or v.get().strip())}
         if not quick:
             words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
             if f["wake_enabled"].get() == "1" and not words:
@@ -1343,24 +1461,37 @@ class RichWindowsUIMixin:
         else:
             for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
                 record.pop(k, None)
+        saved_keys = self._load_settings_fn().get("api_keys") or {}
+        for p in self._profiles:
+            origin, key = url_origin(p["url"]), profile_llm(p, self._keys)["token"]
+            if key:
+                self._keys[f"{p['id']}@{origin}"] = key
+            if p["token"]:
+                self._keys[origin] = key
+        if self._keys != saved_keys:
+            record["api_keys"] = self._keys
+        record["profiles"] = [{k: p[k] for k in ("id", *_PROFILE)} for p in self._profiles]
+        # The planner's own fields are what older versions read.
+        record.update(profile_llm(planner, self._keys))
         origin = url_origin(record["url"])
-        if "token" not in record and origin != self._key_origin:
-            record["token"] = self._keys.get(origin, "")
-        if "token" in record:
+        if not record["token"] and origin == self._key_origin:
+            del record["token"]  # the brain may have a key we were never told
+        else:
             self._key_origin = origin
             self._has_secret["token"] = bool(record["token"])
-            if record["token"]:
-                self._keys[origin] = record["token"]
-            record["api_keys"] = self._keys
-        payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "token", "voice") if k in record}
+        payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "web_search", "instructions", "token",
+                                             "agent_mode", "common_instructions", "voice") if k in record}
+        payload["fast_llm"] = acting_llm(acting, self._keys)
         payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
         self._save_settings_fn(record)
-        for k in self._has_secret:
-            if record.get(k):
-                self._has_secret[k] = True
-                f[k].set("")
+        for p in self._profiles:
+            p["token"] = ""
+        f["token"].set("")
+        if record.get("asr_api_key"):
+            self._has_secret["asr_api_key"] = True
+            f["asr_api_key"].set("")
         self._saving = True
         self._notice = "applying"
         self._refresh_form()
@@ -1461,6 +1592,61 @@ class RichWindowsUIMixin:
         entry.bind("<FocusOut>", paint)
         return entry
 
+    def _text_box(self, parent, key, placeholder):
+        """Free text over several lines. It grows with the text up to a point, then scrolls."""
+        p, sp, var = self.p, self._sp, self._form[key]
+        holder = self._frame(parent)
+        holder.pack(fill="x", pady=sp(6))
+        bg = self._label(holder)
+        bg.place(relwidth=1, relheight=1)
+        box = self.tk.Text(holder, height=3, width=1, wrap="word", font=self._font(12), undo=True, relief="flat",
+                           bd=0, highlightthickness=0, padx=0, pady=0, bg=p["field"], fg=p["fg"],
+                           insertbackground=p["action"], selectbackground=p["accent"])
+        box.pack(fill="x", padx=sp(9), pady=sp(7))
+        box.insert("1.0", var.get())
+        box.edit_reset()  # undo must not take away the saved text
+        hint = self._label(holder, placeholder, 12, color="muted", anchor="w", cursor="xterm")
+        hint.configure(bg=p["field"])
+        hint.bind("<Button-1>", lambda _e: box.focus_set())
+
+        def paint(_e=None):
+            if holder.winfo_width() <= sp(12):
+                return
+            focused = self._focused() == box
+            _set_image(bg, theme.rounded(holder.winfo_width(), holder.winfo_height(), sp(10), p["field"],
+                                         edge=p["accent"] if focused else None, background=parent["bg"]))
+            if focused or var.get():
+                hint.place_forget()
+            else:
+                hint.place(x=sp(9), y=sp(6))
+                hint.lift()
+
+        def fit(_e=None):
+            lines = box.count("1.0", "end-1c", "displaylines")
+            box.configure(height=min(10, max(3, 1 + (lines[0] if lines else 0))))
+
+        def changed(_e):
+            if box.edit_modified():
+                box.edit_modified(False)
+                var.set(box.get("1.0", "end-1c"))
+                fit()
+
+        def wheel(event):
+            if box.yview() != (0.0, 1.0):  # else the page scrolls
+                box.yview_scroll(-2 if event.delta > 0 else 2, "units")
+                return "break"
+
+        box.edit_modified(False)
+        holder.bind("<Configure>", paint)
+        box.bind("<Configure>", fit)
+        box.bind("<<Modified>>", changed)
+        box.bind("<FocusIn>", paint)
+        box.bind("<FocusOut>", paint)
+        box.bind("<MouseWheel>", wheel)
+        box.bind("<Tab>", lambda _e: box.event_generate("<<NextWindow>>") or "break")
+        box.bind("<Shift-Tab>", lambda _e: box.event_generate("<<PrevWindow>>") or "break")
+        return box
+
     def _combo(self, row, values, *, current="", variable=None, on_pick=None):
         """Native drop-down. With `variable` the text stays editable; otherwise it only picks from the list."""
         from tkinter import ttk
@@ -1491,8 +1677,6 @@ class RichWindowsUIMixin:
 
     def _api_fields(self, parent, *, quick=False):
         sp, t, f = self._sp, self._t, self._form
-        group = parent if quick else self._group(parent, "grp_llm")
-
         def titled(parent, label):
             row = self._row(parent, height=37)
             title = self._frame(row, width=sp(110), height=sp(30))
@@ -1504,44 +1688,30 @@ class RichWindowsUIMixin:
         def field(parent, label, key, hint=""):
             self._entry(titled(parent, label), key, placeholder=hint)
 
-        def select_preset(index):
-            chosen = PRESETS[index] if index < len(PRESETS) else Preset("", "openai", "")
-            for name in ("dialect", "url", "model"):
-                f[name].set(getattr(chosen, name))
-            f["token"].set("")
-            self._models, self._notice = [], ""
-            self._refresh_form()
-
         def pick(key):
             def apply(value):
                 f[key].set(value)
-                self._notice = ""
+                self._notice = "unsaved"
                 self._refresh_form()
             return apply
 
-        url = f["url"].get().strip().rstrip("/")
-        preset = next((x for x in PRESETS if x.url == url), None)
-        realtime = f["dialect"].get() in REALTIME
-        self._combo(titled(group, "lbl_preset"), [x.label for x in PRESETS] + [t("preset_custom")],
-                    current=preset.label if preset else t("preset_custom"), on_pick=select_preset)
-        field(group, "lbl_ws" if realtime else "lbl_llm_url", "url", "wss://…" if realtime else "https://…")
-        row = titled(group, "lbl_llm_key")
-        if preset and preset.key_url:
-            self._button(row, t("btn_get_key"), lambda: webbrowser.open(preset.key_url),
-                         kind="link").pack(side="right", padx=(sp(6), 0))
-        self._entry(row, "token", placeholder=t("ph_key_local" if preset and not preset.key_url else "lbl_key_placeholder"))
-        row = titled(group, "lbl_model")
-        self._button(row, t("btn_models"), lambda: self._probe("models"), kind="link").pack(side="right", padx=(sp(6), 0))
-        self._combo(row, self._models, variable=f["model"])
-        if not realtime:
-            row = titled(group, "lbl_effort")
-            self._segmented(row, [(e, t("effort_" + e)) for e in EFFORTS], f["effort"].get(), pick("effort"))
-        self._rule(group)
-        row = self._frame(group)
-        row.pack(fill="x", pady=sp(6))
-        self._button(row, t("btn_test"), lambda: self._probe("test")).pack(side="right", anchor="n", padx=(sp(8), 0))
-        message, color = self._probe_message()
-        self._label(row, message, 12, color=color, wraplength=sp(300), justify="left", anchor="w").pack(side="left")
+        def describe(parent, key, **kw):
+            self._label(parent, t(key, **kw), 12, color="secondary", wraplength=sp(330 if quick else 420),
+                        justify="left").pack(anchor="w", pady=(0, sp(7)))
+
+        roles = parent if quick else self._group(parent, "grp_roles")
+        self._profile_combo(titled(roles, "lbl_acting"), "fast_profile", pick("fast_profile"))
+        if self._role("fast_profile")["dialect"] not in REALTIME:
+            self._profile_combo(titled(roles, "lbl_planning"), "planner_profile", pick("planner_profile"))
+            if not quick:
+                describe(roles, "desc_roles")
+            mode = f["agent_mode"].get()
+            self._segmented(titled(roles, "lbl_agent_mode"), [(m, t("agent_mode_" + m)) for m in ("normal", "deep")],
+                            mode, pick("agent_mode"))
+            describe(roles, "desc_agent_mode_" + mode)
+        if not quick:
+            self._text_box(self._group(parent, "grp_common_instructions"), "common_instructions", t("ph_common_instructions"))
+            self._profile_list(self._group(parent, "grp_profiles"), titled, pick)
 
         asr = parent if quick else self._group(parent, "grp_asr")
         row = self._row(asr, "lbl_asr_short" if quick else "lbl_asr_engine", 41)
@@ -1584,6 +1754,117 @@ class RichWindowsUIMixin:
             self._label(part, t(name), 12).pack(side="left")
             self._label(part, unit, 12, color="secondary").pack(side="right", padx=(sp(5), sp(4)))
             self._entry(part, key, width=63)
+
+    def _profile_combo(self, row, role, on_pick):
+        f = self._form
+
+        def options():
+            same = [{"id": "", "name": self._t("opt_same_as_acting")}] if role == "planner_profile" else []
+            return same + [p for p in self._profiles if not (same and p["dialect"] in REALTIME)]
+
+        def fill(*_):  # also while the open profile is being renamed
+            names = [f["name"].get() if p["id"] and p["id"] == self._open else p["name"] for p in options()]
+            box.configure(values=names)
+            box.set(next((n for n, p in zip(names, options()) if p["id"] == f[role].get()), names[0]))
+
+        box = self._combo(row, [], on_pick=lambda i: on_pick(options()[i]["id"]))
+        fill()
+        trace = f["name"].trace_add("write", fill)
+        box.bind("<Destroy>", lambda _e: f["name"].trace_remove("write", trace))
+
+    def _profile_list(self, group, titled, pick):
+        """Every saved API as one line; the open one unfolds into its fields."""
+        sp, t, f = self._sp, self._t, self._form
+
+        def change(action, *args):
+            self._edit_profile(action(*args) or self._open)
+            self._notice = "unsaved"
+            self._show_open_profile = True
+            self._refresh_form()
+
+        def fold(ident):
+            self._edit_profile("" if ident == self._open else ident)
+            self._show_open_profile = True
+            self._refresh_form()
+
+        for p in self._profiles:
+            opened = p["id"] == self._open
+            head = self._row(group, height=46)
+            if len(self._profiles) > 1:
+                self._button(head, t("btn_delete"), lambda p=p: change(self._delete_profile, p), kind="danger").pack(side="right")
+            self._button(head, t("btn_duplicate"), lambda p=p: change(self._copy_profile, p), kind="link").pack(side="right")
+            title = self._frame(head)
+            title.pack(side="left", fill="both", expand=True)
+            arrow = self._label(title, "▾" if opened else "▸", 13, color="secondary")
+            arrow.pack(side="left", padx=(0, sp(8)))
+            names = self._frame(title)
+            names.pack(side="left", fill="x", expand=True)
+            name = self._label(names, anchor="w", **({"textvariable": f["name"]} if opened else {}))
+            name.configure(font=self._font(13, bold=True), **({} if opened else {"text": p["name"]}))
+            name.pack(fill="x")
+            detail = self._label(names, " · ".join(filter(None, (p["model"], _host(p["url"])))), 11,
+                                 color="secondary", anchor="w")
+            if not opened:  # its fields show this
+                detail.pack(fill="x")
+            _bind_click(title, lambda i=p["id"]: fold(i))
+            for seq, color in (("<FocusIn>", "action"), ("<FocusOut>", "fg")):
+                title.bind(seq, lambda _e, label=name, fg=self.p[color]: label.configure(fg=fg))
+            for part in (arrow, names, name, detail):
+                part.configure(cursor="hand2")
+                part.bind("<ButtonRelease-1>", lambda _e, i=p["id"]: fold(i))
+            if opened:
+                self._open_head = head
+                self._profile_fields(group, titled, pick)
+        self._combo(self._row(group, height=43), [x.label for x in PRESETS] + [t("preset_custom")], current=t("btn_add_profile"),
+                    on_pick=lambda i: change(self._add_profile, *(PRESETS[i][1:4] if i < len(PRESETS) else ("openai", "", ""))))
+
+    def _profile_fields(self, group, titled, pick):
+        sp, t, f = self._sp, self._t, self._form
+
+        def select_preset(index):
+            chosen = PRESETS[index] if index < len(PRESETS) else Preset("", "openai", "")
+            unnamed = re.sub(r" \d+$", "", f["name"].get().strip()) in {"", re.sub(r" \d+$", "", self._profile_name(f["url"].get()))}
+            for name in ("dialect", "url", "model"):
+                f[name].set(getattr(chosen, name))
+            if unnamed:
+                f["name"].set(self._profile_name(chosen.url))
+            f["token"].set("")
+            self._models, self._notice = [], "unsaved"
+            self._refresh_form()
+
+        url = f["url"].get().strip().rstrip("/")
+        preset = next((x for x in PRESETS if x.url == url), None)
+        realtime = f["dialect"].get() in REALTIME
+        self._entry(titled(group, "lbl_profile_name"), "name")
+        self._combo(titled(group, "lbl_preset"), [x.label for x in PRESETS] + [t("preset_custom")],
+                    current=preset.label if preset else t("preset_custom"), on_pick=select_preset)
+        self._entry(titled(group, "lbl_ws" if realtime else "lbl_llm_url"), "url",
+                    placeholder="wss://…" if realtime else "https://…")
+        row = titled(group, "lbl_llm_key")
+        if preset and preset.key_url:
+            self._button(row, t("btn_get_key"), lambda: webbrowser.open(preset.key_url),
+                         kind="link").pack(side="right", padx=(sp(6), 0))
+        self._entry(row, "token", placeholder=t("ph_key_local" if preset and not preset.key_url else "lbl_key_placeholder"))
+        row = titled(group, "lbl_model")
+        self._button(row, t("btn_models"), lambda: self._probe("models"), kind="link").pack(side="right", padx=(sp(6), 0))
+        self._combo(row, self._models, variable=f["model"])
+        if not realtime:
+            # Claude and Gemini cannot turn thinking off.
+            always = "api.anthropic.com" in url or "generativelanguage.googleapis.com" in url
+            effort = "low" if always and f["effort"].get() == "none" else f["effort"].get()
+            self._segmented(titled(group, "lbl_effort"), [(e, t("effort_" + e)) for e in EFFORTS[always:]], effort, pick("effort"))
+        if "api.anthropic.com" in url:  # searches on its own servers
+            self._segmented(titled(group, "lbl_web_search"), [("0", t("opt_off")), ("1", t("opt_on"))],
+                            f["web_search"].get(), pick("web_search"))
+        self._rule(group)
+        self._label(group, t("lbl_instructions"), 12, color="secondary").pack(anchor="w", pady=(sp(8), 0))
+        self._text_box(group, "instructions", t("ph_instructions"))
+        self._rule(group)
+        row = self._frame(group)
+        row.pack(fill="x", pady=sp(6))
+        self._button(row, t("btn_test"), lambda: self._probe("test")).pack(side="right", anchor="n", padx=(sp(8), 0))
+        message, color = self._probe_message()
+        self._label(row, message, 12, color=color, wraplength=sp(300), justify="left", anchor="w").pack(side="left")
 
     def _enroll_voice(self, action):
         if action == "start" and not self.live_on:
@@ -1731,9 +2012,11 @@ class RichWindowsUIMixin:
         """What a tab shows that can change after it is drawn. A tab drawn from another state is stale."""
         f = self._form
         if tab == "api":
-            # The fields follow their variables by themselves, apart from the hint in a blank one.
-            return ([f[k].get() for k in ("url", "dialect", "effort", "asr_mode", "wake_enabled", "wake_idle",
-                                       "wake_standby")],
+            # The fields follow their variables by themselves, apart from the hint in a blank one and the text boxes.
+            return ([f[k].get() for k in ("url", "dialect", "effort", "web_search", "asr_mode", "wake_enabled", "wake_idle",
+                                          "wake_standby",
+                                          "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
+                    self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
                     dict(self._has_secret), self._token_saved(), self._models,
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled)
@@ -1771,6 +2054,10 @@ class RichWindowsUIMixin:
         self._draw_detail(page, tab)
         win.update_idletasks()
         top = old.body.master.canvasy(0) if old else 0
+        if tab == "api" and self._show_open_profile:
+            self._show_open_profile = False
+            if self._open:
+                top = self._open_head.winfo_rooty() - page.body.winfo_rooty()
         if top:  # redrawn after a click further down: stay there
             canvas, height = page.body.master, page.body.winfo_reqheight()
             canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))

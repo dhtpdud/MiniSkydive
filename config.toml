@@ -18,7 +18,9 @@ api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 4096
 reflect_max_tokens = 6144
-reflect_reasoning_effort = "low"
+reflect_reasoning_effort = "low"  # none (off) | low | medium | high
+instructions = ""  # your own words for this model, such as a personality
+web_search = false  # Claude only: it may search the web on Anthropic's servers, which costs extra
 
 [context]
 max_tokens = 131072  # 128K window (auto-clamps to server max_model_len if smaller)
@@ -79,6 +81,8 @@ speaker_threshold = 0.5
 
 [agent]
 max_steps_per_task = inf  # no limit: a task goes on while the planner says work is left, or until Esc; a number stops it there
+mode = "normal"  # "normal" (the action model acts, the planning model plans and checks) | "deep" (the planning model thinks about and picks every action)
+common_instructions = ""  # your own words for every model, such as "ask before deleting files"
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"

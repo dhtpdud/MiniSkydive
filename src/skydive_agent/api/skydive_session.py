@@ -787,6 +787,7 @@ class SkydiveAppSession:
                 on_task_open=_open_rt_task,
                 on_task_close=_close_rt_task,
                 pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
+                common_instructions_getter=lambda: self.runtime.cfg.agent.common_instructions,
             )
         return self._realtime
 

@@ -102,6 +102,8 @@ class SharedKVCacheMemory32K:
         """Auto-clamp window to the deployed server's max_model_len if smaller than configured 128K."""
         if isinstance(server_max_len, int) and server_max_len >= 4096:
             self._effective_max_tokens = min(self.cfg.max_tokens, server_max_len)
+        else:  # another server may have had a smaller window
+            self._effective_max_tokens = self.cfg.max_tokens
         return self._effective_max_tokens
 
     @property

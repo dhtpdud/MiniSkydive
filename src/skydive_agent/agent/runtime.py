@@ -38,7 +38,7 @@ from ..config import AppConfig
 from ..context import task_routes
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
@@ -55,12 +55,23 @@ _HEARD_NOTE = (
     "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this "
     "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
 )
-_FAST_OUTPUT = (
-    "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
+_NO_GUI_OUTPUT = (
     "or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done`, '
-    "or `standby` + `done \"resting\"` when the user wants you to stop or rest "
+    "or `standby` + `done \"resting\"` when the user wants you to stop or rest, "
+)
+_FAST_OUTPUT = (
+    "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
+    + _NO_GUI_OUTPUT
+    + "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you "
     "(never output `noop` to a direct user request). No thinking or prose."
+)
+_DEEP_OUTPUT = (
+    "Think first, then emit exactly one GUI command (with `standby` on the line before it if sound will play, "
+    "and `wait MS` on the line after it if its result takes time), "
+    + _NO_GUI_OUTPUT
+    + "or only `escalate \"what to inspect\"` when you need a shell command or the archived memory "
+    "(never output `noop` to a direct user request). No prose."
 )
 _TALK_VERBS = {"say", "label", "caption", "done", "noop", "standby", "escalate"}
 _MAX_TALK_ROUNDS = 3  # Planner rounds in a row that only talked, with nothing done on screen or with a tool
@@ -108,7 +119,7 @@ class SkyDiveRuntime:
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.speaker = SpeakerVerifier(self.cfg.voice)
-        self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
+        self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
@@ -337,9 +348,12 @@ class SkyDiveRuntime:
     def _resolved_target(self) -> str:
         return normalize_device_target(self.cfg.agent.device_target)
 
+    def _system_prompt(self) -> str:
+        return build_system_prompt(self._resolved_target()) + user_instructions(self.cfg.agent.common_instructions)
+
     def sync_target_prompt(self) -> bool:
-        """Keep Message 0 aligned with the active resolved device target."""
-        return self.memory.set_system_prompt(build_system_prompt(self._resolved_target()))
+        """Keep Message 0 aligned with the active resolved device target and the user's instructions."""
+        return self.memory.set_system_prompt(self._system_prompt())
 
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
@@ -956,13 +970,12 @@ class SkyDiveRuntime:
 
     def _prune_images(self, limit: int) -> None:
         """Drop old images once there are more than `limit`, on public APIs only: they get every image again each step."""
-        llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
-        is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
-        if (
-            is_public_wan
-            and not getattr(self.llm, "_dedup_enabled", False)
-            and self.memory.stats()["attached_images"] > limit
-        ):
+        clients = self.llm.clients() if hasattr(self.llm, "clients") else [self.llm]
+        urls = [getattr(getattr(c, "cfg", None), "base_url", "") or "" for c in clients if not getattr(c, "_dedup_enabled", False)]
+        is_public_wan = any(
+            u and not u.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")) for u in urls
+        )
+        if is_public_wan and self.memory.stats()["attached_images"] > limit:
             self.memory.prune_old_images(keep_recent_frames=3)
 
     def _schedule_background_prefill(self) -> None:
@@ -1145,6 +1158,10 @@ class SkyDiveRuntime:
                 #     stops outputting actions (`done`/`noop`/empty) or hits
                 #     `fast_burst_max_steps`!
                 # ============================================================
+                # Guesses at half a sentence and at every screen change must stay quick and cheap.
+                deep = self.cfg.agent.mode == "deep" and not proactive_watch and not early_partial
+                mode_tag = "[MODE: DEEP_ACTION]" if deep else "[MODE: FAST_ACTION]"
+                output_rule = _DEEP_OUTPUT if deep else _FAST_OUTPUT
                 attach_frame: ScreenFrame | None = None
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
@@ -1203,13 +1220,13 @@ class SkyDiveRuntime:
                         else f"History archived in {self.history.history_path}."
                     )
                     fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
+                        f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
                         f"User request ({source}): {goal}\n"
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}\n"
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                 elif step == 1:
                     attach_frame = initial_frame
@@ -1219,12 +1236,12 @@ class SkyDiveRuntime:
                         else "New user request"
                     )
                     fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
+                        f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
                         f"{intro} ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}\n"
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                 elif not from_reflect:
                     # Fast closed-loop continuation: feed the freshly captured post-action screenshot
@@ -1256,20 +1273,22 @@ class SkyDiveRuntime:
                     if self._live_stream_notes:
                         stream_notes = "Live stream updates:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
                         self._live_stream_notes.clear()
-                    plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
+                    # In deep mode the model wrote the plan itself, and repeating it would replay a move already made.
+                    plan_line = f"Active plan from planner: {active_plan}\n" if active_plan and not deep else ""
+                    burst_note = "" if deep else f" (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})"
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                     fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
+                        f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                        f"Step: {step}{burst_note}\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                     pending_fast_summary = ""
                 else:
@@ -1305,7 +1324,7 @@ class SkyDiveRuntime:
                     )
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                     fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
+                        f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
@@ -1314,7 +1333,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
-                        + _FAST_OUTPUT
+                        + output_rule
                     )
                     recalled_history = ""
 
@@ -1376,9 +1395,14 @@ class SkyDiveRuntime:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
                             t_w0 = time.perf_counter()
-                            wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
+                            wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 10000 if deep else 2500))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
-                                if not self._live_stream_frames and not self._live_stream_notes:
+                                if deep:  # asking a thinking model at every movement costs more than waiting it out
+                                    try:
+                                        await asyncio.wait_for(self._live_speech_event.wait(), timeout=wait_ms / 1000.0)
+                                    except TimeoutError:
+                                        pass
+                                elif not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
                                     try:
                                         await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
@@ -1415,7 +1439,8 @@ class SkyDiveRuntime:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
-                        async for delta in self.llm.stream_fast_action(action_messages):
+                        stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
+                        async for delta in stream(action_messages):
                             if self._cancel_event.is_set():
                                 break
                             raw_chunks.append(delta)
@@ -1588,9 +1613,10 @@ class SkyDiveRuntime:
                     or fast_escalated
                     or (not had_gui_action and not only_standby)
                     or repeated_same_action
-                    or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
+                    # In deep mode the planner already sees every step
+                    or (not deep and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     # `wait` holds the burst cap back, so clicks between waits would never reach the planner
-                    or (step - planned_at >= 3 * self.cfg.agent.fast_burst_max_steps)
+                    or (not deep and step - planned_at >= 3 * self.cfg.agent.fast_burst_max_steps)
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
 
