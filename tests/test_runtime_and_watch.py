@@ -1549,6 +1549,7 @@ class _WorkLeftLLM(_TotalStepsSayDoneLLM):
         self.turns, self.left = iter(turns), True
         self.cfg = LLMConfig(base_url="https://api.example.com/v1")  # public: old images are dropped
         self.steps, self.checks, self.images, self.prompts, self.asked = 0, [], [], [], []
+        self.deep = []
 
     async def stream_fast_action(self, messages):
         self.steps += 1
@@ -1561,6 +1562,10 @@ class _WorkLeftLLM(_TotalStepsSayDoneLLM):
         self.left = turn is not None
         yield turn or 'done "ok"\n'
 
+    def stream_deep_action(self, messages):
+        self.deep.append(self.steps + 1)
+        return self.stream_fast_action(messages)
+
     async def reflect_low_thinking(self, messages) -> LLMCallResult:
         self.checks.append(self.steps)
         self.asked.append(_prompt_text(messages[-1:]))
@@ -1568,12 +1573,12 @@ class _WorkLeftLLM(_TotalStepsSayDoneLLM):
         return LLMCallResult(content=json.dumps(verdict), elapsed_ms=1.0)
 
 
-def _run_work_left(tmp_path, turns):
+def _run_work_left(tmp_path, turns, mode="normal"):
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
             context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
-            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always"),
+            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always", mode=mode),
         )
         rt = SkyDiveRuntime(
             cfg,
@@ -1610,6 +1615,46 @@ def test_every_game_move_is_chosen_by_the_planner(tmp_path):
     assert "latest one in the conversation above is current" in llm.asked[0]  # `escalate` takes no screenshot
     for prompt in (*(build_system_prompt(t) for t in ("macos", "windows", "linux", "android")), _FAST_OUTPUT):
         assert "turn-based game or puzzle" in prompt and "`escalate \"my turn" in prompt
+
+
+def test_in_deep_mode_the_planner_picks_every_action_itself(tmp_path):
+    turns = [f"click {n * 9} 40\nwait 1\n" for n in range(1, 41)]
+    turns[20] = 'escalate "read the log"\n'
+    res, llm = _run_work_left(tmp_path, turns, mode="deep")
+    assert res["status"] == "completed"
+    assert llm.deep == [*range(1, 42)]
+    assert llm.checks == [21, 41]  # asked for once, then at the end: no check every few steps
+    assert all(p.startswith("[MODE: DEEP_ACTION]") and "Think first" in p and "my turn" not in p for p in llm.prompts)
+    assert "next_action_plan: go on" in llm.prompts[21]
+    assert not any("Active plan" in p for p in llm.prompts)  # it would repeat a move already made
+    for target in ("macos", "windows", "linux", "android"):
+        assert "3. `[MODE: DEEP_ACTION]`" in build_system_prompt(target)
+
+
+def test_a_deep_wait_lasts_although_the_screen_moves(tmp_path):
+    # Ending early would only ask the thinking model again. `_WorkLeftLLM` has frames waiting before a "wait" turn.
+    took = {}
+    for mode in ("normal", "deep"):
+        res, _llm = _run_work_left(tmp_path / mode, ["click 10 10\n", "wait 900\n"], mode=mode)
+        took[mode] = res["steps"][1]["actions"][0]["elapsed_ms"]
+    assert took["normal"] < 700 and took["deep"] >= 880
+
+
+def test_deep_mode_leaves_guesses_and_screen_watching_to_the_fast_model(tmp_path):
+    async def _run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=True, post_action_settle_ms=0, mode="deep"),
+                        context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False))
+        frame = ScreenFrame(_total_steps_jpeg(), 800, 500, seq=1)
+        rt = SkyDiveRuntime(cfg, llm=(llm := _WorkLeftLLM(["noop\n"] * 2)), asr=MockASR(),
+                            history=HistoryStore(tmp_path, session_id="probe"), frame_provider=lambda seq: frame)
+        await rt._run_goal("오목", source="voice_partial", early_partial=True)
+        await rt._run_goal("", source="screen_watch", proactive_watch=True, watch_frame=frame)
+        await rt.aclose()
+        return llm
+
+    llm = asyncio.run(_run())
+    assert llm.steps == 2 and not llm.deep
+    assert all(p.startswith("[MODE: FAST_ACTION]") for p in llm.prompts)
 
 
 def test_the_shipped_config_sets_no_step_limit():
