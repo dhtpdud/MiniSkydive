@@ -1,58 +1,65 @@
 package ai.miniskydive.app.ui
 
 import ai.miniskydive.app.brain.ActionCommand
+import ai.miniskydive.app.brain.ActionParser
 import ai.miniskydive.app.brain.CoordinateMapper
 import ai.miniskydive.app.brain.ScreenSnapshot
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
+import androidx.core.graphics.ColorUtils
+import kotlin.math.max
+import kotlin.math.min
 
 class InkOverlayView(context: Context) : View(context) {
 
-    private data class StrokeEntry(
-        val path: Path,
-        val colorInt: Int,
-        val strokeWidthPx: Float,
-        val isHighlighter: Boolean,
-        val createdMs: Long,
-        var expiresMs: Long,
-    )
+    /** Strokes that belong together. They share one picture and fade together. */
+    private class Drawing(val sheet: Bitmap, val pinned: Boolean) {
+        val canvas = Canvas(sheet)
+        var lastStrokeMs = 0L
+        var expiresMs = 0L
+        var lasting = false
+    }
 
-    private data class LabelEntry(
-        val x: Float,
-        val y: Float,
+    private class Label(
         val text: String,
-        val colorInt: Int,
-        var expiresMs: Long,
+        val at: Pair<Float, Float>, // as the model wrote it
+        val image: Bitmap,
+        val left: Float,
+        val top: Float,
+        val box: Box,
+        val opacity: Float,
+        val anim: String,
+        val bornMs: Long,
+        val expiresMs: Long,
     )
 
-    private data class RippleEntry(
-        val x: Float,
-        val y: Float,
-        val startMs: Long,
-        val durationMs: Long = 520L,
-    )
+    private class Ripple(val x: Float, val y: Float, val startMs: Long)
 
-    private val strokes = mutableListOf<StrokeEntry>()
-    private val labels = mutableListOf<LabelEntry>()
-    private val ripples = mutableListOf<RippleEntry>()
+    private val drawings = mutableListOf<Drawing>()
+    private val labels = mutableListOf<Label>()
+    private val ripples = mutableListOf<Ripple>()
     private var captionText: String = ""
     private var captionExpiresMs: Long = 0L
 
+    /** Where the floating bar is, so that no label lands under it. */
+    var barBox: () -> Box? = { null }
+
     private val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 3f * density
+        color = Color.parseColor("#FF5A5F")
     }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 14f * density
         isFakeBoldText = true
@@ -62,169 +69,178 @@ class InkOverlayView(context: Context) : View(context) {
 
     fun showTouchRipple(physX: Float, physY: Float) {
         post {
-            ripples.add(RippleEntry(physX, physY, SystemClock.uptimeMillis()))
-            postInvalidateOnAnimation()
+            ripples.add(Ripple(physX, physY, SystemClock.uptimeMillis()))
+            invalidate()
         }
     }
 
     fun applyOverlayCommand(cmd: ActionCommand, snap: ScreenSnapshot?) {
         post {
-            val now = SystemClock.uptimeMillis()
             val physW = (snap?.physWidth ?: width).coerceAtLeast(1)
             val physH = (snap?.physHeight ?: height).coerceAtLeast(1)
             val frameW = snap?.width ?: physW
             val frameH = snap?.height ?: physH
-
-            when (cmd.verb) {
-                "clear" -> {
-                    strokes.clear()
-                    labels.clear()
-                    captionText = ""
-                    captionExpiresMs = 0L
-                }
-                "caption" -> {
-                    captionText = cmd.text
-                    captionExpiresMs = now + cmd.ttlMs
-                }
-                "label" -> {
-                    val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
-                    labels.add(LabelEntry(px, py, cmd.text, parseNamedColor(cmd.color), now + cmd.ttlMs))
-                }
-                "pen", "marker" -> {
-                    if (cmd.points.size >= 2) {
-                        val p = Path()
-                        cmd.points.forEachIndexed { i, (fx, fy) ->
-                            val (px, py) = CoordinateMapper.toPhysical(fx, fy, frameW, frameH, physW, physH)
-                            if (i == 0) p.moveTo(px, py) else p.lineTo(px, py)
-                        }
-                        val exp = now + cmd.ttlMs
-                        // Sync nearby multi-stroke drawings (e.g. flowers/diagrams) so all strokes fade together
-                        for (s in strokes) {
-                            if (now - s.createdMs < 4000L && s.expiresMs < exp) {
-                                s.expiresMs = exp
-                            }
-                        }
-                        strokes.add(
-                            StrokeEntry(
-                                path = p,
-                                colorInt = parseNamedColor(cmd.color),
-                                strokeWidthPx = cmd.width * density,
-                                isHighlighter = cmd.verb == "marker",
-                                createdMs = now,
-                                expiresMs = exp,
-                            )
-                        )
+            val scale = max(physW, physH).toFloat() / max(frameW, frameH).coerceAtLeast(1)
+            fun physical(x: Float, y: Float) = CoordinateMapper.toPhysical(x, y, frameW, frameH, physW, physH)
+            try {
+                when (cmd.verb) {
+                    "clear" -> clear()
+                    "caption" -> {
+                        captionText = cmd.text
+                        captionExpiresMs = SystemClock.uptimeMillis() + cmd.ttlMs
                     }
+                    "label" -> addLabel(cmd, physical(cmd.x, cmd.y), scale)
+                    "pen", "marker" -> addStroke(cmd, cmd.points.map { (x, y) -> physical(x, y) }, scale)
                 }
+            } catch (e: Exception) { // a drawing that fails must not take the whole assistant down
+                Log.w(TAG, "Cannot draw ${cmd.verb}", e)
             }
-            postInvalidateOnAnimation()
+            invalidate()
         }
+    }
+
+    /** Leaves what the user wanted to stay. */
+    fun clearTemporary() {
+        post {
+            drawings.removeAll { !it.pinned }
+            labels.removeAll { it.expiresMs != Long.MAX_VALUE }
+            captionText = ""
+            invalidate()
+        }
+    }
+
+    private fun clear() {
+        drawings.clear()
+        labels.clear()
+        captionText = ""
+    }
+
+    private fun addStroke(cmd: ActionCommand, points: List<Pair<Float, Float>>, scale: Float) {
+        if (points.size < 2 || width <= 0 || height <= 0) return
+        val now = SystemClock.uptimeMillis()
+        val pinned = cmd.ttlMs == 0L
+        val lasting = cmd.ttlMs > 20_000L
+        val alike = drawings.lastOrNull { it.pinned == pinned && it.sheet.width == width && it.sheet.height == height }
+        // A picture stays whole, however long it took to paint. Each one takes as much memory as the screen, so only a few exist.
+        val drawing = alike?.takeIf { now - it.lastStrokeMs < 4000L || lasting && it.lasting || drawings.size >= 4 }
+            ?: Drawing(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888), pinned).also { drawings.add(it) }
+        drawing.lastStrokeMs = now
+        drawing.lasting = drawing.lasting || lasting
+        drawing.expiresMs = if (pinned) Long.MAX_VALUE else max(drawing.expiresMs, now + cmd.ttlMs)
+        fun color(name: String?) = name?.let(ActionParser::hexColor)?.let(Color::parseColor)
+        drawInk(
+            drawing.canvas, points,
+            toolName = cmd.style["tool"] ?: cmd.verb,
+            color = color(cmd.color) ?: DEFAULT_INK,
+            width = cmd.width * scale,
+            fill = color(cmd.style["fill"]),
+            gradient = color(cmd.style["gradient"]),
+            opacity = cmd.style["opacity"]?.toFloat() ?: 1f,
+            density = density,
+        )
+    }
+
+    private fun addLabel(cmd: ActionCommand, at: Pair<Float, Float>, scale: Float) {
+        val now = SystemClock.uptimeMillis()
+        val style = cmd.style
+        fun color(name: String?) = name?.let(ActionParser::hexColor)?.let(Color::parseColor)
+        fun dark(c: Int) = ColorUtils.calculateLuminance(c) < .2
+        val ownPlate = color(style["bg"])
+        val ink = color(cmd.color) ?: if (ownPlate != null && !dark(ownPlate)) DARK else LIGHT
+        val contrast = if (dark(ink)) LIGHT else DARK
+        val plate = if (style["bg"] == "off") null else ownPlate ?: contrast
+        fun effect(key: String) = if (style[key] == "on") contrast else color(style[key])
+        val outline = effect("outline")
+        val glow = effect("glow")
+        // Bare letters must stay readable on any background.
+        val shadow = if (style["shadow"] == null && plate == null && outline == null && glow == null) contrast else effect("shadow")
+        val (image, pad) = renderLabel(
+            cmd.text, style["size"]?.toFloat()?.times(scale) ?: (16f * density), width, height,
+            style["wrap"]?.toFloat()?.times(scale), (style["spacing"]?.toFloat() ?: 0f) * scale,
+            LabelLook(ink, plate, color(style["gradient"]), outline, shadow, glow, style),
+        )
+        val w = (image.width - 2 * pad).toFloat()
+        val h = (image.height - 2 * pad).toFloat()
+        val anchor = style["anchor"]?.takeIf { it != "center" } ?: if (style["anchor"] == null) "nw" else ""
+        val left = at.first - w * if ('w' in anchor) 0f else if ('e' in anchor) 1f else .5f
+        val top = at.second - h * if ('n' in anchor) 0f else if ('s' in anchor) 1f else .5f
+        val wanted = Box(left, top, left + w, top + h)
+        val pinned = cmd.ttlMs == 0L
+        // A label repeated on the spot, or a new one at the same point (a countdown), replaces the old one.
+        // Passing text does not replace text the user asked to keep.
+        labels.removeAll {
+            it.at == cmd.x to cmd.y && (pinned || it.expiresMs != Long.MAX_VALUE) || it.text == cmd.text && it.box.overlaps(wanted)
+        }
+        val box = placeLabel(left, top, w, h, width.toFloat(), height.toFloat(), listOfNotNull(barBox()) + labels.map { it.box })
+        labels.add(
+            Label(
+                cmd.text, cmd.x to cmd.y, image, box.left - pad, box.top - pad, box, style["opacity"]?.toFloat() ?: 1f,
+                if (ValueAnimator.areAnimatorsEnabled()) style["anim"] ?: "fade" else "none",
+                now, if (pinned) Long.MAX_VALUE else now + cmd.ttlMs,
+            )
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val now = SystemClock.uptimeMillis()
-        var needsNextFrame = false
-        val fadeMs = 1500f
+        var next = Long.MAX_VALUE // when something on screen changes again
+        fun fade(expiresMs: Long): Float {
+            next = min(next, max(now, expiresMs))
+            return if (now <= expiresMs) 1f else 1 - (now - expiresMs) / FADE_MS.toFloat()
+        }
+        drawings.removeAll { it.expiresMs != Long.MAX_VALUE && now >= it.expiresMs + FADE_MS }
+        labels.removeAll { it.expiresMs != Long.MAX_VALUE && now >= it.expiresMs + FADE_MS }
+        ripples.removeAll { now >= it.startMs + RIPPLE_MS }
 
-        val sIter = strokes.iterator()
-        while (sIter.hasNext()) {
-            val s = sIter.next()
-            val rem = s.expiresMs + fadeMs.toLong() - now
-            if (rem <= 0L) {
-                sIter.remove()
-                continue
-            }
-            needsNextFrame = true
-            val fadeFactor = if (now <= s.expiresMs) 1f else ((rem.toFloat()) / fadeMs).coerceIn(0f, 1f)
-            val baseAlpha = if (s.isHighlighter) 115 else 235
-            strokePaint.color = s.colorInt
-            strokePaint.alpha = (baseAlpha * fadeFactor).toInt().coerceIn(0, 255)
-            strokePaint.strokeWidth = if (s.isHighlighter) s.strokeWidthPx * 2.2f else s.strokeWidthPx
-            canvas.drawPath(s.path, strokePaint)
+        for (d in drawings) {
+            imagePaint.alpha = (255 * fade(d.expiresMs)).toInt()
+            canvas.drawBitmap(d.sheet, 0f, 0f, imagePaint)
         }
 
-        val lIter = labels.iterator()
-        while (lIter.hasNext()) {
-            val lb = lIter.next()
-            val rem = lb.expiresMs + fadeMs.toLong() - now
-            if (rem <= 0L) {
-                lIter.remove()
-                continue
-            }
-            needsNextFrame = true
-            val fadeFactor = if (now <= lb.expiresMs) 1f else (rem.toFloat() / fadeMs).coerceIn(0f, 1f)
-            val padH = 10f * density
-            val padV = 6f * density
-            val tw = textPaint.measureText(lb.text)
-            boxRect.set(lb.x, lb.y - 24f * density, lb.x + tw + padH * 2, lb.y + padV)
-            fillPaint.color = lb.colorInt
-            fillPaint.alpha = (220 * fadeFactor).toInt()
-            canvas.drawRoundRect(boxRect, 8f * density, 8f * density, fillPaint)
-            textPaint.alpha = (255 * fadeFactor).toInt()
-            canvas.drawText(lb.text, lb.x + padH, lb.y - 5f * density, textPaint)
+        for (lb in labels) {
+            val t = (now - lb.bornMs) / 1000f
+            val m = labelMotion(lb.anim, t)
+            if (t < .7f) next = now else if (lb.anim == "pulse") next = min(next, now + 33)
+            imagePaint.alpha = (255 * m.opacity * lb.opacity * fade(lb.expiresMs)).toInt().coerceIn(0, 255)
+            canvas.save()
+            canvas.translate(m.dx * lb.image.height, m.dy * lb.image.height)
+            canvas.scale(m.scale, m.scale, lb.left + lb.image.width / 2f, lb.top + lb.image.height / 2f)
+            canvas.drawBitmap(lb.image, lb.left, lb.top, imagePaint)
+            canvas.restore()
         }
 
+        if (captionText.isNotBlank() && now >= captionExpiresMs + FADE_MS) captionText = ""
         if (captionText.isNotBlank()) {
-            val rem = captionExpiresMs + 1000L - now
-            if (rem <= 0L) {
-                captionText = ""
-            } else {
-                needsNextFrame = true
-                val fade = if (now <= captionExpiresMs) 1f else (rem / 1000f).coerceIn(0f, 1f)
-                val tw = textPaint.measureText(captionText).coerceAtMost(width * 0.84f)
-                val cx = width / 2f
-                val by = height * 0.16f
-                boxRect.set(cx - tw / 2f - 16f * density, by - 26f * density, cx + tw / 2f + 16f * density, by + 10f * density)
-                fillPaint.color = Color.parseColor("#CC0F172A")
-                fillPaint.alpha = (225 * fade).toInt()
-                canvas.drawRoundRect(boxRect, 14f * density, 14f * density, fillPaint)
-                textPaint.alpha = (255 * fade).toInt()
-                canvas.drawText(captionText, boxRect.left + 16f * density, by - 3f * density, textPaint)
-            }
+            val fade = fade(captionExpiresMs)
+            val tw = textPaint.measureText(captionText).coerceAtMost(width * 0.84f)
+            val cx = width / 2f
+            val by = height * 0.16f
+            boxRect.set(cx - tw / 2f - 16f * density, by - 26f * density, cx + tw / 2f + 16f * density, by + 10f * density)
+            fillPaint.color = Color.parseColor("#0F172A")
+            fillPaint.alpha = (225 * fade).toInt()
+            canvas.drawRoundRect(boxRect, 14f * density, 14f * density, fillPaint)
+            textPaint.alpha = (255 * fade).toInt()
+            canvas.drawText(captionText, boxRect.left + 16f * density, by - 3f * density, textPaint)
         }
 
-        val rIter = ripples.iterator()
-        while (rIter.hasNext()) {
-            val rp = rIter.next()
-            val elapsed = now - rp.startMs
-            if (elapsed >= rp.durationMs) {
-                rIter.remove()
-                continue
-            }
-            needsNextFrame = true
-            val p = (elapsed.toFloat() / rp.durationMs).coerceIn(0f, 1f)
-            val radius = (10f + 28f * p) * density
-            strokePaint.color = Color.parseColor("#FF5A5F")
+        for (rp in ripples) {
+            next = now
+            val p = (now - rp.startMs) / RIPPLE_MS.toFloat()
             strokePaint.alpha = ((1f - p) * 230).toInt()
-            strokePaint.strokeWidth = 3f * density
-            canvas.drawCircle(rp.x, rp.y, radius, strokePaint)
+            canvas.drawCircle(rp.x, rp.y, (10f + 28f * p) * density, strokePaint)
         }
 
-        if (needsNextFrame) {
-            postInvalidateOnAnimation()
-        }
+        // What stays on screen for good must not redraw it for good.
+        if (next <= now) postInvalidateOnAnimation() else if (next < Long.MAX_VALUE) postInvalidateDelayed(next - now)
     }
 
-    companion object {
-        fun parseNamedColor(name: String): Int {
-            val n = name.trim().lowercase()
-            if (n.startsWith("#")) {
-                return try {
-                    Color.parseColor(n)
-                } catch (_: Exception) {
-                    Color.parseColor("#FF6B6B")
-                }
-            }
-            return when (n) {
-                "coral", "red", "crimson" -> Color.parseColor("#FF6B6B")
-                "amber", "yellow", "gold", "orange" -> Color.parseColor("#F59E0B")
-                "sky", "blue", "cyan" -> Color.parseColor("#38BDF8")
-                "emerald", "green", "mint" -> Color.parseColor("#10B981")
-                "violet", "purple", "pink" -> Color.parseColor("#A855F7")
-                "white" -> Color.WHITE
-                else -> Color.parseColor("#FF6B6B")
-            }
-        }
+    private companion object {
+        const val TAG = "InkOverlayView"
+        const val FADE_MS = 1000L
+        const val RIPPLE_MS = 520L
+        val DARK = Color.parseColor("#111824")
+        val LIGHT = Color.parseColor("#F8FAFC")
+        val DEFAULT_INK = Color.parseColor("#FF685C")
     }
 }

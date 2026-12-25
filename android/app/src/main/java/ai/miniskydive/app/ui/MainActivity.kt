@@ -1,7 +1,6 @@
 package ai.miniskydive.app.ui
 
 import ai.miniskydive.app.R
-import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.service.FloatingCompanionService
 import ai.miniskydive.app.service.MiniSkydiveAccessibilityService
@@ -23,18 +22,19 @@ import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var prefs: AppPreferences
+    private lateinit var form: SettingsForm
+    private val scope = MainScope()
 
     private lateinit var accStatusLabel: TextView
     private lateinit var overlayStatusLabel: TextView
@@ -42,28 +42,22 @@ class MainActivity : AppCompatActivity() {
     private var restrictedTipView: View? = null
     private var headerStopBtn: TextView? = null
 
-    private lateinit var llmUrlField: EditText
-    private lateinit var llmModelField: EditText
-    private lateinit var llmKeyField: EditText
-
-    private lateinit var asrLocalRadio: RadioButton
-    private lateinit var asrRemoteRadio: RadioButton
-    private lateinit var remoteAsrBox: LinearLayout
-    private lateinit var asrUrlField: EditText
-    private lateinit var asrModelField: EditText
-    private lateinit var asrKeyField: EditText
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = AppPreferences(this)
+        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService) { launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE) }
         window.statusBarColor = Color.parseColor("#0B0F19")
         setContentView(buildRootLayout())
-        populateFromPrefs(prefs.load())
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
+        form.refreshVoice() // it may have been enrolled meanwhile
     }
 
     private fun buildRootLayout(): View {
@@ -159,59 +153,12 @@ class MainActivity : AppCompatActivity() {
         )
         root.addView(permCard, cardParams())
 
-        // 2. Vision LLM Config Card
-        val llmCard = sectionCard(getString(R.string.section_model))
-        llmUrlField = inputBox("https://api.example.com/v1")
-        llmModelField = inputBox(getString(R.string.model_hint))
-        llmKeyField = inputBox("sk-...", secret = true)
+        // 2. Settings
+        form.addTo(root)
 
-        llmCard.addView(labeledInputRow("Base URL", llmUrlField))
-        llmCard.addView(labeledInputRow("Model", llmModelField))
-        llmCard.addView(labeledInputRow("API Key", llmKeyField))
-        root.addView(llmCard, cardParams())
-
-        // 3. Speech Recognition Card
-        val asrCard = sectionCard(getString(R.string.section_asr))
-        val radioGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-        }
-        asrLocalRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = getString(R.string.asr_local)
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-        }
-        asrRemoteRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = getString(R.string.asr_remote)
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-        }
-        radioGroup.addView(asrLocalRadio)
-        radioGroup.addView(asrRemoteRadio)
-        asrCard.addView(radioGroup)
-
-        remoteAsrBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(8), 0, 0)
-        }
-        asrUrlField = inputBox("https://api.siliconflow.cn/v1/audio/transcriptions")
-        asrModelField = inputBox("FunAudioLLM/SenseVoiceSmall")
-        asrKeyField = inputBox(getString(R.string.asr_key_hint), secret = true)
-        remoteAsrBox.addView(labeledInputRow("ASR URL", asrUrlField))
-        remoteAsrBox.addView(labeledInputRow("ASR Model", asrModelField))
-        remoteAsrBox.addView(labeledInputRow("ASR Key", asrKeyField))
-        asrCard.addView(remoteAsrBox)
-
-        radioGroup.setOnCheckedChangeListener { _, checkedId ->
-            remoteAsrBox.visibility = if (checkedId == asrRemoteRadio.id) View.VISIBLE else View.GONE
-        }
-        root.addView(asrCard, cardParams())
-
-        // 4. Launch / Stop Buttons
+        // 3. Launch / Stop Buttons
         val launchBtn = primaryButton(getString(R.string.save_and_start), "#4F46E5", "#06B6D4") {
-            saveAndLaunchCompanion()
+            if (form.save()) launchCompanion()
         }
         val stopBtn = primaryButton(getString(R.string.stop_running), "#1E293B", "#475569") {
             stopCompanionService()
@@ -227,36 +174,11 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
-    private fun populateFromPrefs(s: AgentSettings) {
-        llmUrlField.setText(s.llmBaseUrl)
-        llmModelField.setText(s.llmModel)
-        llmKeyField.setText(s.llmApiKey)
-        asrUrlField.setText(s.asrEndpoint)
-        asrModelField.setText(s.asrModel)
-        asrKeyField.setText(s.asrApiKey)
-        if (s.asrMode == "remote") {
-            asrRemoteRadio.isChecked = true
-            remoteAsrBox.visibility = View.VISIBLE
-        } else {
-            asrLocalRadio.isChecked = true
-            remoteAsrBox.visibility = View.GONE
-        }
+    private fun reloadRunningService() {
+        if (FloatingCompanionService.isRunningService) startService(Intent(this, FloatingCompanionService::class.java))
     }
 
-    private fun collectSettings(): AgentSettings = AgentSettings(
-        llmBaseUrl = AppPreferences.sanitizeAsciiField(llmUrlField.text?.toString().orEmpty()),
-        llmModel = AppPreferences.sanitizeAsciiField(llmModelField.text?.toString().orEmpty()),
-        llmApiKey = AppPreferences.sanitizeAsciiField(llmKeyField.text?.toString().orEmpty()),
-        asrMode = if (asrRemoteRadio.isChecked) "remote" else "local",
-        asrEndpoint = AppPreferences.sanitizeAsciiField(asrUrlField.text?.toString().orEmpty()),
-        asrModel = AppPreferences.sanitizeAsciiField(asrModelField.text?.toString().orEmpty()),
-        asrApiKey = AppPreferences.sanitizeAsciiField(asrKeyField.text?.toString().orEmpty()),
-    )
-
-    private fun saveAndLaunchCompanion() {
-        val settings = collectSettings()
-        prefs.save(settings)
-
+    private fun launchCompanion(action: String? = null) {
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_need_overlay), Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -268,10 +190,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val svcIntent = Intent(this, FloatingCompanionService::class.java)
+        val svcIntent = Intent(this, FloatingCompanionService::class.java).setAction(action)
         ContextCompat.startForegroundService(this, svcIntent)
         headerStopBtn?.visibility = View.VISIBLE
-        Toast.makeText(this, getString(R.string.toast_started), Toast.LENGTH_LONG).show()
+        if (action == null) Toast.makeText(this, getString(R.string.toast_started), Toast.LENGTH_LONG).show()
     }
 
     private fun stopCompanionService() {
@@ -312,7 +234,7 @@ class MainActivity : AppCompatActivity() {
         tv.background = cardDrawable(if (granted) "#1A10B981" else "#1AF59E0B", if (granted) "#10B981" else "#F59E0B", 12f)
     }
 
-    private fun sectionCard(header: String): LinearLayout =
+    internal fun sectionCard(header: String): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(15), dp(14), dp(15), dp(14))
@@ -368,22 +290,25 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun labeledInputRow(label: String, field: EditText): View {
+    internal fun labeledInputRow(label: String, field: EditText): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(8))
         }
-        wrap.addView(TextView(this).apply {
-            text = label
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, 0, 0, dp(4))
-        })
+        wrap.addView(fieldLabel(label))
         wrap.addView(field, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         return wrap
     }
 
-    private fun inputBox(hintText: String, secret: Boolean = false): EditText =
+    internal fun fieldLabel(label: String): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, 0, 0, dp(4))
+        }
+
+    internal fun inputBox(hintText: String, secret: Boolean = false): EditText =
         EditText(this).apply {
             hint = hintText
             setHintTextColor(Color.parseColor("#64748B"))
@@ -405,7 +330,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
 
-    private fun actionChip(textStr: String, onClick: () -> Unit): TextView =
+    internal fun actionChip(textStr: String, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = textStr
             setTextColor(Color.parseColor("#FCD34D"))
@@ -432,7 +357,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
-    private fun cardParams(): LinearLayout.LayoutParams =
+    internal fun cardParams(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14)
         }
@@ -445,6 +370,6 @@ class MainActivity : AppCompatActivity() {
             setStroke((1.1f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
         }
 
-    private fun dp(v: Int): Int =
+    internal fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 }

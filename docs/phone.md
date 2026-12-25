@@ -1,6 +1,6 @@
 # MiniSkydive Phone Control (Android Standalone `.apk` & ADB)
 
-MiniSkydive supports two ways to control an Android phone with real-time voice, screen annotations, and instant barge-in:
+MiniSkydive supports two ways to control an Android phone with real-time voice and screen annotations. Say "stop" at any time to end a task:
 
 ## Option 1 · Standalone Android App (`.apk`, No Computer or ADB Needed)
 
@@ -9,7 +9,8 @@ MiniSkydive supports two ways to control an Android phone with real-time voice, 
    - **Accessibility Service** (*MiniSkydive 实时语音控屏*) — on Android 13+, if the switch is grayed out, tap **Allow Restricted Settings** in *App Info → ⋮* first;
    - **Display Over Other Apps** (Floating Capsule & Screen Ink);
    - **Microphone** (built-in offline `SenseVoice-Small int8` + `Silero VAD` are pre-bundled inside the APK — **zero ASR key or model download required**).
-3. Paste your OpenAI-compatible **Vision LLM** Base URL, Model ID, and API Key (one-tap **Paste** button next to every field), then tap **Save & Launch Floating Capsule**.
+3. Pick your AI provider (OpenAI, Gemini, Claude, OpenRouter, a server on your PC, …), enter the API key, choose a **vision model** from the list, and tap **Test connection**. Then tap **Save & Launch Floating Capsule**.
+4. Say **"hey sky"** (or "헤이 스카이") and your command. The capsule shows only its state; tap it to open it, tap elsewhere to fold it. In the settings you can choose other wake words, turn the wake word off, or enroll your voice so that only you are heard. Enrolling downloads a voice model of about 27 MB once.
 
 ---
 
@@ -24,7 +25,14 @@ MiniSkydive supports two ways to control an Android phone with real-time voice, 
 
 ## Features
 
+Of the standalone app:
+
+- **AI Profiles**: Save several AIs and use one to act and another to plan. **Deep mode** lets the planning model decide every move, for games and other hard tasks. API keys are encrypted with the Android Keystore, and a key is only ever sent to the server it was saved for.
+- **Hands-Free Without Mishaps**: Wake word, automatic standby before sound plays, and a running task that carries on while people talk nearby.
+- **Learns What Worked**: Keeps the steps of finished tasks as short notes on the phone, without typed text, and uses them for similar requests.
+- **Shared Settings File**: Export the settings here and import them in the Windows app, or the other way around. API keys are included only if you ask for it.
+
 - **100% Bundled Offline Speech Engine**: Pre-packaged `SenseVoice-Small int8` + `Silero VAD` inside the `.apk` — works offline on all Android ROMs without Google Play Services or first-launch HuggingFace downloads.
 - **Automatic Orientation Sync**: Tracks portrait (`1080×2400`) and landscape (`2400×1080`) rotation automatically with subpixel touch mapping.
-- **Natural Touch Gestures & Screen Ink**: Tap, double-tap, long-press, drag, natural edge-safe touch scrolling, and floating screen annotations (`pen`, `marker`, `circle`, `ellipse`, `label`, `caption`).
+- **Natural Touch Gestures & Screen Ink**: Tap, double-tap, long-press, drag, natural edge-safe touch scrolling, and floating screen annotations: art tools from pencil to watercolor, filled shapes, and styled, animated labels that can stay until you clear them.
 - **Chinese / Unicode Input & Direct App Launch**: Native Accessibility `ACTION_SET_TEXT` / clipboard input plus built-in package aliases for 30+ popular apps (`WeChat`, `Alipay`, `Meituan`, `Taobao`, `JD`, `Xiaohongshu`, `Douyin`, `Bilibili`, `Chrome`, `Settings`, etc.).

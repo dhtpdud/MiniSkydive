@@ -1,0 +1,432 @@
+package ai.miniskydive.app.ui
+
+import ai.miniskydive.app.R
+import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AppPreferences
+import ai.miniskydive.app.brain.EFFORTS
+import ai.miniskydive.app.brain.LlmProfile
+import ai.miniskydive.app.brain.OpenAICompatibleClient
+import ai.miniskydive.app.brain.PRESETS
+import ai.miniskydive.app.brain.Preset
+import ai.miniskydive.app.brain.SettingsFile
+import ai.miniskydive.app.brain.SpeakerVerifier
+import ai.miniskydive.app.brain.urlOrigin
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONException
+import java.io.IOException
+
+/** The cards with the settings. Everything changes only `draft` until the user saves. Create it in `onCreate`. */
+class SettingsForm(
+    private val ui: MainActivity,
+    private val scope: CoroutineScope,
+    private val prefs: AppPreferences,
+    private val onSaved: () -> Unit,
+    private val onEnroll: () -> Unit,
+) {
+    private var draft = prefs.load()
+    private var editedId = draft.actingProfile.id
+    private val edited get() = draft.profiles.firstOrNull { it.id == editedId } ?: draft.actingProfile
+
+    private val showers = mutableListOf<() -> Unit>()
+    private var voiceShower: () -> Unit = {}
+    private val readers = mutableListOf<() -> Unit>()
+    private val client = OpenAICompatibleClient()
+    private val speaker = SpeakerVerifier(ui.noBackupFilesDir)
+
+    private var exportWithKeys = false
+    private val exportTo = ui.registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(::export) }
+    private val importFrom = ui.registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::import) }
+
+    fun addTo(root: LinearLayout) {
+        listOf(profileCard(), rolesCard(), speechCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
+        show()
+    }
+
+    /** What is on the screen, saved. False when something is missing; the user has then been told. */
+    fun save(): Boolean {
+        read()
+        for (p in draft.profiles) {
+            val missing = if (urlOrigin(p.url).isEmpty()) R.string.need_url else if (p.model.isBlank()) R.string.need_model else continue
+            change { editedId = p.id }
+            toast(ui.getString(missing, p.name))
+            return false
+        }
+        if (draft.wakeEnabled && draft.wakeWords.isEmpty()) {
+            toast(ui.getString(R.string.need_wake_word))
+            return false
+        }
+        if (!prefs.save(draft)) toast(ui.getString(R.string.keys_not_saved))
+        show()
+        onSaved()
+        return true
+    }
+
+    fun show() = showers.forEach { it() }
+
+    fun refreshVoice() = voiceShower()
+
+    private fun read() = readers.forEach { it() }
+
+    private fun change(action: () -> Unit) {
+        read()
+        action()
+        show()
+    }
+
+    private fun edit(profile: LlmProfile) {
+        draft = draft.copy(profiles = draft.profiles.map { if (it.id == profile.id) profile else it })
+    }
+
+    private fun toast(text: String) = Toast.makeText(ui, text, Toast.LENGTH_LONG).show()
+
+    // MARK: - Cards
+
+    private fun profileCard() = ui.sectionCard(ui.getString(R.string.section_model)).apply {
+        addView(choice(R.string.lbl_profile, { draft.profiles.map { it.name } }, { draft.profiles.indexOf(edited) }) { editedId = draft.profiles[it].id })
+        val add = ui.actionChip(ui.getString(R.string.btn_add_profile)) { pickPreset(::addProfile) }
+        val duplicate = ui.actionChip(ui.getString(R.string.btn_duplicate)) {
+            change {
+                val copy = edited.copy(id = LlmProfile(name = "", url = "", model = "").id, name = draft.freeName(edited.name))
+                draft = draft.copy(profiles = draft.profiles + copy).withKey(copy, draft.keyOf(edited))
+                editedId = copy.id
+            }
+        }
+        val delete = ui.actionChip(ui.getString(R.string.btn_delete)) {
+            change { draft = draft.without(edited).also { editedId = it.actingProfile.id } }
+        }
+        showers += { delete.visibility = if (draft.profiles.size > 1) View.VISIBLE else View.GONE }
+        addView(rowOf(add, duplicate, delete))
+        addView(text(R.string.lbl_profile_name, { "" }, { edited.name }) {
+            edit(edited.copy(name = draft.freeName(it.trim().ifEmpty { SettingsFile.defaultName(edited.url) }, exceptId = edited.id)))
+        })
+        val names = PRESETS.map { it.label } + ui.getString(R.string.preset_custom)
+        addView(choice(R.string.lbl_preset, { names }, { PRESETS.indexOfFirst { it.url == edited.url }.takeIf { it >= 0 } ?: PRESETS.size }) { i ->
+            PRESETS.getOrNull(i)?.let { preset ->
+                val named = names.any { edited.name.startsWith(it) } // not a name of the user's own
+                val name = if (named) draft.freeName(preset.label, exceptId = edited.id) else edited.name
+                edit(edited.copy(name = name, url = preset.url, model = preset.model, dialect = preset.dialect))
+            }
+        })
+        addView(text(R.string.lbl_llm_url, { "https://api.example.com/v1" }, { edited.url }) { edit(edited.copy(url = AppPreferences.sanitizeAsciiField(it))) })
+        addView(text(R.string.lbl_llm_model, { ui.getString(R.string.model_hint) }, { edited.model }) { edit(edited.copy(model = AppPreferences.sanitizeAsciiField(it))) })
+        addView(key(R.string.lbl_llm_key, R.string.ph_key, { draft.keyOf(edited) }, { edited.url }, { edited.id }) { draft = draft.withKey(edited, it) })
+        val status = note { "" }
+        val models = ui.actionChip(ui.getString(R.string.btn_models)) { probe(status, R.string.probing_models, ::pickModel) }
+        val test = ui.actionChip(ui.getString(R.string.btn_test)) { probe(status, R.string.probing_test, ::test) }
+        fun keyPage() = PRESETS.firstOrNull { it.keyUrl.isNotEmpty() && urlOrigin(it.url) == urlOrigin(edited.url) }?.keyUrl
+        val getKey = ui.actionChip(ui.getString(R.string.btn_get_key)) {
+            try {
+                keyPage()?.let { ui.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
+            } catch (e: ActivityNotFoundException) { // no browser
+                toast(e.message.orEmpty())
+            }
+        }
+        showers += { getKey.visibility = if (keyPage() == null) View.GONE else View.VISIBLE }
+        addView(rowOf(models, test, getKey))
+        addView(status)
+        val efforts = listOf(R.string.effort_none, R.string.effort_low, R.string.effort_medium, R.string.effort_high).map(ui::getString)
+        addView(choice(R.string.lbl_effort, { efforts }, { EFFORTS.indexOf(edited.effort) }) { edit(edited.copy(effort = EFFORTS[it])) })
+        addView(switch(R.string.lbl_web_search, { edited.webSearch }) { edit(edited.copy(webSearch = it)) }.also {
+            showers += { it.visibility = if (draft.config(edited).isClaude) View.VISIBLE else View.GONE }
+        })
+        addView(text(R.string.lbl_instructions, { ui.getString(R.string.ph_instructions) }, { edited.instructions }, lines = 4) { edit(edited.copy(instructions = it.trim())) })
+    }
+
+    private fun rolesCard() = ui.sectionCard(ui.getString(R.string.section_roles)).apply {
+        addView(choice(R.string.lbl_acting, { draft.profiles.map { it.name } }, { draft.profiles.indexOf(draft.actingProfile) }) {
+            val same = draft.planningProfile == draft.actingProfile
+            draft = draft.copy(actingId = draft.profiles[it].id, planningId = if (same) "" else draft.planningId)
+        })
+        addView(choice(
+            R.string.lbl_planning,
+            { listOf(ui.getString(R.string.opt_same_as_acting)) + draft.profiles.map { it.name } },
+            { if (draft.planningProfile == draft.actingProfile) 0 else draft.profiles.indexOf(draft.planningProfile) + 1 },
+        ) { draft = draft.copy(planningId = if (it == 0) "" else draft.profiles[it - 1].id) })
+        val modes = listOf(R.string.agent_mode_normal, R.string.agent_mode_deep).map(ui::getString)
+        addView(choice(R.string.lbl_agent_mode, { modes }, { if (draft.deepMode) 1 else 0 }) { draft = draft.copy(deepMode = it == 1) })
+        addView(note { ui.getString(if (draft.deepMode) R.string.desc_agent_mode_deep else R.string.desc_agent_mode_normal) })
+        addView(text(R.string.lbl_common_instructions, { ui.getString(R.string.ph_common_instructions) }, { draft.commonInstructions }, lines = 4) {
+            draft = draft.copy(commonInstructions = it.trim())
+        })
+    }
+
+    private fun speechCard() = ui.sectionCard(ui.getString(R.string.section_asr)).apply {
+        val engines = listOf(R.string.asr_local, R.string.asr_remote).map(ui::getString)
+        addView(choice(R.string.lbl_asr_engine, { engines }, { if (draft.asrMode == "remote") 1 else 0 }) {
+            draft = draft.copy(asrMode = if (it == 1) "remote" else "local")
+        })
+        addView(group({ draft.asrMode == "remote" }) {
+            addView(text(R.string.lbl_asr_endpoint, { "https://api.siliconflow.cn/v1/audio/transcriptions" }, { draft.asrEndpoint }) {
+                draft = draft.copy(asrEndpoint = AppPreferences.sanitizeAsciiField(it))
+            })
+            addView(text(R.string.lbl_asr_model, { "FunAudioLLM/SenseVoiceSmall" }, { draft.asrModel }) {
+                draft = draft.copy(asrModel = AppPreferences.sanitizeAsciiField(it))
+            })
+            addView(key(R.string.lbl_asr_key, R.string.asr_key_hint, { draft.asrKey() }, { draft.asrEndpoint }, { "asr" }) { draft = draft.withAsrKey(it) })
+        })
+
+        addView(switch(R.string.lbl_wake, { draft.wakeEnabled }) { draft = draft.copy(wakeEnabled = it) })
+        addView(note { ui.getString(if (draft.wakeEnabled) R.string.desc_wake_on else R.string.desc_wake_off) })
+        addView(group({ draft.wakeEnabled }) {
+            addView(text(R.string.lbl_wake_words, { "" }, { draft.wakeWords.joinToString(", ") }, lines = 2) {
+                draft = draft.copy(wakeWords = AgentSettings.parseWakeWords(it))
+            })
+            addView(number(R.string.lbl_wake_idle, R.string.opt_seconds, listOf(10, 30, 60, 180), { draft.idleTimeoutS.toInt() }) {
+                draft = draft.copy(idleTimeoutS = it.toDouble())
+            })
+            addView(switch(R.string.lbl_wake_standby, { draft.autoStandby }) { draft = draft.copy(autoStandby = it) })
+            addView(note { ui.getString(R.string.desc_wake_standby) })
+        })
+
+        addView(ui.fieldLabel(ui.getString(R.string.lbl_my_voice)))
+        addView(note { ui.getString(R.string.desc_my_voice) })
+        val enroll = ui.actionChip(ui.getString(R.string.btn_enroll)) { onEnroll() }
+        val forget = ui.actionChip(ui.getString(R.string.btn_delete)) {
+            speaker.delete()
+            toast(ui.getString(R.string.enroll_deleted))
+            show()
+        }
+        voiceShower = {
+            enroll.text = ui.getString(if (speaker.enrolled) R.string.btn_enroll_again else R.string.btn_enroll)
+            forget.visibility = if (speaker.enrolled) View.VISIBLE else View.GONE
+        }
+        showers += voiceShower
+        addView(rowOf(enroll, forget))
+    }
+
+    private fun memoryCard() = ui.sectionCard(ui.getString(R.string.section_memory)).apply {
+        addView(note { ui.getString(R.string.desc_routes) })
+        addView(number(R.string.lbl_route_min_actions, R.string.opt_times, listOf(1, 2, 3, 5), { draft.routeMinActions }) { draft = draft.copy(routeMinActions = it) })
+        addView(number(R.string.lbl_route_max_mb, R.string.opt_mb, listOf(1, 5, 10, 20), { draft.routeMaxMb }) { draft = draft.copy(routeMaxMb = it) })
+        addView(switch(R.string.sw_keep_requests, { draft.keepRequests }) { draft = draft.copy(keepRequests = it) })
+        addView(note { ui.getString(R.string.desc_keep_requests) })
+    }
+
+    private fun fileCard() = ui.sectionCard(ui.getString(R.string.section_file)).apply {
+        addView(note { ui.getString(R.string.desc_file) })
+        val export = ui.actionChip(ui.getString(R.string.btn_export)) {
+            val withKeys = CheckBox(ui).apply { setText(R.string.chk_export_keys) }
+            AlertDialog.Builder(ui).setTitle(R.string.btn_export).setMessage(R.string.desc_export_keys).setView(withKeys)
+                .setPositiveButton(R.string.btn_export) { _, _ ->
+                    exportWithKeys = withKeys.isChecked
+                    exportTo.launch("MiniSkydive.json")
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
+        addView(rowOf(export, ui.actionChip(ui.getString(R.string.btn_import)) { importFrom.launch(arrayOf("*/*")) }))
+    }
+
+    // MARK: - Actions
+
+    private fun pickPreset(use: (Preset) -> Unit) {
+        val all = PRESETS + Preset(ui.getString(R.string.preset_custom), "")
+        AlertDialog.Builder(ui).setTitle(R.string.btn_add_profile)
+            .setItems(all.map { it.label }.toTypedArray()) { _, i -> use(all[i]) }.show()
+    }
+
+    private fun addProfile(preset: Preset) = change {
+        val added = LlmProfile(name = draft.freeName(preset.label), url = preset.url, model = preset.model, dialect = preset.dialect)
+        draft = draft.copy(profiles = draft.profiles + added)
+        editedId = added.id
+    }
+
+    /** Runs a request to the edited profile's server and shows what came of it below the buttons. */
+    private fun probe(status: TextView, busy: Int, ask: suspend () -> String) {
+        change {}
+        status.setText(busy)
+        status.visibility = View.VISIBLE
+        scope.launch {
+            val result = try {
+                ask()
+            } catch (e: IOException) {
+                e.message.orEmpty()
+            } catch (e: JSONException) { // not an AI server, but some web page
+                e.message.orEmpty().take(160)
+            } catch (e: IllegalArgumentException) { // an address that no request can be made for
+                ui.getString(R.string.need_url, edited.name)
+            }
+            status.text = result
+            status.visibility = if (result.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private suspend fun pickModel(): String {
+        val id = edited.id
+        val llm = draft.config(edited)
+        val models = withContext(Dispatchers.IO) { client.listModels(llm) }
+        if (models.isEmpty()) return ui.getString(R.string.models_none)
+        if (!ui.isFinishing) {
+            AlertDialog.Builder(ui).setTitle(R.string.lbl_llm_model).setItems(models.toTypedArray()) { _, i ->
+                change { draft.profiles.firstOrNull { it.id == id }?.let { edit(it.copy(model = models[i])) } }
+            }.show()
+        }
+        return ""
+    }
+
+    private suspend fun test(): String {
+        if (edited.model.isBlank()) return ui.getString(R.string.need_model, edited.name)
+        val llm = draft.config(edited)
+        val found = withContext(Dispatchers.IO) { client.checkConnection(llm) }
+        return if (found.vision) ui.getString(R.string.test_ok, found.ms / 1000.0) else ui.getString(R.string.test_no_vision)
+    }
+
+    private fun export(target: Uri) {
+        read()
+        try {
+            val out = ui.contentResolver.openOutputStream(target, "wt") ?: throw IOException("no access")
+            out.use { it.write(SettingsFile.write(draft, exportWithKeys).toString(2).toByteArray()) }
+            toast(ui.getString(R.string.export_done))
+        } catch (e: IOException) {
+            toast(ui.getString(R.string.export_failed, e.message))
+        }
+    }
+
+    private fun import(source: Uri) {
+        val (settings, skipped) = try {
+            val text = ui.contentResolver.openInputStream(source)?.reader()?.use { reader ->
+                val buffer = CharArray(MAX_FILE_CHARS)
+                var size = 0
+                while (size < buffer.size) {
+                    val n = reader.read(buffer, size, buffer.size - size)
+                    if (n < 0) break
+                    size += n
+                }
+                require(size < buffer.size) { "too large" }
+                String(buffer, 0, size)
+            } ?: throw IOException("no access")
+            SettingsFile.read(text, draft)
+        } catch (_: IOException) {
+            return toast(ui.getString(R.string.import_failed))
+        } catch (_: IllegalArgumentException) {
+            return toast(ui.getString(R.string.import_failed))
+        }
+        AlertDialog.Builder(ui).setMessage(R.string.import_confirm)
+            .setPositiveButton(R.string.btn_import) { _, _ ->
+                draft = settings
+                editedId = draft.actingProfile.id
+                show()
+                if (skipped > 0) toast(ui.getString(R.string.import_skipped, skipped))
+                if (save()) toast(ui.getString(R.string.settings_saved))
+            }
+            .setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    // MARK: - Rows
+
+    private fun text(label: Int, hint: () -> String, get: () -> String, lines: Int = 1, set: (String) -> Unit): View {
+        val field = ui.inputBox("")
+        if (lines > 1) {
+            field.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            field.setSingleLine(false)
+            field.maxLines = lines
+        } else if (label == R.string.lbl_profile_name) {
+            field.inputType = InputType.TYPE_CLASS_TEXT
+        }
+        bind(field, hint, get, set)
+        return ui.labeledInputRow(ui.getString(label), field)
+    }
+
+    private fun bind(field: EditText, hint: () -> String, get: () -> String, set: (String) -> Unit) {
+        readers += { set(field.text.toString()) }
+        showers += {
+            field.hint = hint()
+            if (field.text.toString() != get()) field.setText(get())
+        }
+    }
+
+    /** A saved key is never shown again. */
+    private fun key(label: Int, hint: Int, saved: () -> String, url: () -> String, owner: () -> String, set: (String) -> Unit): View {
+        val field = ui.inputBox("", secret = true)
+        var typedFor = ""
+        readers += { set(AppPreferences.sanitizeAsciiField(field.text.toString())) }
+        showers += {
+            field.hint = ui.getString(if (saved().isEmpty()) hint else R.string.ph_key_keep)
+            // It cannot be saved without a readable address, so it stays here until the user has corrected that.
+            if (typedFor != owner() || urlOrigin(url()).isNotEmpty()) field.setText("")
+            typedFor = owner()
+        }
+        return ui.labeledInputRow(ui.getString(label), field)
+    }
+
+    /** `selected` is -1 while the value is none of the options. */
+    private fun choice(label: Int, options: () -> List<String>, selected: () -> Int, shown: () -> String = { options()[selected()] }, pick: (Int) -> Unit): View {
+        val value = ui.actionChip("") {}
+        value.setOnClickListener {
+            read() // a name typed just now belongs in the list
+            AlertDialog.Builder(ui).setTitle(label).setSingleChoiceItems(options().toTypedArray(), selected()) { dialog, i ->
+                change { pick(i) }
+                dialog.dismiss()
+            }.show()
+        }
+        showers += {
+            value.text = ui.getString(R.string.choice_value, shown())
+            value.contentDescription = "${ui.getString(label)}: ${shown()}"
+        }
+        return labeled(label, value)
+    }
+
+    private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, set: (Int) -> Unit) =
+        choice(label, { options.map { ui.getString(format, it) } }, { options.indexOf(get()) }, { ui.getString(format, get()) }) { set(options[it]) }
+
+    private fun switch(label: Int, get: () -> Boolean, set: (Boolean) -> Unit): View {
+        val toggle = Switch(ui).apply { contentDescription = ui.getString(label) }
+        toggle.setOnCheckedChangeListener { _, on -> if (on != get()) change { set(on) } } // a click listener misses a drag
+        showers += { toggle.isChecked = get() }
+        return labeled(label, toggle)
+    }
+
+    private fun labeled(label: Int, value: View) = LinearLayout(ui).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, ui.dp(6), 0, ui.dp(6))
+        addView(ui.fieldLabel(ui.getString(label)), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addView(value)
+    }
+
+    private fun note(text: () -> String) = TextView(ui).apply {
+        setTextColor(Color.parseColor("#94A3B8"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setPadding(0, 0, 0, ui.dp(8))
+        showers += {
+            this.text = text()
+            visibility = if (text().isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun group(visible: () -> Boolean, build: LinearLayout.() -> Unit) = LinearLayout(ui).apply {
+        orientation = LinearLayout.VERTICAL
+        build()
+        showers += { visibility = if (visible()) View.VISIBLE else View.GONE }
+    }
+
+    private fun rowOf(vararg views: View) = LinearLayout(ui).apply {
+        setPadding(0, ui.dp(4), 0, ui.dp(8))
+        for (v in views) {
+            val size = LinearLayout.LayoutParams.WRAP_CONTENT
+            addView(v, LinearLayout.LayoutParams(size, size).apply { marginEnd = ui.dp(8) })
+        }
+    }
+
+    private companion object {
+        const val MAX_FILE_CHARS = 1_000_000
+    }
+}

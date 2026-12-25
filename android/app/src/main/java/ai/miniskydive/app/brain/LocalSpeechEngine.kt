@@ -8,6 +8,50 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import java.util.Locale
+
+/** `lead` = how many of the samples come before the speech itself. `ageS` = how many seconds ago the speech began. */
+class Utterance(val samples: FloatArray, val lead: Int, val ageS: Double)
+
+/**
+ * "ko" if the phone's language or region is Korean, else "" (detect).
+ *
+ * Detection is as accurate as a fixed language for English, Japanese and Chinese, but mishears short Korean;
+ * fixing "ko" for everyone would garble short English and Japanese instead.
+ */
+fun speechLanguage(locale: Locale = Locale.getDefault()): String = if (locale.language == "ko" || locale.country == "KR") "ko" else ""
+
+/**
+ * Remembers the last seconds of sound. Speech is noticed late, and without what came right before it a soft first
+ * consonant (the "h" of "hey") would be lost. Positions count the samples since [reset], as the detector does.
+ */
+class PreRoll(private val extra: Int = 4800, size: Int = 12 * 16000) {
+    private val ring = FloatArray(size)
+    private var previousEnd = 0L
+    var fed = 0L
+        private set
+
+    fun reset() {
+        fed = 0L
+        previousEnd = 0L
+    }
+
+    fun feed(samples: FloatArray) {
+        for (s in samples) ring[(fed++ % ring.size).toInt()] = s
+    }
+
+    private fun at(position: Long) = ring[(position % ring.size).toInt()]
+
+    /** The sound right before `speech`, but nothing that belongs to the speech before it. */
+    fun before(start: Long, speech: FloatArray): FloatArray {
+        val oldest = maxOf(fed - ring.size, 0L)
+        val from = maxOf(start - extra, previousEnd, oldest)
+        previousEnd = start + speech.size
+        // If the detector ever counts differently, no lead-in is better than a wrong one.
+        val known = start in oldest until fed && (0 until minOf(64L, speech.size.toLong(), fed - start)).all { at(start + it) == speech[it.toInt()] }
+        return if (known && from < start) FloatArray((start - from).toInt()) { at(from + it) } else FloatArray(0)
+    }
+}
 
 /**
  * Bundled zero-download offline speech detector & recognizer backed by pre-packaged APK assets:
@@ -25,6 +69,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
     private val initLock = Any()
     private val vadLock = Any()
     private val asrLock = Any()
+    private val preRoll = PreRoll()
 
     fun ensureInitialized() {
         if (vadInstance != null && recognizerInstance != null) return
@@ -52,7 +97,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
             if (recognizerInstance == null) {
                 val sv = OfflineSenseVoiceModelConfig().apply {
                     model = "models/sensevoice/model.int8.onnx"
-                    language = ""
+                    language = speechLanguage()
                     useInverseTextNormalization = true
                 }
                 val modelCfg = OfflineModelConfig().apply {
@@ -76,26 +121,30 @@ class LocalSpeechEngine(private val assets: AssetManager) {
         synchronized(vadLock) {
             vadInstance?.reset()
             vadInstance?.clear()
+            preRoll.reset()
         }
     }
 
     /**
      * Feed a 512-sample 16 kHz mono float window (`-1f..1f`) into local Silero VAD.
-     * Returns `(inSpeech, completedSegments)`.
+     * Returns `(inSpeech, completedUtterances)`.
      */
-    fun feedWindow(samples512: FloatArray): Pair<Boolean, List<FloatArray>> {
+    fun feedWindow(samples512: FloatArray): Pair<Boolean, List<Utterance>> {
         ensureInitialized()
         synchronized(vadLock) {
             val vad = vadInstance ?: return (false to emptyList())
+            preRoll.feed(samples512)
             vad.acceptWaveform(samples512)
             val speaking = vad.isSpeechDetected()
             if (vad.empty()) return (speaking to emptyList())
-            val done = mutableListOf<FloatArray>()
+            val done = mutableListOf<Utterance>()
             while (!vad.empty()) {
                 val seg = vad.front()
                 vad.pop()
                 if (seg.samples.size >= 1600) {
-                    done.add(seg.samples)
+                    val start = seg.start.toLong()
+                    val lead = preRoll.before(start, seg.samples)
+                    done.add(Utterance(lead + seg.samples, lead.size, (preRoll.fed - start).coerceAtLeast(0L) / 16000.0))
                 }
             }
             return (speaking to done)

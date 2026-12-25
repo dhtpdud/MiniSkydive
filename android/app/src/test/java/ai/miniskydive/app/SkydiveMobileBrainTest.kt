@@ -11,9 +11,11 @@ import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.LineActionParser
 import ai.miniskydive.app.brain.LlmTransport
 import ai.miniskydive.app.brain.OpenAICompatibleClient
-import ai.miniskydive.app.brain.ReflectionDecision
+import ai.miniskydive.app.brain.LlmConfig
+import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.isVoiceFiller
 import ai.miniskydive.app.service.VoiceInputController
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -34,6 +36,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class SkydiveMobileBrainTest {
+
+    private val oneModel = AgentSettings(
+        profiles = listOf(LlmProfile(name = "Local", url = "http://127.0.0.1:8000/v1", model = "vlm")),
+        wakeEnabled = false,
+    )
 
     @Test
     fun testStreamingLineActionParserAndInstantIntents() {
@@ -157,23 +164,13 @@ class SkydiveMobileBrainTest {
             OpenAICompatibleClient.formatHttpError(400, "{\"error\":{\"message\":\"Model not found\"}}")
         )
         assertEquals(
-            "https://api.example.com/v1/chat/completions",
-            OpenAICompatibleClient.resolveChatCompletionsUrl("https://api.example.com")
+            "https://api.example.com/v1",
+            OpenAICompatibleClient.apiBase("https://api.example.com")
         )
         assertEquals(
-            "https://api.openai.com/v1/chat/completions",
-            OpenAICompatibleClient.resolveChatCompletionsUrl("https://api.openai.com/v1/")
+            "https://api.openai.com/v1",
+            OpenAICompatibleClient.apiBase("https://api.openai.com/v1/chat/completions")
         )
-
-        for (claudeModel in listOf("claude-opus-5-6", "anthropic/Claude-Sonnet-5.6")) {
-            val claude = OpenAICompatibleClient.buildPayload(claudeModel, JSONArray(), stream = true, maxTokens = 512)
-            assertFalse(claude.has("temperature"))
-            assertEquals(8192, claude.getInt("max_tokens"))
-        }
-        val other = OpenAICompatibleClient.buildPayload("gpt-4o", JSONArray(), stream = false, maxTokens = 256)
-        assertEquals(0.1, other.getDouble("temperature"), 0.0)
-        assertEquals(256, other.getInt("max_tokens"))
-        assertFalse(other.getBoolean("stream"))
 
         val pcm = VoiceInputController.floatsToPcm16Le(floatArrayOf(0f, 0.5f, -0.5f, 1.0f))
         assertEquals(8, pcm.size)
@@ -226,8 +223,8 @@ class SkydiveMobileBrainTest {
 
             var aborted = false
             try {
-                client.streamFastAction(
-                    AgentSettings(llmBaseUrl = "http://127.0.0.1:$port/v1", llmModel = "test-vlm", llmApiKey = "test"),
+                client.streamAction(
+                    LlmConfig(url = "http://127.0.0.1:$port/v1", model = "test-vlm", key = "test", effort = "none"),
                     JSONArray()
                 ) { piece ->
                     chunks.add(piece)
@@ -277,7 +274,7 @@ class SkydiveMobileBrainTest {
                 spoken.add(text)
             }
 
-            override fun onStateChanged(state: BrainState, detail: String) {
+            override fun onStateChanged(state: BrainState) {
                 states.add(state)
             }
         }
@@ -285,8 +282,8 @@ class SkydiveMobileBrainTest {
         var fastTurn = 0
         var reflectTurn = 0
         val fakeTransport = object : LlmTransport {
-            override fun streamFastAction(
-                settings: AgentSettings,
+            override fun streamAction(
+                llm: LlmConfig,
                 messages: JSONArray,
                 onTokenChunk: (String) -> Unit,
             ): String {
@@ -305,22 +302,18 @@ class SkydiveMobileBrainTest {
                 return out
             }
 
-            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray): ReflectionDecision {
+            override fun reflect(llm: LlmConfig, messages: JSONArray): String {
                 reflectTurn++
-                return ReflectionDecision(
-                    taskCompleted = false,
-                    shouldContinue = true,
-                    nextActionPlan = "微信刚打开，还需点击顶部搜索框输入畅"
-                )
+                return """{"task_completed": false, "should_continue": true, "next_action_plan": "微信刚打开，还需点击顶部搜索框输入畅"}"""
             }
 
-            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int, language: String): String = ""
             override fun cancelActiveCall() {}
         }
 
         val brain = SkydiveMobileBrain(
             bridge = fakeBridge,
-            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            settingsProvider = { oneModel },
             transport = fakeTransport,
             scope = scope,
             ioDispatcher = dispatcher,
@@ -369,12 +362,12 @@ class SkydiveMobileBrainTest {
                 spoken.add(text)
             }
 
-            override fun onStateChanged(state: BrainState, detail: String) {}
+            override fun onStateChanged(state: BrainState) {}
         }
 
         val fakeTransport = object : LlmTransport {
-            override fun streamFastAction(
-                settings: AgentSettings,
+            override fun streamAction(
+                llm: LlmConfig,
                 messages: JSONArray,
                 onTokenChunk: (String) -> Unit,
             ): String {
@@ -383,16 +376,16 @@ class SkydiveMobileBrainTest {
                 return out
             }
 
-            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray): ReflectionDecision =
-                ReflectionDecision(true, false, "")
+            override fun reflect(llm: LlmConfig, messages: JSONArray): String =
+                """{"task_completed": true, "should_continue": false, "next_action_plan": ""}"""
 
-            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int, language: String): String = ""
             override fun cancelActiveCall() {}
         }
 
         val brain = SkydiveMobileBrain(
             bridge = fakeBridge,
-            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            settingsProvider = { oneModel },
             transport = fakeTransport,
             scope = scope,
             ioDispatcher = dispatcher,
@@ -405,19 +398,19 @@ class SkydiveMobileBrainTest {
 
     @Test
     fun testVoiceFillerEnergyAndStopExitPhrases() {
-        assertTrue(VoiceInputController.isVoiceFiller("嗯"))
-        assertTrue(VoiceInputController.isVoiceFiller("啊。"))
-        assertTrue(VoiceInputController.isVoiceFiller("ok"))
-        assertTrue(VoiceInputController.isVoiceFiller("..."))
-        assertTrue(VoiceInputController.isVoiceFiller("♪♪♪"))
-        assertFalse(VoiceInputController.isVoiceFiller("打开微信"))
-        assertFalse(VoiceInputController.isVoiceFiller("你看到什么了"))
-        assertFalse(VoiceInputController.isVoiceFiller("停下"))
-        assertTrue(VoiceInputController.isVoiceFiller("음..."))
-        assertTrue(VoiceInputController.isVoiceFiller("네."))
-        assertFalse(VoiceInputController.isVoiceFiller("멈춰"))
-        assertFalse(VoiceInputController.isVoiceFiller("크롬 열어줘"))
-        assertFalse(VoiceInputController.isVoiceFiller("카카오톡 열어줘"))
+        assertTrue(isVoiceFiller("嗯"))
+        assertTrue(isVoiceFiller("啊。"))
+        assertTrue(isVoiceFiller("ok"))
+        assertTrue(isVoiceFiller("..."))
+        assertTrue(isVoiceFiller("♪♪♪"))
+        assertFalse(isVoiceFiller("打开微信"))
+        assertFalse(isVoiceFiller("你看到什么了"))
+        assertFalse(isVoiceFiller("停下"))
+        assertTrue(isVoiceFiller("음..."))
+        assertTrue(isVoiceFiller("네."))
+        assertFalse(isVoiceFiller("멈춰"))
+        assertFalse(isVoiceFiller("크롬 열어줘"))
+        assertFalse(isVoiceFiller("카카오톡 열어줘"))
 
         val quietSamples = FloatArray(512) { 0.0005f } // ~ -66 dBFS
         val loudSamples = FloatArray(512) { 0.12f }    // ~ -18.4 dBFS
@@ -474,15 +467,15 @@ class SkydiveMobileBrainTest {
 
             override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
             override fun onAssistantSay(text: String) {}
-            override fun onStateChanged(state: BrainState, detail: String) {}
+            override fun onStateChanged(state: BrainState) {}
             override fun onExitRequested() {
                 exitRequestedCount++
             }
         }
 
         val fakeTransport = object : LlmTransport {
-            override fun streamFastAction(
-                settings: AgentSettings,
+            override fun streamAction(
+                llm: LlmConfig,
                 messages: JSONArray,
                 onTokenChunk: (String) -> Unit,
             ): String {
@@ -491,18 +484,18 @@ class SkydiveMobileBrainTest {
                 return out
             }
 
-            override fun reflectLowThinking(settings: AgentSettings, messages: JSONArray): ReflectionDecision {
+            override fun reflect(llm: LlmConfig, messages: JSONArray): String {
                 reflectCount++
-                return ReflectionDecision(taskCompleted = true, shouldContinue = false, nextActionPlan = "")
+                return """{"task_completed": true, "should_continue": false, "next_action_plan": ""}"""
             }
 
-            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int): String = ""
+            override fun transcribeWav(settings: AgentSettings, pcm16le: ByteArray, sampleRate: Int, language: String): String = ""
             override fun cancelActiveCall() {}
         }
 
         val brain = SkydiveMobileBrain(
             bridge = fakeBridge,
-            settingsProvider = { AgentSettings(llmBaseUrl = "http://127.0.0.1:8000/v1", llmModel = "vlm") },
+            settingsProvider = { oneModel },
             transport = fakeTransport,
             scope = scope,
             ioDispatcher = dispatcher,

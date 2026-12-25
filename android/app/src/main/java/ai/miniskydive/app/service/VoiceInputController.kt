@@ -4,6 +4,9 @@ import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.LlmTransport
 import ai.miniskydive.app.brain.LocalSpeechEngine
+import ai.miniskydive.app.brain.SpeakerVerifier
+import ai.miniskydive.app.brain.Utterance
+import ai.miniskydive.app.brain.speechLanguage
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
@@ -14,17 +17,22 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -33,9 +41,9 @@ class VoiceInputController(
     context: Context,
     private val settingsProvider: () -> AgentSettings,
     private val transport: LlmTransport,
-    private val onSpeechStart: () -> Unit,
-    private val onTranscript: (text: String, isPartial: Boolean) -> Unit,
-    private val onStatusError: (String) -> Unit,
+    /** Times are in seconds, by [System.nanoTime]. */
+    private val onTranscript: (text: String, startedAt: Double, endedAt: Double) -> Unit,
+    private val onNotice: (text: String, ms: Long) -> Unit,
 ) {
     private val appContext = context.applicationContext
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -45,6 +53,21 @@ class VoiceInputController(
     private val listeningEnabled = AtomicBoolean(false)
     private var sessionJob: Job? = null
     private var captureJob: Job? = null
+    private val speaker = SpeakerVerifier(appContext.noBackupFilesDir) // the voice stays on this phone
+    private var enrollJob: Job? = null
+
+    /** Where utterances go while the user enrolls their voice. */
+    @Volatile
+    private var enrollment: Channel<FloatArray>? = null
+
+    @Volatile
+    private var speaking = false
+    private val decoding = AtomicInteger(0)
+
+    /** Someone is speaking, or what they said is still being recognized. */
+    val isBusy get() = speaking || decoding.get() > 0
+
+    private fun onStatusError(text: String) = onNotice(text, 6000L)
 
     fun isListening(): Boolean = listeningEnabled.get() && captureJob?.isActive == true
 
@@ -131,8 +154,6 @@ class VoiceInputController(
                 } catch (_: Exception) {
                 }
 
-                var voicedWindows = 0
-                var bargeInFired = false
                 var consecutiveReadErrors = 0
                 var consecutiveZeroWindows = 0
                 var needReopen = false
@@ -166,9 +187,8 @@ class VoiceInputController(
 
                         // Never process ambient audio or trigger screen actions while the phone screen is off/locked
                         if (!powerManager.isInteractive) {
-                            if (voicedWindows > 0) {
-                                voicedWindows = 0
-                                bargeInFired = false
+                            if (speaking) {
+                                speaking = false
                                 localSpeech.resetVad()
                             }
                             continue
@@ -193,34 +213,21 @@ class VoiceInputController(
                         }
                         consecutiveZeroWindows = 0
 
-                        val winDbfs = rmsDbfsFromMeanSq(sumSq / 512.0)
-                        val mediaPlaying = audioManager.isMusicActive
-                        // During video playback, require closer/louder user speech to barge-in and interrupt tasks
-                        val bargeInThreshold = if (mediaPlaying) -30.0 else -44.0
-                        val segmentThreshold = if (mediaPlaying) -38.0 else -44.0
+                        // During video playback, require closer/louder user speech
+                        val segmentThreshold = if (audioManager.isMusicActive) -38.0 else -44.0
 
-                        val (speaking, completedSegments) = localSpeech.feedWindow(floatWin)
-                        if (speaking && winDbfs >= bargeInThreshold) {
-                            voicedWindows++
-                            // Require >= ~224ms (7 windows) of near-field speech before interrupting a running task
-                            if (voicedWindows >= 7 && !bargeInFired && listeningEnabled.get()) {
-                                bargeInFired = true
-                                onSpeechStart()
-                            }
-                        } else if (!speaking) {
-                            voicedWindows = 0
-                            bargeInFired = false
-                        }
-
-                        for (seg in completedSegments) {
-                            if (listeningEnabled.get() && segmentRmsDbfs(seg) >= segmentThreshold) {
-                                dispatchSegment(sessionScope, seg, sampleRate)
+                        val (inSpeech, completed) = localSpeech.feedWindow(floatWin)
+                        speaking = inSpeech
+                        for (utterance in completed) {
+                            if (listeningEnabled.get() && segmentRmsDbfs(utterance.samples, from = utterance.lead) >= segmentThreshold) {
+                                dispatchSegment(sessionScope, utterance, sampleRate)
                             }
                         }
                     }
                 } catch (_: Exception) {
                     needReopen = true
                 } finally {
+                    speaking = false
                     try {
                         aec?.release()
                     } catch (_: Exception) {
@@ -244,26 +251,57 @@ class VoiceInputController(
         }
     }
 
-    private fun dispatchSegment(targetScope: CoroutineScope, samples: FloatArray, sampleRate: Int) {
+    private fun dispatchSegment(targetScope: CoroutineScope, utterance: Utterance, sampleRate: Int) {
+        enrollment?.let {
+            it.trySend(utterance.samples)
+            return
+        }
+        val samples = utterance.samples
+        val endedAt = System.nanoTime() / 1e9
+        decoding.incrementAndGet()
         targetScope.launch {
-            if (!listeningEnabled.get()) return@launch
             val cfg = settingsProvider()
             try {
+                if (!speaker.isMyVoice(samples)) return@launch
                 val text = if (cfg.asrMode == "remote" && cfg.asrEndpoint.isNotBlank()) {
                     val pcm = floatsToPcm16Le(samples)
-                    transport.transcribeWav(cfg, pcm, sampleRate)
+                    transport.transcribeWav(cfg, pcm, sampleRate, speechLanguage())
                 } else {
                     localSpeech.decodeFloatSamples(samples, sampleRate)
                 }
                 if (!listeningEnabled.get() || !isActive) return@launch
-                val cleaned = text.trim()
-                if (cleaned.isNotEmpty() && !isVoiceFiller(cleaned)) {
-                    onTranscript(cleaned, false)
-                }
+                if (text.isNotBlank()) onTranscript(text.trim(), endedAt - utterance.ageS, endedAt)
             } catch (e: Exception) {
                 if (listeningEnabled.get() && isActive) {
                     onStatusError(appContext.getString(R.string.voice_asr_error, (e.message ?: "unknown").take(90)))
                 }
+            }
+        }.invokeOnCompletion { decoding.decrementAndGet() }
+    }
+
+    /** Stores the user's voice from their next utterances. The microphone has to be on. */
+    fun enrollVoice(wakeWord: String) {
+        enrollJob?.cancel()
+        enrollJob = scope.launch {
+            var result = R.string.enroll_failed
+            val heard = Channel<FloatArray>(Channel.UNLIMITED)
+            try {
+                onNotice(appContext.getString(R.string.enroll_preparing), ENROLL_MS)
+                speaker.prepare()
+                enrollment = heard
+                val samples = mutableListOf<FloatArray>()
+                withTimeout(ENROLL_MS) {
+                    while (samples.size < ENROLL_COUNT) {
+                        onNotice(appContext.getString(R.string.enroll_listening, samples.size + 1, ENROLL_COUNT, wakeWord), ENROLL_MS)
+                        samples += heard.receive().takeIf { it.size >= ENROLL_MIN_SAMPLES } ?: continue
+                    }
+                }
+                result = if (speaker.enroll(samples)) R.string.enroll_saved else R.string.enroll_mismatch
+            } catch (e: Exception) { // also when the time is up, or the user stopped the microphone
+                Log.w("VoiceInput", "Enrollment failed: ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                if (enrollment === heard) enrollment = null
+                onStatusError(appContext.getString(result))
             }
         }
     }
@@ -274,44 +312,36 @@ class VoiceInputController(
         captureJob = null
         sessionJob?.cancel()
         sessionJob = null
+        enrollJob?.cancel()
+        enrollJob = null
     }
 
     fun release() {
         stop()
         scope.cancel()
         localSpeech.close()
+        thread { speaker.close() } // it may have to wait for a download
     }
 
     companion object {
-        private val FILLER_WORDS = setOf(
-            "嗯", "啊", "呃", "哦", "唉", "喂", "哈", "嗯哼", "好", "好的", "行", "是", "对", "嗯嗯",
-            "음", "음음", "어", "어어", "아", "으", "흠", "오", "응", "응응", "네", "네네", "예", "그래",
-            "uh", "um", "hm", "hmm", "ah", "oh", "ok", "okay", "yeah", "yep", "yes", "no", "hi"
-        )
-        private val PUNCT_STRIP = Regex("[\\s。，！？,.!?…~～、\"'“”‘’()（）\\[\\]【】]+")
-        private val CJK_OR_LATIN = Regex("[A-Za-z0-9\\u4e00-\\u9fff\\uac00-\\ud7a3]")
+        private const val ENROLL_COUNT = 5
+        private const val ENROLL_MS = 60_000L
 
-        fun isVoiceFiller(text: String): Boolean {
-            val cleaned = PUNCT_STRIP.replace(text.trim(), "")
-            if (cleaned.isEmpty()) return true
-            if (cleaned.lowercase() in FILLER_WORDS) return true
-            // Ignore short non-CJK/non-Latin background-music ASR hallucinations
-            if (cleaned.length <= 16 && !CJK_OR_LATIN.containsMatchIn(cleaned)) return true
-            return false
-        }
+        /** 1.2 s, about half of it speech: anything shorter says little about a voice. */
+        private const val ENROLL_MIN_SAMPLES = 19_200
 
         fun rmsDbfsFromMeanSq(meanSq: Double): Double {
             if (meanSq <= 1e-12) return -120.0
             return 20.0 * log10(sqrt(meanSq))
         }
 
-        fun segmentRmsDbfs(samples: FloatArray): Double {
-            if (samples.isEmpty()) return -120.0
+        fun segmentRmsDbfs(samples: FloatArray, from: Int = 0): Double {
+            if (samples.size <= from) return -120.0
             var sumSq = 0.0
-            for (f in samples) {
-                sumSq += (f * f).toDouble()
+            for (i in from until samples.size) {
+                sumSq += (samples[i] * samples[i]).toDouble()
             }
-            return rmsDbfsFromMeanSq(sumSq / samples.size.toDouble())
+            return rmsDbfsFromMeanSq(sumSq / (samples.size - from))
         }
 
         fun floatsToPcm16Le(samples: FloatArray): ByteArray {
