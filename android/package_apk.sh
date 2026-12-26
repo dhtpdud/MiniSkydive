@@ -105,6 +105,8 @@ grep -q "lib/arm64-v8a/libsherpa-onnx-jni.so" <<<"$APK_TOC"
 grep -q "assets/models/silero_vad.onnx" <<<"$APK_TOC"
 grep -q "assets/models/sensevoice/model.int8.onnx" <<<"$APK_TOC"
 grep -q "assets/models/sensevoice/tokens.txt" <<<"$APK_TOC"
+grep -q "assets/LICENSE" <<<"$APK_TOC"
+grep -q "assets/THIRD_PARTY_NOTICES.txt" <<<"$APK_TOC"
 
 SIZE="$(du -h "$APK_OUT" | awk '{print $1}')"
 SHA="$(shasum -a 256 "$APK_OUT" | awk '{print $1}')"
