@@ -321,6 +321,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if isinstance(body.get("show_thoughts"), bool):
+                r.cfg.agent.show_thoughts = body["show_thoughts"]
             if body.get("agent_mode") in ("normal", "deep"):
                 r.cfg.agent.mode = body["agent_mode"]
             if isinstance(body.get("common_instructions"), str):

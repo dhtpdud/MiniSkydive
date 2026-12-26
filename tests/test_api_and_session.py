@@ -566,6 +566,36 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
             assert asr.calls == 1
 
 
+def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(tmp_path):
+    class ThinkingLLM(StubLLM):
+        async def stream_fast_action(self, messages):
+            await self.on_thought("Reading the screen")
+            yield 'say "hi"\ndone "answered"\n'
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.agent.reflect_mode = "always"
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=ThinkingLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="thoughts"))
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+        client.post("/v1/config", json={"show_thoughts": True})
+        ws.send_json({"type": "session.create", "id": "s1", "ts": 0.0,
+                      "data": {"client": "test", "displays": [], "modes": ["drive"], "mode": "drive", "drive_consent": True}})
+        ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + _make_jpeg(800, 500))
+        ws.send_json({"type": "input.text.append", "id": "s2", "ts": 0.2, "data": {"text": "What is on my screen?"}})
+        thoughts, notes = [], None
+        for _ in range(40):
+            ev = ws.receive_json()
+            if ev["type"] == "thought":
+                thoughts.append(ev["data"]["text"])
+            if ev["type"] == "computer.commands":
+                ws.send_json({"type": "computer.command.results", "id": "ack", "ts": 0.3, "data": {
+                    "results": [{"cmd_id": c["cmd_id"], "ok": True, "at": 0.3} for c in ev["data"]["cmds"]]}})
+            if ev["type"] == "task.updated" and ev["data"]["state"] == "done":
+                notes = ev["data"]["notes"]
+                break
+    assert thoughts == ["Reading the screen", "ok"] and notes == ["hi", "ok"]  # "hi" is the answer
+
+
 def test_assistant_popup_say_reply_without_gui_clicks(tmp_path):
     class SayOnlyLLM:
         def __init__(self):

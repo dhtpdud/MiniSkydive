@@ -459,8 +459,8 @@ def _backup_client(monkeypatch, path, saved, *, agreed=True, **form):
     client._settings_win = client._change_appearance = Mock()
     client._clear_rich_caption = client._clear_virtual_cursor = Mock()
     for attr, value in {"theme_pref": "auto", "virtual_cursor_enabled": True, "keep_requests_enabled": False,
-                        "route_replies_to_captions": True, "show_in_recordings": True, "route_min_actions": 3,
-                        "route_max_mb": 10}.items():
+                        "route_replies_to_captions": True, "show_in_recordings": True, "show_thoughts": True,
+                        "route_min_actions": 3, "route_max_mb": 10}.items():
         setattr(client, attr, value)
     dialogs = client.dialogs = SimpleNamespace(
         filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(path)), askopenfilename=Mock(return_value=str(path))),
@@ -793,6 +793,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["fast_llm"] is None and posted[0][1]["agent_mode"] == "deep" and posted[0][1]["common_instructions"] == "물어봐"
     assert posted[0][1]["keep_requests"] is True
+    assert posted[0][1]["show_thoughts"] is True
     assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
 
 
@@ -825,7 +826,8 @@ def test_switches_tell_the_brain_what_it_needs_to_know():
     client._save_settings_fn, client._post_config = MagicMock(), MagicMock()
     client._clear_virtual_cursor, client._clear_rich_caption = MagicMock(), MagicMock()
     client.keep_requests_enabled, client.virtual_cursor_enabled, client.route_replies_to_captions = False, True, True
-    for attr, sent in (("keep_requests_enabled", {"keep_requests": True}),
+    client.show_thoughts = True
+    for attr, sent in (("keep_requests_enabled", {"keep_requests": True}), ("show_thoughts", {"show_thoughts": False}),
                        ("virtual_cursor_enabled", {"virtual_cursor": False}),
                        ("route_replies_to_captions", None)):
         client._save_settings_fn.reset_mock()
@@ -923,6 +925,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._models, client._notice, client._probing, client._probe_result, client._saving = [], "", "", None, False
     client.theme_pref, client.ui_language_pref = "dark", "ko"
     client.virtual_cursor_enabled = client.route_replies_to_captions = client.show_in_recordings = True
+    client.show_thoughts = True
     client.keep_requests_enabled = True
     client.route_min_actions, client.route_max_mb = 2, 10
     drawn = []

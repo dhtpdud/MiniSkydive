@@ -1664,3 +1664,39 @@ def test_the_shipped_config_sets_no_step_limit():
 def test_a_task_ends_when_the_model_only_talks_although_the_planner_says_go_on(tmp_path):
     res, _llm = _run_work_left(tmp_path, ["click 10 10\n"] + ['say "어디를 누를까요?"\ndone "asked"\n'] * 50)
     assert res["status"] == "paused" and res["total_steps"] <= 5
+
+
+def test_thoughts_are_shown_for_a_request_but_not_for_guesses_and_screen_changes(tmp_path):
+    class ThinkingLLM:
+        last_usage, last_ttft_ms, on_thought = {}, 2.0, None
+
+        async def stream_fast_action(self, messages):
+            if self.on_thought:
+                await self.on_thought("Reading the menu")
+            yield 'say "hi"\ndone "ok"\n'
+
+        async def reflect_low_thinking(self, messages) -> LLMCallResult:
+            return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                                 reasoning_content="The menu is open.")
+
+        async def aclose(self):
+            return None
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(
+        dry_run=True, reflect_mode="always", early_action_on_partial=True, proactive_screen_watch=True, show_thoughts=True))
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=ThinkingLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="thoughts"))
+    thoughts: list[str] = []
+    rt.on_event(lambda ev: thoughts.append(ev.data["text"]) if ev.type == "thought" else None)
+    frame = ScreenFrame(jpeg_bytes=_jpeg(), width=800, height=500, seq=1)
+
+    async def run():
+        await rt.submit_partial_speech("open the me", wait=True)
+        await rt.submit_screen_watch(frame, change_ratio=0.3, wait=True)
+        assert thoughts == []
+        await rt.submit_text("open the menu", wait=True)
+        cfg.agent.show_thoughts = False
+        await rt.submit_text("open it again", wait=True)
+
+    asyncio.run(run())
+    assert thoughts == ["Reading the menu", "The menu is open."]

@@ -334,6 +334,10 @@ class SkyDiveRuntime:
             if asyncio.iscoroutine(r):
                 await r
 
+    async def _emit_thought(self, text: str, planner: bool = False) -> None:
+        if text and not self._cancel_event.is_set():
+            await self._emit("thought", text=text, planner=planner)
+
     # ------------------------------------------------------------------ state
     def status(self) -> dict[str, Any]:
         return {
@@ -1250,6 +1254,9 @@ class SkyDiveRuntime:
                 # Guesses at half a sentence and at every screen change must stay quick and cheap.
                 # Weighing the reports of several agents takes thought, and nobody waits for it.
                 deep = (self.cfg.agent.mode == "deep" or source == "agents") and not proactive_watch and not early_partial
+                # What it thinks of every screen change would never leave the screen.
+                shows = self.cfg.agent.show_thoughts and not proactive_watch and not early_partial
+                on_thought = self.llm.on_thought = self._emit_thought if shows else None
                 mode_tag = "[MODE: DEEP_ACTION]" if deep else "[MODE: FAST_ACTION]"
                 output_rule = _DEEP_OUTPUT if deep else _FAST_OUTPUT
                 if step == 1 and keeps_routes and saved_notes.skills():
@@ -1955,6 +1962,8 @@ class SkyDiveRuntime:
                         elapsed_ms=report.elapsed_ms,
                         reasoning_preview=report.reasoning_content,
                     )
+                    if on_thought:
+                        await on_thought(report.reasoning_content, planner=True)
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
@@ -2051,6 +2060,8 @@ class SkyDiveRuntime:
                             elapsed_ms=report.elapsed_ms,
                             reasoning_preview=report.reasoning_content,
                         )
+                        if on_thought:
+                            await on_thought(report.reasoning_content, planner=True)
                 finally:
                     think_stop.set()
                     think_recorder.cancel()

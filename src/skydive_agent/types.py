@@ -92,6 +92,7 @@ class EngineEvent:
         "frame.captured",
         "input.accepted",
         "task.started",
+        "thought",
         "action.emit",
         "action.result",
         "assistant.reply",

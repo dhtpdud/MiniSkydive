@@ -171,11 +171,12 @@ _FILE_FORM = {
 }
 _FILE_GENERAL = {
     "theme": "auto|light|dark|glass", "ui_language": r"[\w-]+", "virtual_cursor": bool, "keep_requests": bool,
-    "route_replies_to_captions": bool, "show_in_recordings": bool, "route_min_actions": int, "route_max_mb": int,
+    "route_replies_to_captions": bool, "show_in_recordings": bool, "show_thoughts": bool,
+    "route_min_actions": int, "route_max_mb": int,
 }
 _GENERAL_ATTR = {"theme": "theme_pref", "ui_language": "ui_language_pref", "virtual_cursor": "virtual_cursor_enabled",
                  "keep_requests": "keep_requests_enabled"}  # the others are named alike
-_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "route_min_actions", "route_max_mb")
+_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_actions", "route_max_mb")
 
 
 def read_settings_file(text):
@@ -1025,6 +1026,7 @@ class RichWindowsUIMixin:
             self._position_cards()
 
     def _show_reply_card(self, text, *, is_warning=False):
+        self._caption_yields = text.startswith("🎙")
         self._clear_reply()
         self._clear_rich_caption()
         if not text.strip():
@@ -2444,7 +2446,7 @@ class RichWindowsUIMixin:
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled, self._made_modes)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
-                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings,
+                    self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
                     self.keep_requests_enabled, self.route_min_actions, self.route_max_mb)
         return ()
 
@@ -2556,6 +2558,7 @@ class RichWindowsUIMixin:
         group = self._group(body, "grp_behavior")
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
+        self._switch(self._row(group, "sw_thoughts", 42), "show_thoughts")
         self._switch(self._row(group, "sw_recordings", 42), "show_in_recordings")
         self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
         self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),

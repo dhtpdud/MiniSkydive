@@ -17,6 +17,7 @@ from skydive_agent.api.server import create_app
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, LLMConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.saved_notes import HEADER
 from skydive_agent.llm import claude_code
 from skydive_agent.llm.client import UnifiedDualModeLLM
 from skydive_agent.llm.providers import check_connection, list_models
@@ -120,6 +121,19 @@ def test_a_live_switch_to_claude_code_streams_actions_and_returns_plans(started,
     assert report["system"].startswith("SYSTEM") and "Be brief." in report["system"]
     assert sorted(report["env"]) == ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CONFIG_DIR"]
     assert "sk-" not in json.dumps(report)
+
+
+def test_saved_notes_are_handed_over_without_writing_them_to_a_file(started):
+    async def run():
+        llm = _llm()
+        answer = await llm.reflect_low_thinking(_ask("report", system=f"SYSTEM{HEADER}- M1 The PIN is 4821"))
+        await llm.aclose()
+        return json.loads(answer.content)
+
+    report = asyncio.run(run())
+    assert report["system"] == "SYSTEM"
+    assert "The PIN is 4821\n" in report["content"][0]["text"], "the next text must not stick to the PIN"
+    assert "4821" not in json.dumps(report["args"])
 
 
 @pytest.mark.parametrize("ask", ["retry", "error", "stop"])

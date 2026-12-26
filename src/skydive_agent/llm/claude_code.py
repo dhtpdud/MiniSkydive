@@ -19,6 +19,8 @@ from typing import Any, AsyncIterator, Coroutine
 
 import httpx
 
+from ..context.saved_notes import HEADER
+
 SCHEME = "claude-code://"
 _MODELS = ("sonnet", "opus", "haiku", "fable")  # Claude Code's own names for the newest of each
 _FLAGS = (
@@ -118,7 +120,10 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         body = json.loads(await request.aread())
         if not re.fullmatch(r"\w[\w.:/@\[\]-]*", body["model"]):  # goes on a command line
             return httpx.Response(404, text=f"Not a model name: {body['model']}")
-        system = "\n\n".join(block["text"] for block in body.get("system", ()))
+        system, _, notes = "\n\n".join(block["text"] for block in body.get("system", ())).partition(HEADER)
+        if notes:  # they are encrypted on the disk and may hold passwords, and `system` is written to a file
+            text = f"<rest_of_your_system_prompt>{HEADER}{notes}\n</rest_of_your_system_prompt>\n"  # else the next text sticks to the last note
+            body["messages"].insert(0, {"role": "user", "content": [{"type": "text", "text": text}]})
         proc = await self._take((body["model"], (body.get("output_config") or {}).get("effort", ""), system))
         events = _events(proc, request.extensions.get("timeout", {}).get("read"), body["stream"])
         try:

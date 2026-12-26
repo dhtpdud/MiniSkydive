@@ -1129,6 +1129,10 @@ class SkydiveAppSession:
                         self._consecutive_watch_noops = 0
                 if verb != "noop":
                     await self.set_label("Working", detail="Action")
+            elif ev.type == "thought":
+                if ev.data["planner"]:  # the acting model's can be hundreds of lines
+                    self.append_task_note(ev.data["text"])
+                await self.emit("thought", text=ev.data["text"])
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "reflection.state_cleanup":

@@ -5,6 +5,7 @@ import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -149,7 +150,10 @@ class FakeClaude:
         self.waits.append(request.extensions["timeout"]["read"])
         assert request.headers["x-api-key"] == "k" and "authorization" not in request.headers
         assert request.headers["anthropic-version"]
-        assert set(body) <= {"model", "max_tokens", "stream", "system", "messages", "output_config", "cache_control"}
+        assert set(body) <= {"model", "max_tokens", "stream", "system", "messages", "output_config", "cache_control",
+                             "thinking"}
+        titles = body.get("thinking", {}).get("display") == "titles"
+        assert titles == ("anthropic-beta" in request.headers)
         for msg in body["messages"]:
             assert msg["role"] in ("user", "assistant") and msg["content"]
             for block in msg["content"]:
@@ -366,6 +370,75 @@ def test_claude_models_without_effort_still_work():
 
     assert _claude(fake, run) == ['{"ok": 1}'] * 2
     assert ["output_config" in b for b in fake.bodies] == [True, False, False]
+
+
+@pytest.mark.parametrize("own_fast", [False, True])
+def test_claude_thoughts_are_passed_on_but_never_acted_on(own_fast):
+    fake, thoughts = FakeClaude(), []
+
+    async def run(llm):
+        async def on_thought(text):
+            thoughts.append(text)
+
+        llm.on_thought = on_thought
+        return await _fast(llm), (await llm.reflect_low_thinking(CLAUDE_MESSAGES)).content
+
+    fast = _cfg("https://api.anthropic.com/v1", api_key_value="k", model="other") if own_fast else None
+    assert _claude(fake, run, fast=fast) == ('{"ok": 1}',) * 2 and thoughts == ["hidden"]
+    # A summary for the planner would hold its answer up
+    assert [b.get("thinking") for b in fake.bodies] == [{"type": "adaptive", "display": "titles"}, None]
+
+
+def test_claude_is_asked_as_before_when_nobody_sees_its_thoughts():
+    fake = FakeClaude()
+    assert _claude(fake, _fast) == '{"ok": 1}'
+    assert "thinking" not in fake.bodies[0]  # FakeClaude also checks that the beta header is gone
+
+
+def test_a_thought_sent_word_by_word_arrives_line_by_line():
+    parts = [{"reasoning_content": "First"}, {"reasoning_content": " look\nclick"}, {"reasoning": " 5 5"}, {"content": "noop"}]
+    events = "".join(f"data: {json.dumps({'choices': [{'delta': part}]})}\n\n" for part in parts)
+    seen = []
+
+    async def run():
+        async def on_thought(text):
+            seen.append(text)
+
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            200, text=events) if request.url.path.endswith("completions") else httpx.Response(404))
+        async with httpx.AsyncClient(transport=transport) as http:
+            llm = UnifiedDualModeLLM(_cfg("https://api.deepseek.com/v1"), http_client=http)
+            llm.on_thought = on_thought
+            seen.append(await _fast(llm))
+
+    asyncio.run(run())
+    assert seen == ["First look", "click 5 5", "noop"]
+
+
+def test_claude_that_refuses_to_show_thoughts_keeps_its_effort():
+    bodies = []
+
+    def claude(request):
+        bodies.append(json.loads(request.content))
+        if "thinking" in bodies[-1]:
+            return httpx.Response(400, json={"error": {"message": "thinking.display: titles are not available"}})
+        assert "anthropic-beta" not in request.headers
+        return httpx.Response(200, text='data: {"type": "content_block_delta", "delta": {"text": "noop"}}\n\n')
+
+    async def run(llm):
+        llm.on_thought = AsyncMock()
+        return await _fast(llm)
+
+    assert _claude(claude, run) == "noop"
+    assert [b["output_config"] for b in bodies] == [{"effort": "low"}] * 2
+
+
+def test_an_older_claude_is_not_made_to_think():
+    for model, asked in (("claude-haiku-4-5", False), ("claude-opus-4-8", False), ("claude-sonnet-5-6", True)):
+        llm = UnifiedDualModeLLM(_cfg("https://api.anthropic.com/v1", model=model))
+        llm.on_thought = AsyncMock()
+        assert ("thinking" in llm._body(llm.build_fast_action_payload(CLAUDE_MESSAGES))) == asked, model
+        asyncio.run(llm.aclose())
 
 
 def test_refused_fields_are_dropped_once_and_remembered():

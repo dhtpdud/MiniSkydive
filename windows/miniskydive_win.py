@@ -414,6 +414,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.theme_pref = str(saved_init.get("theme") or "auto")
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
         self.show_in_recordings = bool(saved_init.get("show_in_recordings", True))
+        self.show_thoughts = bool(saved_init.get("show_thoughts", True))
+        self._caption_yields = False  # True while the caption or card shows only a thought or what was heard
         if not self.show_in_recordings and sys.platform == "win32":
             show_overlays_to_recorders(False)
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
@@ -1049,7 +1051,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._cursor_item_ids = ids
         self._ink_items.append((ids, self._cursor_expiry))
 
+    def _show_thought(self, text: str) -> None:
+        """A thought never takes the place of an answer or a subtitle that is still being read."""
+        shown = getattr(self, "_reply_win", None) is not None or time.monotonic() < self._caption_expiry
+        if self.show_thoughts and (self._caption_yields or not shown):
+            line = " ".join(text.split())
+            self._show_caption("💭 " + (line if len(line) <= 120 else line[:119] + "…"), 7000)
+
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
+        self._caption_yields = text.startswith(("🎙", "💭"))
         if getattr(self, "_rich_ui", False):
             self._show_rich_caption(text, ttl_ms)
             return
@@ -1289,6 +1299,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
                     self._show_caption(say_txt, 7000)
+            elif kind == "thought":
+                self._show_thought(str(payload))
             elif kind == "voice_enroll":
                 if getattr(self, "_rich_ui", False):  # only that UI can start an enrollment
                     self._on_enroll_state(payload)
@@ -1355,10 +1367,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
     def _hydrate_saved_settings_to_backend(self) -> None:
         saved = _load_saved_win_settings()
-        if not saved:
-            return
         http_base = self._http_base()
-        cfg_payload: dict[str, Any] = {}
+        cfg_payload: dict[str, Any] = {"show_thoughts": saved.get("show_thoughts", True) is True}  # the brain's default is off
         if saved.get("dialect"):
             cfg_payload["dialect"] = str(saved["dialect"])
         if saved.get("url"):
@@ -1673,6 +1683,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
                                 self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype == "thought":
+                                self.ui_queue.put(("thought", d.get("text", "")))
                             elif etype == "task.updated":
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":

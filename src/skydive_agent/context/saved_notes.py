@@ -199,12 +199,15 @@ def skills_for(request: str, max_bytes: int) -> dict[str, str]:
     return found
 
 
+HEADER = "\n\n## Saved notes\n"
+
+
 def prompt() -> str:
     """The memories and the names of the skills, to go at the end of the system prompt."""
     notes = _carried({"M": _readable("M"), "S": skills()})
     moved = len(old())
     return "" if not notes and not moved else (
-        "\n\n## Saved notes\n"
+        HEADER +
         "What the user asked you to remember, as `M<number> text`, and the skills they had you save, as `S<number> name`. "
         "Keep to the rules in them and use the facts when they help. When a request calls for a skill, even in other words, do its "
         "steps, adapted to the current screen. Never guess them from the name, the user's own way may differ: unless the "
