@@ -29,6 +29,13 @@ args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 line = sys.stdin.readline()
 if not line:
     sys.exit()
+if "request" in json.loads(line):
+    models = [{"value": "default", "resolvedModel": "claude-opus-5-5"}, {"value": "opus", "resolvedModel": "claude-opus-5-5"},
+              {"value": "claude-opus-4-8"}]
+    if os.environ.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
+        models.pop()
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "response": {"models": models}}}), flush=True)
+    sys.exit()
 content = json.loads(line)["message"]["content"]
 ask = [block["text"] for block in content if block["type"] == "text"][-1]
 def out(**item):
@@ -110,6 +117,7 @@ def test_a_live_switch_to_claude_code_streams_actions_and_returns_plans(started,
     async def run():
         llm = _llm(base_url="https://api.anthropic.com/v1", api_key_value="sk-secret", instructions="Be brief.")
         llm.cfg.base_url = "claude-code://local"  # what saving another profile does
+        assert await llm.detect_max_model_len() is None and not started  # every first task waits for this
         assert await _act(llm, _ask("go")) == ["click 5 5\n"]
         assert llm.last_usage["prompt_tokens"] == 9 and llm.last_ttft_ms
         report = json.loads((await llm.reflect_low_thinking(_ask("report"))).content)
@@ -174,8 +182,8 @@ def test_what_is_wrong_with_the_setup_reaches_the_user(started, monkeypatch):
         return await list_models(llm.cfg), await check_connection(LLMConfig(base_url="claude-code://local", model="sonnet"))
 
     models, check = asyncio.run(run())
-    assert models["ok"] and "sonnet" in models["models"]
-    assert not check["ok"] and "not installed" in check["error"]
+    for result in (models, check):
+        assert not result["ok"] and "not installed" in result["error"]
 
 
 def test_an_unwanted_or_overdue_reply_ends_its_process(started, monkeypatch, tmp_path):
@@ -244,7 +252,7 @@ def test_the_settings_screen_can_try_save_and_leave_it(started, tmp_path):
     rt = SkyDiveRuntime(cfg, asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
     profile = {"dialect": "openai", "url": "claude-code://local", "model": "sonnet", "effort": "low", "token": ""}
     with TestClient(create_app(runtime=rt), base_url="http://127.0.0.1:8790") as c:
-        assert "sonnet" in c.post("/v1/config/models", json=profile).json()["models"]
+        assert c.post("/v1/config/models", json=profile).json()["models"] == ["claude-opus-4-8", "claude-opus-5-5"]
         assert c.post("/v1/config/test", json=profile).json()["ok"] is True
         assert started and rt.cfg.llm.model == "opus"
         for saved in (profile, {**profile, "url": "https://api.anthropic.com/v1", "model": "opus", "token": "sk-secret"}):

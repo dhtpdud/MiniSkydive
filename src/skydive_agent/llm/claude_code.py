@@ -22,7 +22,6 @@ import httpx
 from ..context.saved_notes import HEADER
 
 SCHEME = "claude-code://"
-_MODELS = ("sonnet", "opus", "haiku", "fable")  # Claude Code's own names for the newest of each
 _FLAGS = (
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
     "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config",
@@ -59,7 +58,7 @@ def _pack(messages: list[dict[str, Any]]) -> bytes:
 
 
 async def _events(proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool) -> AsyncIterator[dict[str, Any]]:
-    """The API's stream events, and last the CLI's own `result`."""
+    """The API's stream events, and last the CLI's own `result` or `control_response`."""
     assert proc.stdout
     spoke = False
     while True:
@@ -77,7 +76,7 @@ async def _events(proc: asyncio.subprocess.Process, read_s: float | None, stream
         spoke = spoke or bool((event.get("delta") or {}).get("text"))
         if event:
             yield event
-        elif item.get("type") == "result":
+        elif item.get("type") in ("result", "control_response"):
             yield item
             return
 
@@ -114,7 +113,8 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/models":
-            return httpx.Response(200, json={"data": [{"id": name} for name in _MODELS]})
+            names = await self._model_names(request.extensions.get("timeout", {}).get("read"))
+            return httpx.Response(200, json={"data": [{"id": name} for name in names]})
         if request.url.path != "/messages":
             return httpx.Response(404)
         body = json.loads(await request.aread())
@@ -145,7 +145,21 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         return httpx.Response(200, json={"type": "message", "content": [{"type": "text", "text": event.get("result") or ""}],
                                          "stop_reason": event.get("stop_reason"), "usage": event.get("usage") or {}})
 
-    async def _start(self, key: Key) -> asyncio.subprocess.Process:
+    async def _model_names(self, read_s: float | None) -> list[str]:
+        """The exact versions that this Claude Code offers; it says so without asking a model."""
+        # It leaves out the older versions when it may only do what is essential. A list must not make it update itself, though.
+        proc = await self._start(("default", "", ""), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="", DISABLE_AUTOUPDATER="1")
+        try:
+            assert proc.stdin
+            proc.stdin.write(b'{"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}\n')
+            answer = await anext(_events(proc, read_s, False))
+        except BaseException:
+            self.finish(proc, kill=True)
+            raise
+        self.finish(proc)
+        return [m.get("resolvedModel") or m["value"] for m in answer["response"]["response"]["models"]]
+
+    async def _start(self, key: Key, **env: str) -> asyncio.subprocess.Process:
         program = shutil.which("claude") or shutil.which("claude", path=str(Path.home() / ".local" / "bin"))
         if not program:
             raise httpx.ConnectError("Claude Code is not installed on this PC. Get it from https://claude.com/claude-code")
@@ -158,7 +172,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         return await asyncio.create_subprocess_exec(
             program, *_FLAGS, "--model", model, *(("--effort", effort) if effort else ()), "--system-prompt-file", str(prompt),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            cwd=self._dir.name, env=_child_env(), limit=_LINE_LIMIT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=self._dir.name, env=_child_env() | env, limit=_LINE_LIMIT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
     async def _take(self, key: Key) -> asyncio.subprocess.Process:
