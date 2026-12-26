@@ -263,6 +263,11 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
     return {**base_res, "keyword": " ".join(cleaned).strip()}
 
 
+def _not_the_user(head: str) -> bool:
+    """Half-heard speech, and the reports of helper agents: `[USER:...]` entries that are not a request of the user."""
+    return "[USER:voice_partial]" in head or "[USER:agents]" in head
+
+
 class HistoryStore:
     def __init__(
         self,
@@ -572,7 +577,7 @@ class HistoryStore:
         for dt, blk, _owner in entries:
             head = blk[0]
             ts_short = dt.strftime("%Y-%m-%d %H:%M:%S")
-            if "[USER:voice_partial]" in head:
+            if _not_the_user(head):
                 continue
             if "[USER:" in head:
                 goal_txt = head.split("]", 2)[-1].strip()[:110]
@@ -641,7 +646,7 @@ class HistoryStore:
         n_frames = sum(1 for _dt, blk, _o in entries if "[SCREENSHOT:" in blk[0])
         user_items: list[str] = []
         for idx, (dt, blk, _o) in enumerate(entries, start=1):
-            if "[USER:" in blk[0] and "[USER:voice_partial]" not in blk[0]:
+            if "[USER:" in blk[0] and not _not_the_user(blk[0]):
                 # Keep concise timestamp + entry index + user text
                 snippet = blk[0].split("]", 2)[-1].strip()[:60]
                 user_items.append(f"#{idx}@{dt.strftime('%m-%d %H:%M:%S')}:{snippet}")

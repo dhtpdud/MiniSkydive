@@ -296,9 +296,15 @@ def _form_client(saved, **form):
     client._refresh_form, client._post_config = Mock(), Mock()
     client._clean_ascii_fn = miniskydive_win._clean_ascii_field
     client._start_form()
+    client._edit_mode(client._form["mode"].get())
     for key, value in form.items():
         client._form[key].set(value)
     return client
+
+
+def _use(client, mode):
+    client._form["mode"].set(mode)
+    client._edit_mode(mode)
 
 
 def _save(client, **kw):
@@ -379,8 +385,13 @@ def test_ai_profiles_keep_their_own_server_key_model_and_effort():
     assert _save(client)["model"] == "haiku" == saved["model"]  # the planner follows the action model
     client._form["planner_profile"].set(first)
     client._form["agent_mode"].set("deep")
+    payload = _save(client)  # solo: the one model that was chosen, and nothing of the planner
+    assert (payload["model"], payload["token"], payload["agent_mode"], payload["fast_llm"]) == ("haiku", "sk-2", "deep", None)
+    assert saved["planner_profile"] == "" and saved["model"] == "haiku"  # which is how older versions understand it, too
+    client._form["agent_mode"].set("normal")
+    client._form["planner_profile"].set(first)
     payload = _save(client)
-    assert (payload["model"], payload["token"], payload["agent_mode"]) == ("opus", "sk-1", "deep")
+    assert (payload["model"], payload["token"], payload["agent_mode"]) == ("opus", "sk-1", "normal")
     assert payload["web_search"] is False and payload["instructions"] == "" and payload["common_instructions"] == saved["common_instructions"] == "지우기 전에 물어봐."
     assert payload["fast_llm"] == {"dialect": "openai", "url": "https://api.anthropic.com/v1", "model": "haiku",
                                    "effort": "medium", "web_search": True, "instructions": "짧게 말해.\n“예”라고 해.", "token": "sk-2"}
@@ -462,7 +473,7 @@ def _two_profiles():
     profile = {"dialect": "openai", "effort": "high", "web_search": "1", "instructions": "짧게\n말해."}
     return {"profiles": [{**profile, "id": "aa", "name": "오푸스", "url": CLAUDE, "model": "opus"},
                          {**profile, "id": "bb", "name": "빠름", "url": GROQ, "model": "llama"}],
-            "fast_profile": "bb", "planner_profile": "aa", "agent_mode": "deep", "common_instructions": "먼저 물어봐.",
+            "fast_profile": "bb", "planner_profile": "aa", "agent_mode": "normal", "common_instructions": "먼저 물어봐.",
             "api_keys": {"aa@https://api.anthropic.com:443": "sk-claude", "bb@https://api.groq.com:443": "sk-groq"},
             "url": CLAUDE, "model": "opus", "token": "sk-claude",
             "asr_mode": "http", "asr_endpoint": "https://speech.example/v1", "asr_model": "whisper", "asr_api_key": "sk-speech",
@@ -572,6 +583,10 @@ def test_the_speech_key_stays_with_its_server_even_if_only_the_brain_knows_it():
     lambda d: json.dumps({**d, "profiles": []}), lambda d: json.dumps({**d, "profiles": ["x"]}),
     lambda d: json.dumps({**d, "profiles": d["profiles"] + d["profiles"]}),
     lambda d: json.dumps({**d, "profiles": [{"id": "aa"}]}),
+    lambda d: json.dumps({**d, "modes": d["modes"] + d["modes"]}), lambda d: json.dumps({**d, "modes": {"id": "x"}}),
+    lambda d: json.dumps({**d, "modes": [{**d["modes"][0], "agent_mode": 5}]}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "max_agents": 5}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "max_agents": "many"}}),
     lambda d: json.dumps({**d, "settings": {**d["settings"], "wake_idle": "soon"}}),
     lambda d: json.dumps({**d, "settings": {**d["settings"], "virtual_cursor": "yes"}}),
     lambda d: json.dumps({**d, "settings": {**d["settings"], "route_max_mb": "10"}}),
@@ -591,6 +606,141 @@ def test_a_file_that_does_not_fit_changes_nothing(monkeypatch, tmp_path, change)
     client._post_config.assert_not_called()
 
 
+def test_editing_a_mode_does_not_change_which_one_is_used():
+    saved = _two_profiles()
+    client = _form_client(saved)
+    client._edit_mode("deep")
+    client._form["common_instructions"].set("깊이 생각해.")
+    client._form["mode_name"].set("고수")
+    payload = _save(client)
+    assert saved["mode"] == "normal" and (payload["agent_mode"], payload["common_instructions"]) == ("normal", "먼저 물어봐.")
+    assert (payload["model"], payload["fast_llm"]["model"]) == ("opus", "llama") and saved["common_instructions"] == "먼저 물어봐."
+    assert [(m["mode_name"], m["common_instructions"]) for m in saved["modes"]] == [("Normal", "먼저 물어봐."), ("고수", "깊이 생각해.")]
+    assert [m["name"] for m in payload["modes"] if m["chosen"]] == ["Normal"]
+
+    client._edit_mode("")  # folded: what the fields still hold belongs to nobody
+    client._form["common_instructions"].set("x")
+    assert "x" not in [m["common_instructions"] for m in (_save(client), saved["modes"])[1]]
+    client._form["own_screen"].set("0")
+    client._form["max_agents"].set("7")
+    client._form["mode"].set("deep")
+    payload = _save(client)
+    assert (payload["agent_mode"], payload["model"], payload["fast_llm"], saved["mode"]) == ("deep", "opus", None, "deep")
+    assert (payload["own_screen"], payload["max_agents"]) == (False, 7)  # of the one in use, whichever that is
+    assert (saved["own_screen"], saved["max_agents"]) == ("0", "7") and all("own_screen" not in m for m in saved["modes"])
+    client._delete_mode(client._mode())  # another one has to take over
+    assert client._mode()["id"] == "normal" == client._form["mode"].get()
+
+
+def test_modes_can_be_made_chosen_and_deleted_and_the_brain_gets_the_chosen_one():
+    saved = {"url": GROQ, "model": "m", "dialect": "openai", "agent_mode": "deep", "common_instructions": "물어봐."}
+    client = _form_client(saved)  # from a version without modes: its instructions were for both of them
+    assert [(m["mode_name"], m["agent_mode"], m["common_instructions"]) for m in client._modes] == [
+        ("Normal", "normal", "물어봐."), ("Deep", "deep", "물어봐.")]
+    assert client._mode()["id"] == "deep"
+    payload = _save(client)
+    assert (payload["agent_mode"], payload["own_screen"], payload["max_agents"]) == ("deep", True, 3)
+
+    _use(client, client._add_mode(client._mode(), mode_name="Deep", agent_mode="normal", common_instructions=""))
+    for key, value in {"mode_name": "  게임   전용 ", "own_screen": "0", "max_agents": "", "common_instructions": "짧게."}.items():
+        client._form[key].set(value)
+    payload = _save(client)
+    assert (payload["agent_mode"], payload["common_instructions"], payload["own_screen"], payload["max_agents"]) == ("normal", "짧게.", False, 0)
+    assert [m["mode_name"] for m in saved["modes"]] == ["Normal", "Deep", "게임 전용"]
+    assert (saved["agent_mode"], saved["common_instructions"]) == ("normal", "짧게.")  # all that older versions read
+
+    client = _form_client(saved)  # reopened
+    assert client._form["mode_name"].get() == "게임 전용" and client._form["max_agents"].get() == "0"
+    copy = client._add_mode(client._mode())
+    client._edit_mode(copy)
+    assert client._form["mode_name"].get() == "게임 전용 2" and client._form["common_instructions"].get() == "짧게."
+    client._form["mode_name"].set("Deep")  # taken: the drop-down shows nothing but names
+    client._store_mode()
+    assert client._modes[-1]["mode_name"] == "Deep 2" and client._mode()["mode_name"] == "게임 전용"
+    client._delete_mode(client._modes[-1])
+    client._form["mode"].set("deep")
+    payload = _save(client)
+    assert payload["agent_mode"] == "deep" and payload["common_instructions"] == "물어봐." and len(saved["modes"]) == 3
+    assert [m["common_instructions"] for m in payload["modes"]] == ["물어봐.", "물어봐.", "짧게."]  # one or two models alike
+
+
+def test_every_mode_has_its_own_ais(monkeypatch):
+    saved = {**_two_profiles(), "agent_mode": "deep"}  # from a version without modes: there the planner acted in this one
+    client = _form_client(saved)
+    assert [(m["fast_profile"], m["planner_profile"]) for m in client._modes] == [("bb", "aa"), ("aa", "")]
+    payload = _save(client)
+    assert (payload["model"], payload["token"], payload["fast_llm"]) == ("opus", "sk-claude", None)
+    assert [(p["id"], p["token"]) for p in payload["profiles"]] == [("aa", "sk-claude"), ("bb", "sk-groq")]
+    assert [(m["name"], m["agent_mode"], m["fast_profile"], m["planner_profile"], m["chosen"]) for m in payload["modes"]] == [
+        ("Normal", "normal", "bb", "aa", False), ("Deep", "deep", "aa", "", True)]
+
+    _use(client, client._add_mode(client._mode(), mode_name="조사", fast_profile="bb"))
+    client._form["use_for"].set("  간단한  검색 ")
+    assert _save(client)["modes"][-1]["use_for"] == "간단한 검색" == saved["modes"][-1]["use_for"]
+    assert client._mode_summary(client._mode()) == "Solo · 빠름" and client._mode_summary(client._modes[0]) == "Duo · 빠름 + 오푸스"
+
+    # What is incomplete or talks in real time cannot do a sub-agent's work. Its key must not go to another server either.
+    blank = client._add_profile("openai", "", "x")
+    live = client._add_profile("gemini_live", "wss://generativelanguage.googleapis.com/ws", "m")
+    client._add_mode(client._mode(), mode_name="빈", fast_profile=blank)
+    client._add_mode(client._mode(), mode_name="실시간", fast_profile=live)
+    _use(client, "deep")
+    payload = _save(client)
+    assert {p["id"] for p in payload["profiles"]} == {"aa", "bb"} and [m["name"] for m in payload["modes"]] == ["Normal", "Deep", "조사"]
+
+    client._delete_profile(next(p for p in client._profiles if p["id"] == "bb"))  # which modes not shown right now use
+    assert [(m["fast_profile"], m["planner_profile"]) for m in client._modes[:3]] == [("aa", "aa"), ("aa", ""), ("aa", "")]
+
+
+def test_only_the_user_keeps_a_mode_the_ai_made():
+    saved = _two_profiles()
+    client = _form_client(saved, common_instructions="typed, not saved")
+    made = {"mode_name": "Normal", "agent_mode": "deep", "fast_profile": "bb", "planner_profile": "", "use_for": "검색",
+            "common_instructions": "먼저 물어봐.\n표로."}
+    client._mode_made(**made)
+    client._mode_made(**made)
+    assert len(client._made_modes) == 1 and "modes" not in saved and not client._post_config.called
+    client._keep_mode(client._made_modes[0], False)
+    assert not client._made_modes and "modes" not in saved
+    client._mode_made(**{**made, "fast_profile": "gone"})
+    client._store_mode(), client._settle_modes()  # its AI was deleted meanwhile
+    assert client._made_modes[0]["fast_profile"] == "aa"
+    client._mode_made(**made)
+    client._keep_mode(client._made_modes[0], True)
+    assert [m["mode_name"] for m in saved["modes"]] == ["Normal", "Deep", "Normal 2"]
+    assert saved["common_instructions"] == saved["modes"][0]["common_instructions"] == "먼저 물어봐."  # the form's edits wait for its own button
+    payload = client._post_config.call_args.args[0]
+    assert payload["modes"][-1]["use_for"] == "검색" and payload["modes"][0]["chosen"] and payload["fast_llm"]["model"] == "llama"
+    assert client._mode()["id"] == "normal" and client._form["common_instructions"].get() == "typed, not saved"
+
+
+def test_modes_travel_with_an_export_and_what_the_phone_app_wrote_becomes_one(monkeypatch, tmp_path):
+    path = tmp_path / "out.json"
+    old = _backup_client(monkeypatch, path, _two_profiles())
+    _use(old, old._add_mode(old._mode(), mode_name="조사", agent_mode="normal", common_instructions="자세히."))
+    old._form["max_agents"].set("7")
+    old._edit_mode("normal")  # the file is about the one in use, not the one being edited
+    old._export_settings()
+    assert json.loads(path.read_text(encoding="utf-8"))["settings"]["common_instructions"] == "자세히."
+    saved = {}
+    new = _backup_client(monkeypatch, path, saved)
+    new._import_settings()
+    assert saved["modes"] == old._modes and new._mode()["mode_name"] == "조사"
+    assert new._post_config.call_args.args[0]["max_agents"] == 7
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["modes"], data["settings"]["mode"]
+    data["settings"].update(agent_mode="deep", common_instructions="폰에서 씀.\n")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for _ in range(2):  # importing it again adds nothing
+        new._saving = False
+        new._import_settings()
+        assert [m["mode_name"] for m in saved["modes"]] == ["Normal", "Deep", "조사", "Deep 2"]
+        payload = new._post_config.call_args.args[0]
+        assert (payload["agent_mode"], payload["common_instructions"]) == ("deep", "폰에서 씀.")
+        _use(new, "normal")
+
+
 def test_settings_of_an_older_version_still_take_the_live_values():
     from io import BytesIO
     from queue import Queue
@@ -598,16 +748,18 @@ def test_settings_of_an_older_version_still_take_the_live_values():
     client = _form_client({})
     client._form, client._settings_win, client.ui_queue = None, None, Queue()
     client._opener_ref.open.side_effect = lambda url, timeout: BytesIO(json.dumps(
-        {"llm": {"base_url": "https://api.x.ai/v1", "model": "live"}, "asr": {"mode": "http"}} if url.endswith("config") else {}).encode())
+        {"llm": {"base_url": "https://api.x.ai/v1", "model": "live"}, "asr": {"mode": "http"},
+         "common_instructions": "from config.toml"} if url.endswith("config") else {}).encode())
     client._load_settings_fn = lambda: {"url": "https://api.anthropic.com/v1", "model": "opus", "dialect": "openai"}
     client._start_form()
     client.ui_queue.get(timeout=5)[1]()
     assert client._notice == "unsaved" and client._reachable
     assert client._form["asr_mode"].get() == "http" and client._form["model"].get() == "opus"
+    assert {m["common_instructions"] for m in client._modes} == {client._form["common_instructions"].get()} == {"from config.toml"}
 
 
 def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
-    posted = []
+    posted, mode = [], "normal"
 
     class Opener:
         def open(self, req, timeout):
@@ -616,22 +768,30 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
 
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", Opener())
     monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings",
-                        lambda: {"url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "", "agent_mode": "deep",
+                        lambda: {"ui_language": "ko", "url": "http://127.0.0.1:11434/v1", "effort": "high", "token": "", "agent_mode": mode,
                                  "profiles": [{"id": "a", "name": "빠름", "dialect": "openai", "url": "https://api.openai.com/v1",
                                                "model": "small", "effort": "none", "web_search": "1", "instructions": "짧게"}],
                                  "instructions": "신중하게", "common_instructions": "물어봐",
                                  "fast_profile": "a", "api_keys": {"a@https://api.openai.com:443": "sk-a"},
-                                 "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50})
+                                 "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50,
+                                 "own_screen": "0", "max_agents": "2"})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
     assert posted[0][1]["effort"] == "high" and posted[0][1]["token"] == ""
-    assert posted[0][1]["agent_mode"] == "deep" and posted[0][1]["fast_llm"] == {
+    assert posted[0][1]["agent_mode"] == "normal" and posted[0][1]["fast_llm"] == {
         "dialect": "openai", "url": "https://api.openai.com/v1", "model": "small", "effort": "none",
         "web_search": True, "instructions": "짧게", "token": "sk-a"}
     assert posted[0][1]["web_search"] is False
     assert (posted[0][1]["instructions"], posted[0][1]["common_instructions"]) == ("신중하게", "물어봐")
     assert posted[0][1]["voice"] == {"wake_enabled": False}
+    assert (posted[0][1]["own_screen"], posted[0][1]["max_agents"]) == (False, 2)
+    assert [(m["name"], m["fast_profile"], m["chosen"]) for m in posted[0][1]["modes"]] == [("일반", "a", True), ("심층", "a", False)]
+    assert posted[0][1]["profiles"][0]["token"] == "sk-a"
+    posted.clear()
+    mode = "deep"
+    client._hydrate_saved_settings_to_backend()
+    assert posted[0][1]["fast_llm"] is None and posted[0][1]["agent_mode"] == "deep" and posted[0][1]["common_instructions"] == "물어봐"
     assert posted[0][1]["keep_requests"] is True
     assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
 
@@ -754,8 +914,9 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._settings_win = win = MagicMock(pages={}, nav_painters=dict.fromkeys(("api", "general", "shortcuts")))
     client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
         "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
-        "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions")}
-    client._profiles, client._open, client._show_open_profile = [{"id": "a"}, {"id": "b"}], "a", False
+        "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen")}
+    client._modes = [{"id": "m", "mode_name": "one"}]
+    client._profiles, client._open, client._show_open, client._open_mode = [{"id": "a"}, {"id": "b"}], "a", "", ""
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""
     client._asr_origin = ""
@@ -1210,3 +1371,33 @@ def test_glass_text_shadow_is_local_and_does_not_wrap():
     assert alpha.getpixel((25, 17)) == 255
     assert alpha.getpixel((25, 32)) > alpha.getpixel((25, 9)) > 0
     assert alpha.getpixel((18, 17)) == 0
+
+
+def test_turning_the_agents_screen_on_sends_its_words_and_shows_how_it_stands(monkeypatch):
+    import io
+    import queue
+    from unittest.mock import MagicMock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.ui_language_pref, client.ui_queue, client.root = "ko", queue.Queue(), MagicMock()
+    client._http_base = lambda: "http://127.0.0.1:1"
+    client._settings_win, client._draw_settings = (win := MagicMock()), MagicMock()
+    asked, replies = [], [b'{"state": "starting", "error": ""}', b'{"state": "off", "error": "no"}', b"{}"]
+
+    class _Opener:
+        def open(self, req, timeout):
+            asked.append(req)
+            return io.BytesIO(replies.pop(0))
+
+    client._opener_ref = _Opener()
+    client._ask_agent_screen(on=True)
+    client.ui_queue.get(timeout=5)[1]()
+    sent = json.loads(asked[0].data)
+    assert sent["on"] is True and sent["texts"] == {k: ui_i18n.STRINGS["ko"]["agent_window_" + k] for k in ui_i18n.AGENT_WINDOW_TEXTS}
+    assert client.agent_screen_state == "starting" and client._draw_settings.call_count == 1
+
+    client._watch_agent_screen(win)
+    client.ui_queue.get(timeout=5)[1]()
+    assert asked[1].data is None and (client.agent_screen_state, client.agent_screen_error) == ("off", "no")
+    client._watch_agent_screen(MagicMock())  # settings that have been closed since
+    assert len(asked) == 2 and client.root.after.call_count == 1

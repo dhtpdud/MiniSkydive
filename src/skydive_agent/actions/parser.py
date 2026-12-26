@@ -11,7 +11,7 @@ from PIL import ImageColor
 
 from ..types import ActionCommand
 
-_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "own_screen"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
@@ -452,6 +452,17 @@ _DSML_PARAM_RE = re.compile(
 )
 
 
+def parse_agents_directive(plan: str) -> list[str] | None:
+    """The jobs of a planner's `run_agents`, one per line; [] for `stop_agents`. None = neither."""
+    m = re.match(r"\s*`*(run_agents|stop_agents)\b[`:]*(.*)", plan or "", re.IGNORECASE | re.DOTALL)
+    if m is None:
+        return None
+    if m[1].lower() == "stop_agents":
+        return []
+    lines = (re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line).strip() for line in m[2].splitlines())
+    return [line for line in lines if line] or None
+
+
 def is_resting(cmd: ActionCommand) -> bool:
     """`done "resting"`: the prompts ask for these words when the user told the assistant to stop or rest."""
     return cmd.verb == "done" and str(cmd.args.get("text", "")).strip().lower().startswith("resting")
@@ -466,7 +477,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "own_screen"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"
