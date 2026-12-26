@@ -29,6 +29,8 @@ data class ActionCommand(
     val isOverlay: Boolean = false,
     /** The checked styling options of an overlay command, such as `size`, `font`, `tool` and `fill`. */
     val style: Map<String, String> = emptyMap(),
+    /** The saved note (`M3`) or learned route (`#2`) that `remember` or `forget` is about. */
+    val noteId: String = "",
 ) {
     /** `done "resting"`: the prompt asks for these words when the user told the assistant to stop or rest. */
     val isResting get() = verb == "done" && text.trim().startsWith("resting", ignoreCase = true)
@@ -117,6 +119,8 @@ object ActionParser {
     }
 
     private val CODE_FENCE_RE = Regex("^```.*$")
+    private val QUOTED_NAME = Regex("^([\"'])([^\"']*)\\1\\s*[:：]\\s*([\"']?)(.*)\\3$") // `"NAME": STEPS`, as models like to write a skill
+    private val NOTE_ID = Regex("^(skill|[MS]\\d+)\\s+", RegexOption.IGNORE_CASE)
     private val LEADING_BULLET_RE = Regex("^(?:[-*•]|\\d+[.)])\\s+")
 
     fun matchInstantStop(utterance: String): Boolean {
@@ -224,6 +228,14 @@ object ActionParser {
         return try {
             when (verbRaw) {
                 "noop", "standby" -> ActionCommand(verb = verbRaw, raw = line)
+                "remember" -> { // `remember "text"`, `remember skill "text"`, or `remember M3 "text"` to replace M3
+                    val rest = line.drop(tokens[0].length).trim()
+                    val id = NOTE_ID.find(rest)?.value.orEmpty()
+                    val quoted = rest.removePrefix(id).let { if (id.startsWith("s", ignoreCase = true)) it.replace(QUOTED_NAME, "$2: $4") else it }
+                    val text = extractRestPayload(quoted, "", tokenize(quoted))
+                    if (text.isBlank()) null else ActionCommand(verb = verbRaw, raw = line, text = text, noteId = id.trim().uppercase().let { if (it == "SKILL") "S" else it })
+                }
+                "forget", "open_skill" -> if (pos.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, noteId = pos.joinToString(" ").uppercase())
                 "escalate" -> ActionCommand(verb = "escalate", raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
                 "wait", "sleep" -> {

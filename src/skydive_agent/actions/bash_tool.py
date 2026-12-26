@@ -1,7 +1,6 @@
 """Controlled async Bash tool for the Slow Planner/Verifier model.
 
-Lets the slow model inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`),
-check local files/processes/clipboard, or run quick shell helpers directly while blocking
+Lets the slow model check local files/processes/clipboard, or run quick shell helpers directly while blocking
 catastrophic destructive commands and bounding execution time & output size.
 """
 from __future__ import annotations

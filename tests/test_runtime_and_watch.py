@@ -11,7 +11,7 @@ from skydive_agent.actions.executor import CallbackExecutor
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
-from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.history_store import HistoryStore, read_lines
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionResult
 
@@ -712,8 +712,8 @@ def test_backed_off_watch_archives_without_running_llm(tmp_path, monkeypatch, ca
 
     assert session.runtime._latest_frame is not None
     assert session.runtime._latest_frame.seq == session.runtime._frame_seq
-    events = (session.runtime.history.session_dir / "events.jsonl").read_text(encoding="utf-8")
-    assert any(json.loads(line).get("label") == "background_observe" for line in events.splitlines())
+    events = read_lines(session.runtime.history.events_path)
+    assert any(json.loads(line).get("label") == "background_observe" for line in events)
 
 
 # === test_post_action_fresh_frame.py ===

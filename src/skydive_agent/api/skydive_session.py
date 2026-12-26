@@ -389,7 +389,7 @@ class _SkydiveWireExecutor:
         if verb == "say":
             text = str(cmd.args.get("text", "")).strip()
             if text:
-                print(f"[SAY] {text}", flush=True)
+                print(f"[SAY] {len(text)} characters", flush=True)
                 self._session.mark_fast_said()
                 await self._session.emit("say", text=text)
                 self._session.append_task_note(text)
@@ -397,7 +397,7 @@ class _SkydiveWireExecutor:
 
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
-            print(f"[APP] open_app {app_name}", flush=True)
+            print("[APP] open_app", flush=True)
             await self._session.emit("say", text=f"Opening {app_name}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
@@ -406,7 +406,7 @@ class _SkydiveWireExecutor:
 
         if verb == "open_url":
             url = str(cmd.args.get("text", "")).strip()
-            print(f"[URL] open_url {url}", flush=True)
+            print("[URL] open_url", flush=True)
             await self._session.emit("say", text=f"Opening {url[:60]}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
@@ -542,7 +542,7 @@ class _SkydiveWireExecutor:
 
         if not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
             # App ScreenCaptureKit / Accessibility TCC not granted on ad-hoc bundle -> fall back seamlessly to local executor.
-            print(f"[EXEC] App returned {err} for `{cmd.raw}`; falling back to local executor", flush=True)
+            print(f"[EXEC] App returned {err} for `{cmd.verb}`; falling back to local executor", flush=True)
             t_fb0 = time.perf_counter()
             local_res = await self._local_executor().execute(cmd, frame)
             local_fb_ms = round((time.perf_counter() - t_fb0) * 1000.0, 1)
@@ -1099,7 +1099,7 @@ class SkydiveAppSession:
                 await self.set_label("Working", detail="Action")
             elif ev.type == "action.emit":
                 verb = str(ev.data.get("verb") or "").lower()
-                print(f"[FAST step={ev.data.get('step')}] {ev.data.get('raw')}", flush=True)
+                print(f"[FAST step={ev.data.get('step')}] {verb}", flush=True)
                 if self.runtime._state == "watching":
                     if verb == "noop":
                         self._consecutive_watch_noops += 1
@@ -1128,7 +1128,7 @@ class SkydiveAppSession:
                 cmd_head = str(ev.data.get("command") or "").strip().splitlines()[0][:60]
                 print(
                     f"[BASH step={ev.data.get('step')}] rc={ev.data.get('exit_code')} "
-                    f"{ev.data.get('elapsed_ms')}ms cmd={cmd_head!r}",
+                    f"{ev.data.get('elapsed_ms')}ms",
                     flush=True,
                 )
                 self.append_task_note(f"Bash (rc={ev.data.get('exit_code')}): {cmd_head}")
@@ -1139,7 +1139,7 @@ class SkydiveAppSession:
                 print(
                     f"[REFLECT step={ev.data.get('step')}] {ev.data.get('elapsed_ms')}ms "
                     f"done={dec.get('task_completed')} cont={dec.get('should_continue')} "
-                    f"plan={plan[:100]!r}",
+                    f"plan={len(plan)} characters",
                     flush=True,
                 )
                 if plan:
@@ -1310,7 +1310,7 @@ class SkydiveAppSession:
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
                     return
                 self._last_partial_text = partial
-                print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
+                print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {len(partial)} characters", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
@@ -1343,7 +1343,7 @@ class SkydiveAppSession:
                             if res.get("status") in ("early_acted", "early_started"):
                                 self._early_acted_count += 1
                                 print(
-                                    f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')}) on partial: {p_text!r}",
+                                    f"[EARLY ACTION] Speculative step #{self._early_acted_count} ({res.get('status')})",
                                     flush=True,
                                 )
                         except Exception as exc_e:
@@ -1393,7 +1393,7 @@ class SkydiveAppSession:
                         if not transcript:
                             self._called_at = ended_at
                         print("[WAKE] Wake word heard", flush=True)
-                print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+                print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {len(transcript)} characters", flush=True)
                 goal = self._with_previous(transcript, started_at) if live else transcript
                 if transcript and not _is_voice_filler(transcript):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
@@ -1421,14 +1421,14 @@ class SkydiveAppSession:
                             self._voice_task_id = None
                             self._voice_began_at = started_at
                         else:
-                            print(f"[ASR] Continues the previous command -> {goal!r}", flush=True)
+                            print("[ASR] Continues the previous command", flush=True)
                         # Nothing continues "stop": what follows it is a new command
                         self._voice_goal = "" if _STOP_PHRASE_RE.fullmatch(goal) else goal
                         self._voice_ended_at = ended_at
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
                 else:
                     if transcript:
-                        print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
+                        print("[ASR] Ignored filler noise", flush=True)
                         if goal != transcript:
                             self._voice_ended_at = ended_at  # "음..." between two parts of a sentence
                     await self._settle_label()

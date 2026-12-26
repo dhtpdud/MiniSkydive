@@ -14,14 +14,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
 
+class FakeCipher(var works: Boolean = true) : SecretCipher {
+    override fun encrypt(plain: String) = if (works) plain.reversed() else error("no Keystore")
+    override fun decrypt(stored: String) = if (works) stored.reversed() else error("no Keystore")
+}
+
 class SettingsTest {
 
     /** Turns the text around, so that a key saved in plain text is noticed. */
-    private class FakeCipher(var works: Boolean = true) : SecretCipher {
-        override fun encrypt(plain: String) = if (works) plain.reversed() else error("no Keystore")
-        override fun decrypt(stored: String) = if (works) stored.reversed() else error("no Keystore")
-    }
-
     @Suppress("UNCHECKED_CAST")
     private fun fakePrefs(values: MutableMap<String, Any?>): SharedPreferences {
         fun <T> fake(type: Class<T>, call: (String, Array<Any?>) -> Any?): T =

@@ -10,3 +10,6 @@ os.environ["SKYDIVE_VOICE_PROFILE"] = os.path.join(tempfile.mkdtemp(), "voice_pr
 
 # Nor the routes MiniSkydive has learned for this user's tasks.
 os.environ["SKYDIVE_TASK_ROUTES"] = os.path.join(tempfile.mkdtemp(), "task_routes.jsonl")
+
+# Nor what this user asked it to remember.
+os.environ["SKYDIVE_NOTES_DIR"] = tempfile.mkdtemp()

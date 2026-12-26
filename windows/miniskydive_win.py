@@ -45,6 +45,7 @@ from skydive_agent.actions.windows_executor import (
     show_overlays_to_recorders,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.dpapi import dpapi as _dpapi
 from skydive_agent.types import ScreenFrame
 
 if __package__:
@@ -120,23 +121,6 @@ def _win_settings_path() -> Path:
 
 # Written to disk only inside the encrypted "secrets" field.
 _SECRET_FIELDS = ("token", "asr_api_key", "api_keys")
-
-
-class _DataBlob(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_char))]
-
-
-def _dpapi(data: bytes, *, protect: bool) -> bytes:
-    """Encrypt or decrypt with the key Windows keeps for the signed-in user account."""
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
-    src, out = _DataBlob(len(data), ctypes.create_string_buffer(data, len(data))), _DataBlob()
-    if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):  # 1: never open a dialog
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return ctypes.string_at(out.data, out.size)
-    finally:
-        ctypes.WinDLL("kernel32").LocalFree(out.data)
 
 
 def _load_saved_win_settings() -> dict[str, Any]:
