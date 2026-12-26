@@ -3,6 +3,13 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// In Gradle, not in package_apk.sh, so an APK built directly with Gradle carries them too.
+def licenseAssets = tasks.register('licenseAssets', Sync) {
+    from "$rootDir/../LICENSE", "$rootDir/../THIRD_PARTY_NOTICES.txt"
+    into layout.buildDirectory.dir('licenseAssets')
+}
+tasks.named('preBuild') { dependsOn licenseAssets }
+
 android {
     namespace 'ai.miniskydive.app'
     compileSdk 34
@@ -17,6 +24,8 @@ android {
             abiFilters "arm64-v8a"
         }
     }
+
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('licenseAssets')
 
     androidResources {
         noCompress 'onnx'
