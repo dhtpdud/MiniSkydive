@@ -2,7 +2,7 @@
   <h1>Skydive-Arena</h1>
   <p><strong>面向全双工实时人机桌面协作的受控交互评测基准</strong></p>
   <p>
-    <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 论文 (arXiv)</a> &nbsp;|&nbsp; <a href="../README.zh-CN.md">← 返回 MiniSkydive 主页</a>
+    <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 论文 (arXiv)</a> &nbsp;|&nbsp; <a href="https://huggingface.co/spaces/lxysl/skydive-arena">🤗 在线试玩</a> &nbsp;|&nbsp; <a href="../README.zh-CN.md">← 返回 MiniSkydive 主页</a>
   </p>
 </div>
 
@@ -15,6 +15,8 @@
 ---
 
 ## 快速开始
+
+**在线试玩**：全部 13 款任务已部署在 [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena)。整页版本请打开 [lxysl-skydive-arena.static.hf.space](https://lxysl-skydive-arena.static.hf.space/?lang=zh)，让 Agent 测评时也用这个地址。
 
 ### 1. 浏览器直接运行与评测（100% 离线运行，零依赖）
 

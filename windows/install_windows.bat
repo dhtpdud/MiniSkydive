@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0\.."
 
-echo ==> MiniSkydive Windows 10/11 Installer
+echo [MiniSkydive] MiniSkydive Windows 10/11 Installer
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3.11+ not found in PATH. Install Python 3.11 or 3.12 from python.org ^(check "Add Python to PATH"^).

@@ -6,6 +6,7 @@
   <p>
     <a href="https://arxiv.org/pdf/2612.35593"><img src="https://img.shields.io/badge/arXiv-2612.35593-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv Paper (2612.35593)" /></a>
     <a href="skydive-arena"><img src="https://img.shields.io/badge/Benchmark-Skydive--Arena%20(13%20Tasks)-ea580c?style=flat-square&logo=googlechrome&logoColor=white" alt="Skydive-Arena Benchmark" /></a>
+    <a href="https://huggingface.co/spaces/lxysl/skydive-arena"><img src="https://img.shields.io/badge/Hugging%20Face-Try%20Arena%20Online-ffd21e?style=flat-square&logo=huggingface&logoColor=white" alt="Try Skydive-Arena online on Hugging Face Spaces" /></a>
     <br />
     <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg"><img src="https://img.shields.io/badge/macOS-.dmg-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
     <a href="docs/windows.md"><img src="https://img.shields.io/badge/Windows-.exe-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows App (.exe)" /></a>
@@ -24,7 +25,7 @@
 </div>
 
 <p align="center">
-  [<a href="https://miniskydive.github.io">🌐 Project Homepage</a>] &nbsp;|&nbsp; [<a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a>] &nbsp;|&nbsp; [<a href="skydive-arena">🏟️ Skydive-Arena Benchmark</a>]
+  [<a href="https://miniskydive.github.io">🌐 Project Homepage</a>] &nbsp;|&nbsp; [<a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a>] &nbsp;|&nbsp; [<a href="skydive-arena">🏟️ Skydive-Arena Benchmark</a>] &nbsp;|&nbsp; [<a href="https://huggingface.co/spaces/lxysl/skydive-arena">🤗 Try Arena Online</a>]
   <br />
   [<a href="https://youtu.be/8TUHeB0NAtU">📽️ Demo Video (English)</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/d3icdHYXgNI">📽️ 演示视频（中文）</a>]
 </p>
@@ -66,6 +67,7 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 
 Existing desktop suites freeze the environment while an agent thinks, whereas streaming dialogue benchmarks exclude GUI control. To bridge this evaluation gap, we introduce [**Skydive-Arena**](skydive-arena) — a controlled real-time desktop benchmark of **13 interactive tasks** across **5 capability categories** (**A: Dynamic Vision**, **B: Audio-Visual Coordination**, **C: Real-Time Collaboration**, **D: Long-Horizon Memory**, and **E: Comprehensive Challenges**). Every task runs under a deterministic **non-blocking world clock** with pre-synthesized bilingual speech/audio streams, a black-box screen/audio + mouse/keyboard interface, manually calibrated multi-level difficulty ladders, and objective **1,000-point programmatic scoring**.
 
+- **Play Online**: Try all 13 tasks in your browser on [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena), with nothing to download.
 - **Play or Evaluate Locally**: All 13 interactive environments (including WebGL 2 + MuJoCo 3D physics and Univer Sheets) run **100% offline** in any desktop browser (`open skydive-arena/index.html?lang=en`), with built-in standardized agent prompts and programmatic JSON score export in [**`skydive-arena/`**](skydive-arena).
 
 <br />
@@ -261,11 +263,10 @@ Try “Circle this button on screen” for a temporary overlay, or “Draw a cir
 
 ## Community
 
-Scan a group QR code with WeChat to join the MiniSkydive Discussion Group: Group 3 (valid until December 30, 2026) or Group 2 (valid until December 28, 2026). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.
+Scan the group QR code with WeChat to join the MiniSkydive Discussion Group 4 (valid until January 1, 2027). If that doesn't work, add **MiniSkydive群助手** (group assistant) as a friend, and it will invite you in.
 
 <p>
-  <a href="assets/wechat-group-3.png"><img src="assets/wechat-group-3.png" height="280" alt="WeChat QR code for MiniSkydive Discussion Group 3" /></a>
-  <a href="assets/wechat-group-2.png"><img src="assets/wechat-group-2.png" height="280" alt="WeChat QR code for MiniSkydive Discussion Group 2" /></a>
+  <a href="assets/wechat-group-4.png"><img src="assets/wechat-group-4.png" height="280" alt="WeChat QR code for MiniSkydive Discussion Group 4" /></a>
   <a href="assets/wechat-assistant.png"><img src="assets/wechat-assistant.png" height="280" alt="WeChat QR code for the MiniSkydive group assistant" /></a>
 </p>
 
