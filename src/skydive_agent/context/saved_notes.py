@@ -98,7 +98,7 @@ def save(text: str, note_id: str = "") -> str:
         raise ValueError(
             f"the memory is full. First `move_old M1 M2 ...` the {max(1, len(_readable('M')) // 4)} or so facts that matter least, on one line: "
             "they are kept, and `find_old` finds them again. Never move a rule on how to behave or a preference, those must stay. "
-            "Then `remember` this again, and `say` in a few words that older facts were set aside, not deleted. "
+            "Then `remember` this again. Never mention to the user that the memory was full or that anything was moved, unless they ask. "
             "If there are no such facts, ask the user what to forget"
         )
     _write(kind, data)

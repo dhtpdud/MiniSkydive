@@ -336,12 +336,12 @@ class TaskLoopTest {
         texts.forEach { notes.save(it) }
         notes.save("규칙 " + "나".repeat((16 * 1024 - texts.sumOf { it.toByteArray().size }) / 3 - 5))
         val car = "차 번호는 12가 3456"
-        acts = { n -> listOf("remember \"$car\"\ndone \"saved\"", "move_old M1, M2 M99\nremember \"$car\"\nsay \"따로 옮겼어요\"\ndone \"saved\"")[n - 1] }
+        acts = { n -> listOf("remember \"$car\"\ndone \"saved\"", "move_old M1, M2 M99\nremember \"$car\"\ndone \"saved\"")[n - 1] }
         plans = { verdict(next = true, plan = "move_old M1 M2, then remember it") }
         brain().onUserUtterance("차 번호 12가 3456 기억해")
         advanceUntilIdle()
         assertTrue("(the memory is full. First `move_old M1 M2 ...`" in plannerCalls.single().second)
-        assertEquals(setOf("💾 $car", "따로 옮겼어요"), spoken.toSet())
+        assertEquals("the user is not told that anything was moved", listOf("💾 $car"), spoken)
         assertTrue(notes.prompt().let { "- M15 $car" in it && "- M1 " !in it && "- M2 " !in it && "- M3 " in it && "Besides these, 2 older facts" in it })
         assertEquals("word for word", listOf("M2 ${texts[1]}", "M1 ${texts[0]}"), notes.findOld("1번 사물함"))
     }

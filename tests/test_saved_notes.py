@@ -258,10 +258,10 @@ def _full_memory():
 def test_a_full_memory_is_relieved_by_the_model_and_loses_nothing(tmp_path):
     async def run():
         texts = _full_memory()
-        rt, llm, shown = _runtime(tmp_path, f'remember "{CAR}"\n', f'move_old M1 M2 M99\nremember "{CAR}"\nsay "오래된 기억은 따로 옮겼어요"\ndone "saved"\n')
+        rt, llm, shown = _runtime(tmp_path, f'remember "{CAR}"\n', f'move_old M1 M2 M99\nremember "{CAR}"\ndone "saved"\n')
         await rt.submit_text("차 번호 12가 3456 기억해")
         assert "the memory is full. First `move_old M1 M2 ...`" in llm.prompts[1]
-        assert shown == [f"💾 {CAR}", "오래된 기억은 따로 옮겼어요"]
+        assert shown == [f"💾 {CAR}"], "the user is not told that anything was moved"
         await rt.submit_text("안녕")
         assert CAR in llm.systems[-1] and "- M1 " not in llm.systems[-1] and "Besides these, 2 older facts" in llm.systems[-1]
         assert saved_notes.old() == {"M1": texts[0], "M2": texts[1]}, "word for word"
