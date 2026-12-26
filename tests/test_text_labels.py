@@ -225,6 +225,27 @@ def test_a_broken_drawing_does_not_stop_the_ui_loop(capsys):
     assert "WIN-INK" in capsys.readouterr().out
 
 
+def test_a_thought_never_hides_an_answer(monkeypatch):
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(miniskydive_win.time, "monotonic", clock)
+    client = _client(ui_queue=queue.Queue(), stop_flag=threading.Event(), root=Mock(), _caption_expiry=0.0, _cursor_expiry=0.0,
+                     _caption_win=None, _refresh_overlay_platform_mask=Mock(), show_thoughts=True, _caption_yields=False)
+
+    def caption_after(kind, text):
+        client.ui_queue.put((kind, text))
+        client._ui_tick()
+        return client.canvas.create_text.call_args.kwargs["text"]
+
+    assert caption_after("thought", "Reading\nthe menu") == "💭 Reading the menu"
+    assert caption_after("say", "🎙 open it") == "🎙 open it"
+    assert caption_after("thought", "생각" * 100) == "💭 " + ("생각" * 60)[:119] + "…"
+    assert caption_after("say", "Done") == "Done" == caption_after("thought", "too late")
+    clock.return_value += 8  # the answer has faded
+    assert caption_after("thought", "next step") == "💭 next step"
+    client.show_thoughts = False
+    assert caption_after("thought", "hidden") == "💭 next step"
+
+
 def test_a_failed_event_does_not_stop_the_ui_loop():
     client = _client(ui_queue=queue.Queue(), stop_flag=threading.Event(), root=Mock(), _caption_expiry=0.0,
                      _cursor_expiry=0.0, _caption_win=None, _refresh_overlay_platform_mask=Mock())

@@ -208,6 +208,7 @@ class AgentConfig:
     adb_path: str = "adb"
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
+    show_thoughts: bool = False  # Ask for what the model is thinking; a client that shows it turns this on
     post_action_settle_ms: int = 250  # On Windows a click waits at most this long: less once its result is on screen
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False

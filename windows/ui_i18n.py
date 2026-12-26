@@ -141,6 +141,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "Behavior",
         "sw_cursor": "Show the virtual AI cursor",
         "sw_caption": "Show short replies and voice transcripts as captions",
+        "sw_thoughts": "Show what the AI is thinking as captions",
         "sw_recordings": "Show captions and drawings in OBS and screen sharing",
         "sw_keep_requests": "Keep ongoing requests after a restart",
         "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
@@ -353,6 +354,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "交互",
         "sw_cursor": "显示虚拟 AI 光标",
         "sw_caption": "用底部字幕显示简短回复和语音转写",
+        "sw_thoughts": "用字幕显示 AI 的思考过程",
         "sw_recordings": "在 OBS 录制和屏幕共享中显示字幕与标注",
         "sw_keep_requests": "重启后继续执行持续性要求",
         "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
@@ -564,6 +566,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "동작",
         "sw_cursor": "가상 AI 커서 표시",
         "sw_caption": "짧은 답변과 음성 인식 내용을 자막으로 표시",
+        "sw_thoughts": "AI가 생각하는 과정을 자막으로 표시",
         "sw_recordings": "OBS 녹화·화면 공유에 자막과 그림 표시",
         "sw_keep_requests": "계속 하라고 한 일을 재시작 후에도 이어가기",
         "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "
