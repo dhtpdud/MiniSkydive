@@ -1,7 +1,7 @@
 """The helper agents' own screen: a second Windows session of the same user, shown in a window (a "child session").
 
 `screen.ps1` turns it on and shows it, `worker.py` runs inside it and carries out what the helpers do. This is the
-brain's end: it starts and ends the screen and talks to the worker.
+brain's end: it opens the screen when an agent needs it and talks to the worker. The user closes it, with its window.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ class AgentScreen:
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.texts: dict[str, str] = {}  # the window's words in the user's language, English without them
         self._stopping = False  # told to go away, which takes the window a moment
+        self._lost = False  # the worker has gone and does not come back, even if the window is still there
         self._lines: list[str] = []
         self.closed = False  # the user closed it or did not want it, so it does not open by itself until this is reset
 
@@ -67,14 +68,14 @@ class AgentScreen:
         except OSError:
             return ""
 
-    def start(self, texts: dict[str, str]) -> None:
-        """Show the window that asks for approval and the Windows password. `texts`: its words in the user's language."""
+    def start(self) -> None:
+        """Show the window that asks for approval and the Windows password."""
         if self.state != "off":
             return
-        self.closed = self._stopping = False
+        self.closed = self._stopping = self._lost = False
         self._token = secrets.token_urlsafe(24)
         self._folder = Path(tempfile.mkdtemp(prefix="miniskydive-screen-"))
-        (self._folder / "texts.json").write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
+        (self._folder / "texts.json").write_text(json.dumps(self.texts, ensure_ascii=False), encoding="utf-8")
         python = Path(sys.executable).with_name("pythonw.exe")
         self._viewer = subprocess.Popen(
             [
@@ -94,6 +95,8 @@ class AgentScreen:
 
     async def open(self) -> None:
         """Turn it on for work that needs it, which asks the user, and wait until it can be used."""
+        if self._lost and self.state != "off":
+            raise ScreenGone("the AI's own screen has stopped working, and the user has to close its window before a new one can open")
         asked = waited = False
         end = asyncio.get_running_loop().time() + _OPEN_S
         try:
@@ -101,7 +104,7 @@ class AgentScreen:
                 if self.state == "off":
                     if waited:
                         break  # the user said no
-                    self.start(self.texts)
+                    self.start()
                     self.show(self._lines)  # what it is for
                     asked = True
                 waited = not self._stopping
@@ -112,7 +115,7 @@ class AgentScreen:
             raise
         if not self.ready:
             self.closed = True
-            raise ScreenGone("the AI's own screen was not opened, or was closed by the user")
+            raise ScreenGone("the AI's own screen was not opened, or was closed by the user" + (f" ({self.error})" if self.error else ""))
 
     def stop(self) -> None:
         """Ask the window to close; that signs the agents' session out and undoes what turning it on changed."""
@@ -153,7 +156,7 @@ class AgentScreen:
         finally:
             self._worker = None
             if not self._stopping:  # else something newer may be waiting to open it again
-                self.closed = True
+                self.closed = self._lost = True
             for waiting in self._answers.values():
                 if not waiting.done():
                     waiting.set_exception(ScreenGone("the agents' screen was turned off"))

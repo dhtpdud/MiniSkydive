@@ -156,7 +156,7 @@ public class Wts {
         $t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.ExecutionTimeLimit = 'PT0S'
         $a = $t.Actions.Create(0); $a.Path = $Python
         $a.Arguments = "`"$(Join-Path $PSScriptRoot 'worker.py')`" `"$Url`" $inside `"$Dir\worker.log`""
-        # shortcut: a worker that crashes is not started again, the user turns the screen off and on. Restart it here if that happens
+        # shortcut: a worker that crashes is not started again, the user closes the window and a new one opens. Restart it here if that happens
         [void]$root.RegisterTaskDefinition($task, $t, 6, $null, $null, 3).RunEx($null, 4, [int]$inside, $null)
         Write-Log "worker started in session $inside"
       }
@@ -209,7 +209,7 @@ public class AgentScreen : Form {
   string P(string name) { return Path.Combine(dir, name); }
   void Log(string s) { try { File.AppendAllText(P("viewer.log"), DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8); } catch (IOException) { } }
   void Say(string s) { if (words.Text != s) words.Text = s; }
-  // What it is opened for, when an agent needs it. Nothing if the user turned it on
+  // What it is opened for
   string Work() {
     try { return "\r\n" + File.ReadAllText(P("status.txt"), Encoding.UTF8); } catch (IOException) { return ""; }
   }

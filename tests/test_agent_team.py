@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -275,7 +276,7 @@ class _Screen(AgentScreen):
     def state(self):
         return "on" if self.on else "starting" if self.asked and self.grant is None else "off"
 
-    def start(self, texts):
+    def start(self):
         assert self.state == "off"
         self.closed, self.asked, self.grant = False, self.asked + 1, None
 
@@ -464,6 +465,7 @@ def test_the_app_session_tells_the_user_and_stop_stops_the_helpers(tmp_path, mon
                 titles.append(data["title"])
         session = next(iter(app.state.sessions._app_sessions.values()))
         assert "맡겼어요" in said and set(titles) == {"두 곳 비교해줘"} and not session._awake
+        assert app.state.agent_screen.on  # it is the user who closes it, so that the next job needs no password
         stopped = []
 
         async def stop():
@@ -483,17 +485,22 @@ def test_only_the_right_worker_gets_in(tmp_path):
     screen = app.state.agent_screen
     screen._token = "right"
     with TestClient(app) as client:
-        assert client.get("/v1/agent-screen").json()["state"] in ("off", "unsupported")
         for token in ("", "?token=wrong"):
             with pytest.raises(Exception), client.websocket_connect("/v1/agent-screen/worker" + token) as ws:
                 ws.receive_json()
         with client.websocket_connect("/v1/agent-screen/worker?token=right"):
-            assert client.get("/v1/agent-screen").json()["state"] in ("on", "unsupported") and screen.ready
+            assert screen.ready
+            screen._folder, screen._viewer = tmp_path, SimpleNamespace(poll=lambda: None)
         for _ in range(100):
             if not screen.ready:
                 break
             time.sleep(0.02)
         assert not screen.ready
+        if sys.platform == "win32":  # a window that is left over does not make the next job wait for it
+            with pytest.raises(ScreenGone, match="close its window"):
+                asyncio.run(asyncio.wait_for(screen.open(), 5))
+        assert not (tmp_path / "stop.flag").exists()
+        screen._viewer = None
 
 
 def test_reports_of_helpers_are_not_remembered_as_words_of_the_user(tmp_path):
@@ -1021,7 +1028,7 @@ def test_opening_the_own_screen_while_it_is_still_closing(tmp_path, monkeypatch)
             return 0 if self.gone else None
 
     class _Real(AgentScreen):
-        def start(self, texts):
+        def start(self):
             assert self.state == "off"
             self.closed = self._stopping = False
             self._viewer, self._folder = _Window(), tmp_path / str(len(windows))
@@ -1049,9 +1056,10 @@ def test_opening_the_own_screen_while_it_is_still_closing(tmp_path, monkeypatch)
         assert len(windows) == 2 and screen.state == "starting"
         third = asyncio.create_task(screen.open())
         await asyncio.sleep(0.05)
+        (tmp_path / "1" / "error.txt").write_text("승인이 필요합니다.", encoding="utf-8")
         screen._viewer.gone = True  # the user says no
         for waiting in (second, third):
-            with pytest.raises(ScreenGone, match="not opened"):
+            with pytest.raises(ScreenGone, match="not opened.*승인이 필요"):  # the AI tells the user why
                 await waiting
         assert len(windows) == 2
 

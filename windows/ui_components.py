@@ -205,7 +205,6 @@ def read_settings_file(text):
 class RichWindowsUIMixin:
     wake_word = ""  # shown in hints; empty when the brain needs no wake word
     voice_enrolled = False
-    agent_screen_state, agent_screen_error = None, ""  # of the helper agents; None = not heard from the brain
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _export_keys = False  # ticked anew each time
 
@@ -2327,7 +2326,6 @@ class RichWindowsUIMixin:
         if self._settings_win is None:
             self._settings_win = self._window(self._t("settings_title"), 680, 500)
             self._settings_win.protocol("WM_DELETE_WINDOW", self._close_settings)
-            self._watch_agent_screen(self._settings_win)
         self._close_drawer()
         self._start_form()
         self._draw_settings()
@@ -2439,15 +2437,14 @@ class RichWindowsUIMixin:
                                           "wake_standby", "mode", "own_screen",
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
-                    self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode], self.agent_screen_state,
+                    self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
                     dict(self._has_secret), self._token_saved(), self._asr_key_fits(), self._models,
                     self._probe_message(), self._notice, self._saving, self.voice_enrolled, self._made_modes)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings,
-                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb,
-                    self.agent_screen_state, self.agent_screen_error)
+                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb)
         return ()
 
     def _is_stale(self, tab):
@@ -2562,19 +2559,6 @@ class RichWindowsUIMixin:
         self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
         self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),
                     justify="left").pack(anchor="w", pady=(0, sp(7)))
-        if self.agent_screen_state not in (None, "unsupported"):  # None = not heard from the brain yet
-            state = self.agent_screen_state
-            group = self._group(body, "grp_agents")
-            row = self._row(group, "lbl_agent_screen", 46)
-            self._button(row, t("btn_turn_on" if state == "off" else "btn_turn_off"),
-                         lambda: self._ask_agent_screen(on=state == "off")).pack(side="right")
-            self._label(row, t("agent_screen_" + state), 12, color="emerald" if state == "on" else "secondary").pack(
-                side="right", padx=sp(9))
-            if self.agent_screen_error:
-                self._label(group, self.agent_screen_error, 12, color="rose", wraplength=sp(420),
-                            justify="left").pack(anchor="w", pady=(0, sp(7)))
-            self._label(group, t("desc_agent_screen"), 12, color="secondary", wraplength=sp(420),
-                        justify="left").pack(anchor="w", pady=(0, sp(7)))
         group = self._group(body, "grp_routes")
 
         def choose(key):
@@ -2606,39 +2590,6 @@ class RichWindowsUIMixin:
         self._checkbox(row, t("chk_export_keys"), self._export_keys, include).pack(side="right", padx=sp(12))
         self._button(self._row(group, "lbl_import", 46), t("btn_import"), self._import_settings).pack(side="right")
         include(self._export_keys)
-
-    def _ask_agent_screen(self, on=None):
-        """Turn the helper agents' screen on or off, or only ask how it stands (`on=None`)."""
-        data = None
-        if on is not None:
-            texts = agent_window_texts(self.ui_language_pref)
-            data = json.dumps({"on": on, "texts": texts}).encode("utf-8")
-
-        def ask():
-            try:
-                req = urllib.request.Request(self._http_base() + "/v1/agent-screen", data=data,
-                                             headers={"Content-Type": "application/json"})
-                with self._opener_ref.open(req, timeout=3) as resp:
-                    reply = json.loads(resp.read())
-            except (OSError, ValueError):
-                return  # no brain, or one from before there was such a screen
-
-            def show():
-                now = reply.get("state"), reply.get("error") or ""
-                if now != (self.agent_screen_state, self.agent_screen_error):
-                    self.agent_screen_state, self.agent_screen_error = now
-                    if self._settings_win:
-                        self._draw_settings()
-
-            self.ui_queue.put(("ui_callback", show))
-
-        threading.Thread(target=ask, daemon=True).start()
-
-    def _watch_agent_screen(self, win):
-        """Keep the settings up to date while they are open."""
-        if self._settings_win is win:
-            self._ask_agent_screen()
-            self.root.after(1500, self._watch_agent_screen, win)
 
     def _permissions(self, body):
         sp, t = self._sp, self._t

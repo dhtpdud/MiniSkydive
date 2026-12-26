@@ -219,7 +219,7 @@ def build_system_prompt(
     at_once = f"by up to {agents} helper agents at the same time." if agents else "one after another. One line is usually enough."
     where = "on web pages in a hidden browser of your own, where the user is not signed in"
     where += ", on files and with commands, and in other apps on a second screen with a mouse and keyboard of its own" if apps else ", and on files and with commands"
-    opens = "\n     * If the user only wants the result, work in an app that is not open here, like filling in a file, goes there too, so that they keep their mouse. What they want to see or use themselves (\"open Notepad\", \"play a song\") is done here. The second screen stays closed until a job needs it. The user then has to approve it and enter the Windows password: if a job is sure to need one, say so in your `say`."
+    opens = "\n     * If the user only wants the result, work in an app that is not open here, like filling in a file, goes there too, so that they keep their mouse. What they want to see or use themselves (\"open Notepad\", \"play a song\") is done here. The second screen stays closed until a job needs it. The user then has to approve it and enter the Windows password: if a job is sure to need one, say so in your `say`. Once open, it stays open for later jobs, and only the user closes it, with the X of its window."
     for mark, text in (("__AT_ONCE__", at_once), ("__WHERE__", where), ("__OPENS__", opens if apps else ""), ("__ONLY_HERE__", "" if apps else ", or any other app")):
         template = template.replace(mark, text)
     return (

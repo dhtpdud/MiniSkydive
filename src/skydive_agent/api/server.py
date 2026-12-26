@@ -692,17 +692,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             im.save(buf, format="JPEG", quality=60)
             return Response(buf.getvalue(), media_type="image/jpeg")
 
-    async def agent_screen_state(req: Request) -> JSONResponse:
-        if req.method == "POST":
-            if not _is_loopback_request(req):  # it asks for the Windows password of whoever sits at this PC
-                return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
-            body = await req.json()
-            if body.get("on") is True and agent_screen.state != "unsupported":
-                agent_screen.start({str(k): str(v) for k, v in (body.get("texts") or {}).items()})
-            elif body.get("on") is False:
-                agent_screen.stop()
-        return JSONResponse({"state": agent_screen.state, "error": agent_screen.error})
-
     async def shutdown_server(req: Request) -> JSONResponse:
         if not _is_loopback_request(req):
             return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
@@ -764,7 +753,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/control/stop", control_stop, methods=["POST"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
-            Route("/v1/agent-screen", agent_screen_state, methods=["GET", "POST"]),
             WebSocketRoute("/v1/agent-screen/worker", agent_screen.serve),
         ],
         lifespan=lifespan,

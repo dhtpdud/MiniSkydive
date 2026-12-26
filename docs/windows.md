@@ -36,7 +36,7 @@ A model profile is a brain: a server, a key and a model. An agent is who works w
 
 - **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, two more settings are here, and they stay when you pick another agent:
   - **Maximum sub-agents**: the most sub-agents it may have at work at the same time, also while it works on your screen itself, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
-  - **AI's own screen**: whether an agent that needs a mouse and keyboard may open the AI's own screen for it instead of taking yours, see below.
+  - **AI's own screen**: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours, see below. The AI opens it when it needs it, and you close it.
 - **Agent profiles** lists them all. *Normal* and *Deep* are there to start with, and you can add, copy and delete agents, or click one to change it. That does not change the default.
 
 Each agent has:
@@ -68,19 +68,19 @@ What a sub-agent needs decides where it works:
 | Other apps, so a mouse and keyboard | on the AI's own screen, which opens for it | yes, they take turns with one mouse and keyboard |
 
 - The hidden browser is not signed in to your accounts, and everything in it is gone when the job ends. What it downloads stays in the folder of the job.
-- Some sites do not let a hidden browser in. MiniSkydive does not try to get around that: it opens the page in the ordinary browser on the AI's own screen if that is on, and otherwise tells you or opens that screen if the job cannot do without the page.
+- Some sites do not let a hidden browser in. MiniSkydive does not try to get around that: it opens the page in the ordinary browser on the AI's own screen if that is open, and otherwise tells you or opens that screen if the job cannot do without the page.
 - To stop the work, press **Stop** or `Esc` × 2, or say "stop". If you never want it, set **Maximum sub-agents** to 0 and **AI's own screen** to **Don't allow**.
 
 ## The AI's own screen
 
-If an agent needs a mouse and keyboard, this screen opens for it, so that yours stay free. If none does, it stays closed. You can also turn it on beforehand under **Settings → General → AI's own screen**. It is a second Windows session of this PC, shown in a window you can cover or minimize, so your own mouse and keyboard stay free. Sub-agents share one mouse and keyboard there and take turns with it.
+If an agent needs a mouse and keyboard, this screen opens for it, so that yours stay free. If none does, it stays closed. The AI opens it by itself, and it then stays open, so that you need not sign in again for the next job. Close it with the X of its window when you no longer want it. The setting **AI's own screen** with the default agent only decides whether the AI may use such a screen. It is a second Windows session of this PC, shown in a window you can cover or minimize, so your own mouse and keyboard stay free. Sub-agents share one mouse and keyboard there and take turns with it.
 
 - Windows and sign-ins that are open on your own screen do not exist there. Work on those is still done on your screen, with your mouse and keyboard.
 - If you say no or close the window, MiniSkydive tells you what it could not do, and does not ask again for the same request.
 - Opening it asks for administrator approval and the password of your Windows account (with a Microsoft account, its password; a PIN does not work). MiniSkydive never sees or stores the password.
 - While it signs in (about 90 seconds), the programs that start with Windows are switched off, so that none of them runs twice. They are switched back on afterwards, or at the next start of Windows if the PC was turned off meanwhile.
 - The browser there is a separate one that is not signed in to your accounts.
-- Turning the screen off closes every program inside, and what was not saved is lost.
+- Closing the screen closes every program inside, and what was not saved is lost. It also closes when MiniSkydive ends.
 - If the right password is refused, this PC may only remember an older one. Run `runas /user:"MicrosoftAccount\YOUR E-MAIL" winver` once in a terminal, then try again.
 
 ### Interpreting local event logs

@@ -94,7 +94,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI's own screen",
         "opt_allow": "Allow",
         "opt_deny": "Don't allow",
-        "desc_own_screen": "When an agent needs a mouse and keyboard, it opens a screen of its own instead of taking yours. If none needs them, that screen stays closed. Opening it takes administrator approval and your Windows password. Windows that are already open on your screen can only be used there.",
+        "desc_own_screen": "Whether the AI may open a screen of its own (a second Windows screen) when an agent needs a mouse and keyboard, instead of taking yours. It opens that screen by itself, and only if an agent needs it. Opening it takes administrator approval and your Windows password. It then stays open, so that you need not sign in again for the next job, until you close its window with the X. While it signs in (about 90 seconds), the programs that start with Windows are switched off, so that none of them runs twice. Windows that are already open on your screen can only be used there.",
         "lbl_use_for": "Use it for",
         "ph_use_for": "e.g. quick lookups and price checks",
         "desc_use_for": "The default agent reads this when it chooses an agent for a job.",
@@ -171,18 +171,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
                               "MiniSkydive starts. Tell it to stop, or press Stop or Esc × 2, and it forgets them. "
                               "Makes more AI calls while it is on.",
-        "grp_agents": "AI's own screen",
-        "lbl_agent_screen": "Second Windows screen",
-        "btn_turn_on": "Turn on",
-        "btn_turn_off": "Turn off",
-        "agent_screen_off": "Off",
-        "agent_screen_starting": "Turning on…",
-        "agent_screen_on": "On",
-        "desc_agent_screen": "The AI and its sub-agents use apps on a second screen of this PC while you keep using your mouse and keyboard. "
-                             "It opens by itself when an agent needs a mouse and keyboard, and you can also turn it on here beforehand. "
-                             "Whether they may, and how many at once, is set with the default agent. Turning it on needs "
-                             "administrator approval and your Windows password. While it signs in (about 90 seconds), the programs that "
-                             "start with Windows are switched off, so that none of them runs twice.",
         "agent_window_title": "MiniSkydive – AI's screen",
         "agent_window_approve": "Approve the administrator prompt. It may be flashing in the taskbar.",
         "agent_window_preparing": "Getting the screen ready…",
@@ -352,7 +340,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI 专用屏幕",
         "opt_allow": "允许",
         "opt_deny": "不允许",
-        "desc_own_screen": "当智能体需要使用鼠标和键盘时，会打开自己的屏幕，而不占用您的。不需要时不会打开。打开时需要管理员批准和 Windows 密码。已经在您屏幕上打开的窗口只能在您的屏幕上操作。",
+        "desc_own_screen": "当智能体需要使用鼠标和键盘时，是否允许 AI 打开自己的屏幕（第二个 Windows 屏幕），而不占用您的。AI 会自行打开，不需要时不会打开。打开时需要管理员批准和 Windows 密码。打开后会一直保持，下次使用无需再次登录，直到您点击该窗口的 X 关闭。登录期间（约 90 秒）会暂时关闭随 Windows 启动的程序，以免它们重复运行。已经在您屏幕上打开的窗口只能在您的屏幕上操作。",
         "lbl_use_for": "适用场景",
         "ph_use_for": "例如：简单查询和比价",
         "desc_use_for": "默认智能体为任务选择智能体时会参考这句话。",
@@ -428,16 +416,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "sw_keep_requests": "重启后继续执行持续性要求",
         "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
                               "让它停下，或按停止键或 Esc × 2，就会忘记。开启后会更频繁地调用 AI。",
-        "grp_agents": "AI 专用屏幕",
-        "lbl_agent_screen": "第二个 Windows 屏幕",
-        "btn_turn_on": "开启",
-        "btn_turn_off": "关闭",
-        "agent_screen_off": "已关闭",
-        "agent_screen_starting": "正在开启…",
-        "agent_screen_on": "已开启",
-        "desc_agent_screen": "您继续使用鼠标和键盘时，AI 及其子智能体在这台电脑的第二个屏幕上使用应用。智能体需要鼠标和键盘时会自动打开，也可以在这里提前开启。"
-                             "是否允许以及可同时工作的数量在默认智能体处设置。开启时需要管理员批准和 Windows 密码。"
-                             "登录期间（约 90 秒）会暂时关闭随 Windows 启动的程序，以免它们重复运行。",
         "agent_window_title": "MiniSkydive – AI 专用屏幕",
         "agent_window_approve": "请在管理员提示中选择“是”。它可能正在任务栏中闪烁。",
         "agent_window_preparing": "正在准备屏幕…",
@@ -607,7 +585,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI 전용 화면",
         "opt_allow": "허용",
         "opt_deny": "허용 안 함",
-        "desc_own_screen": "에이전트가 마우스와 키보드를 써야 하면, 내 것을 가져가지 않고 전용 화면을 열어 거기서 합니다. 그럴 일이 없으면 열지 않습니다. 열 때 관리자 승인과 Windows 암호가 필요합니다. 이미 내 화면에 열려 있는 창은 내 화면에서만 다룰 수 있습니다.",
+        "desc_own_screen": "에이전트가 마우스와 키보드를 써야 할 때, 내 것을 가져가는 대신 AI가 전용 화면(두 번째 Windows 화면)을 열어도 되는지 정합니다. 필요할 때 AI가 스스로 열고, 그럴 일이 없으면 열지 않습니다. 열 때 관리자 승인과 Windows 암호가 필요합니다. 한 번 열리면 다음 일에도 다시 로그인하지 않고 쓰며, 다 쓴 뒤 그 창의 X를 눌러 닫으면 됩니다. 로그인하는 약 90초 동안은 Windows와 함께 시작되는 프로그램이 두 번 켜지지 않도록 자동 실행을 잠시 꺼 둡니다. 이미 내 화면에 열려 있는 창은 내 화면에서만 다룰 수 있습니다.",
         "lbl_use_for": "이럴 때 사용",
         "ph_use_for": "예: 간단한 검색과 가격 확인",
         "desc_use_for": "기본 에이전트가 일을 맡길 하위 에이전트를 고를 때 읽습니다.",
@@ -684,18 +662,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "
                               "그만하라고 말하거나 중지 버튼 또는 Esc × 2를 누르면 잊습니다. "
                               "켜 두면 AI를 더 자주 호출합니다.",
-        "grp_agents": "AI 전용 화면",
-        "lbl_agent_screen": "두 번째 Windows 화면",
-        "btn_turn_on": "켜기",
-        "btn_turn_off": "끄기",
-        "agent_screen_off": "꺼짐",
-        "agent_screen_starting": "켜는 중…",
-        "agent_screen_on": "켜짐",
-        "desc_agent_screen": "내가 마우스와 키보드를 계속 쓰는 동안, AI와 하위 에이전트가 이 PC의 두 번째 화면에서 앱을 씁니다. "
-                             "에이전트가 마우스와 키보드를 써야 할 때 저절로 열리고, 여기서 미리 켜 둘 수도 있습니다. "
-                             "이 화면을 쓸지, 몇이 동시에 일할지는 기본 에이전트 설정에서 정합니다. "
-                             "켤 때 관리자 승인과 Windows 암호가 필요합니다. 로그인하는 약 90초 동안은 Windows와 함께 시작되는 "
-                             "프로그램이 두 번 켜지지 않도록 자동 실행을 잠시 꺼 둡니다.",
         "agent_window_title": "MiniSkydive – AI 전용 화면",
         "agent_window_approve": "관리자 승인 창에서 ‘예’를 눌러 주세요. 작업 표시줄에서 깜빡이고 있을 수도 있습니다.",
         "agent_window_preparing": "화면을 준비하는 중…",

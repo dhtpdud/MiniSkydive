@@ -1371,33 +1371,3 @@ def test_glass_text_shadow_is_local_and_does_not_wrap():
     assert alpha.getpixel((25, 17)) == 255
     assert alpha.getpixel((25, 32)) > alpha.getpixel((25, 9)) > 0
     assert alpha.getpixel((18, 17)) == 0
-
-
-def test_turning_the_agents_screen_on_sends_its_words_and_shows_how_it_stands(monkeypatch):
-    import io
-    import queue
-    from unittest.mock import MagicMock
-
-    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
-    client.ui_language_pref, client.ui_queue, client.root = "ko", queue.Queue(), MagicMock()
-    client._http_base = lambda: "http://127.0.0.1:1"
-    client._settings_win, client._draw_settings = (win := MagicMock()), MagicMock()
-    asked, replies = [], [b'{"state": "starting", "error": ""}', b'{"state": "off", "error": "no"}', b"{}"]
-
-    class _Opener:
-        def open(self, req, timeout):
-            asked.append(req)
-            return io.BytesIO(replies.pop(0))
-
-    client._opener_ref = _Opener()
-    client._ask_agent_screen(on=True)
-    client.ui_queue.get(timeout=5)[1]()
-    sent = json.loads(asked[0].data)
-    assert sent["on"] is True and sent["texts"] == {k: ui_i18n.STRINGS["ko"]["agent_window_" + k] for k in ui_i18n.AGENT_WINDOW_TEXTS}
-    assert client.agent_screen_state == "starting" and client._draw_settings.call_count == 1
-
-    client._watch_agent_screen(win)
-    client.ui_queue.get(timeout=5)[1]()
-    assert asked[1].data is None and (client.agent_screen_state, client.agent_screen_error) == ("off", "no")
-    client._watch_agent_screen(MagicMock())  # settings that have been closed since
-    assert len(asked) == 2 and client.root.after.call_count == 1
