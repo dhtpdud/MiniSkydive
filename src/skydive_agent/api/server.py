@@ -315,6 +315,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         wake_words = [w.strip() for w in (words_in if isinstance(words_in, list) else [])
                       if isinstance(w, str) and re.search(r"\w", w)]
 
+        if isinstance(body.get("agent_window"), dict):
+            agent_screen.texts = {str(k): str(v) for k, v in body["agent_window"].items()}
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):

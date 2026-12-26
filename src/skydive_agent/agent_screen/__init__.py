@@ -22,6 +22,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..types import ScreenFrame
 
 _ANSWER_S = 120.0  # Waiting for the mouse included
+_OPEN_S = 600.0  # For the user to approve it and enter the password, and for Windows to sign in
 
 
 class ScreenGone(RuntimeError):
@@ -39,10 +40,14 @@ class AgentScreen:
         self._sending = asyncio.Lock()
         self._ids = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.texts: dict[str, str] = {}  # the window's words in the user's language, English without them
+        self._stopping = False  # told to go away, which takes the window a moment
+        self._lines: list[str] = []
+        self.closed = False  # the user closed it or did not want it, so it does not open by itself until this is reset
 
     @property
     def ready(self) -> bool:
-        return self._worker is not None
+        return self._worker is not None and not self._stopping
 
     @property
     def state(self) -> str:
@@ -66,6 +71,7 @@ class AgentScreen:
         """Show the window that asks for approval and the Windows password. `texts`: its words in the user's language."""
         if self.state != "off":
             return
+        self.closed = self._stopping = False
         self._token = secrets.token_urlsafe(24)
         self._folder = Path(tempfile.mkdtemp(prefix="miniskydive-screen-"))
         (self._folder / "texts.json").write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
@@ -86,13 +92,37 @@ class AgentScreen:
         )
         print(f"[AGENT SCREEN] Starting, logs in {self._folder}", flush=True)
 
+    async def open(self) -> None:
+        """Turn it on for work that needs it, which asks the user, and wait until it can be used."""
+        asked = waited = False
+        end = asyncio.get_running_loop().time() + _OPEN_S
+        try:
+            while not self.ready and not self.closed and asyncio.get_running_loop().time() < end:
+                if self.state == "off":
+                    if waited:
+                        break  # the user said no
+                    self.start(self.texts)
+                    self.show(self._lines)  # what it is for
+                    asked = True
+                waited = not self._stopping
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            if asked and not self.ready:
+                self.stop()  # the work it was for was stopped, so the question goes too
+            raise
+        if not self.ready:
+            self.closed = True
+            raise ScreenGone("the AI's own screen was not opened, or was closed by the user")
+
     def stop(self) -> None:
         """Ask the window to close; that signs the agents' session out and undoes what turning it on changed."""
         if self._folder is not None and self.state != "off":
+            self.closed = self._stopping = True
             (self._folder / "stop.flag").touch()
 
     def show(self, lines: list[str]) -> None:
         """What the helpers are doing, for the bar above their screen."""
+        self._lines = lines
         if self._folder is None:
             return
         try:
@@ -122,6 +152,8 @@ class AgentScreen:
             pass
         finally:
             self._worker = None
+            if not self._stopping:  # else something newer may be waiting to open it again
+                self.closed = True
             for waiting in self._answers.values():
                 if not waiting.done():
                     waiting.set_exception(ScreenGone("the agents' screen was turned off"))

@@ -22,6 +22,7 @@ from skydive_agent.agent_screen import AgentScreen, ScreenGone, worker
 from skydive_agent.agent_screen.browser import HiddenBrowser, SiteRefused
 from skydive_agent.agent_screen.worker import Room, Window
 from skydive_agent.api.server import create_app
+from skydive_agent.api.skydive_session import _AGENT_REPORTS
 from skydive_agent.api.skydive_session import SkydiveAppSession
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, LLMConfig, ModeProfile, VADConfig
@@ -266,8 +267,23 @@ class _Screen(AgentScreen):
         super().__init__(0, lambda: None)
         self.desk, self.hands, self.room = _room()
         self.on, self.shown = True, []
+        self.asked, self.grant = 0, None  # how often the user was asked to open it, and what they say (None = nothing yet)
 
     ready = property(lambda self: self.on)
+
+    @property
+    def state(self):
+        return "on" if self.on else "starting" if self.asked and self.grant is None else "off"
+
+    def start(self, texts):
+        assert self.state == "off"
+        self.closed, self.asked, self.grant = False, self.asked + 1, None
+
+    def answer(self, grant):
+        self.on = self.grant = grant
+
+    def stop(self):
+        self.answer(False)
 
     def show(self, lines):
         self.shown.append(lines)
@@ -389,7 +405,7 @@ def test_stopping_the_helpers_and_losing_the_screen(tmp_path, monkeypatch):
         await team.order("다시", ["빠른 일"])
         screen.on = False
         _, report = await asyncio.wait_for(got.get(), 20)
-        assert "(completed)" in report and not team.ready  # what needs no screen goes on without it
+        assert "(completed)" in report  # what needs no screen goes on without it
 
         screen.on, told = True, asyncio.Event()
 
@@ -761,6 +777,8 @@ def test_the_mode_reaches_the_brain(tmp_path):
         client.post("/v1/config", json={"max_agents": 2, "own_screen": True})
         told = rt.memory.messages()[0]["content"]
         assert "up to 2 helper agents" in told and "second screen" in told
+        client.post("/v1/config", json={"agent_window": {"title": "AI 화면"}})
+        assert client.app.state.agent_screen.texts == {"title": "AI 화면"}  # the brain opens it, in the user's language
         client.post("/v1/config", json={"max_agents": 500})
         client.post("/v1/config", json={"max_agents": "7", "own_screen": "no"})  # not the right kind: left as it was
         shown = client.get("/v1/config").json()
@@ -866,7 +884,7 @@ def test_web_pages_and_files_need_no_screen(tmp_path, monkeypatch):
         report = (await asyncio.wait_for(got.get(), 20))[1]
         assert report.count("(completed)") == 3 and not screen.hands.done
         told = "\n".join(rt.llm.said)
-        assert "has not turned on the AI's own screen" in told and "HTTP 403" in told
+        assert "does not allow the AI's own screen" in told and "HTTP 403" in told
         made = list((tmp_path / "runs" / "agents").glob("*/made.txt"))
         assert len(made) == 1 and made[0].read_text().strip() == "made"  # by a command, in the helper's own folder
         assert web.log.count(("leave", None)) == 3 and len(web.log) == 4  # the file job opened no page
@@ -893,3 +911,148 @@ def test_a_helper_whose_screen_goes_away_says_so_and_the_others_go_on(tmp_path, 
         await rt.aclose()
 
     asyncio.run(run())
+
+
+class _Table(_Script):
+    """Fills in a table on the user's screen, and has its helper look up what is missing."""
+
+    async def stream_fast_action(self, messages):
+        text = str(messages[-1]["content"])
+        if "10 -> OK" in text or '02-123" -> OK' in text:
+            yield 'done "ok"\n'
+        elif "REPORTS FROM THE BACKGROUND" in text:
+            yield 'say "이어서 채울게요"\ntype "02-123"\n'
+        elif "click 10 10" in text:  # the planner's next step
+            yield "click 10 10\n"
+        else:
+            yield 'escalate "표 채우기"\n'
+
+    async def reflect_low_thinking(self, messages):
+        text = str(messages[-1]["content"])
+        if "BACKGROUND WORK]" in text:
+            assert "go on with that now" in text
+            plan = "click 10 10"
+        elif self.turn == 0:
+            self.turn, plan = 1, 'run_agents\n- open_url "a.example" ;; wait 2500 ;; say "02-123"'
+        else:
+            plan = ""
+        return LLMCallResult(elapsed_ms=1.0, content=json.dumps(
+            {"task_completed": not plan, "should_continue": bool(plan), "next_action_plan": plan}))
+
+
+def test_helpers_look_things_up_while_the_ai_works_on_the_users_screen(tmp_path, monkeypatch):
+    async def run():
+        rt, screen, web, team, got = _crew_of(tmp_path, monkeypatch)
+        rt.agents, on_users_screen = team, []
+        rt.llm = rt.reflector.llm = _Table("")
+        rt.cfg.agent.own_screen = False  # not needed for this
+
+        class _Users:
+            async def execute(self, cmd, frame):
+                if cmd.verb in ("click", "type"):
+                    on_users_screen.append((cmd.verb, got.empty()))
+                return ActionResult(cmd)
+
+        rt.executor = _Users()
+        assert (await rt.submit_text("열어 둔 표에 전화번호를 채워줘"))["status"] == "completed"
+        assert on_users_screen == [("click", True)] and got.empty() and web.at  # its helper is still at it
+        request, reports = await asyncio.wait_for(got.get(), 20)
+        assert "02-123" in reports and not screen.hands.done
+        await rt.submit_text(_AGENT_REPORTS.format(request=request, reports=reports), source="agents")
+        assert [verb for verb, _ in on_users_screen] == ["click", "type"]  # filled in with what came back
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_the_own_screen_opens_only_when_an_agent_needs_a_mouse(tmp_path, monkeypatch):
+    async def run():
+        rt, screen, web, team, got = _crew_of(tmp_path, monkeypatch)
+        screen.on = False
+        assert team.ready and team.apps
+        app = 'open_app "notepad" ;; type "글" ;; say "썼음"'
+        lookup = 'open_url "a.example" ;; click 1 1 ;; say "읽음"'
+
+        async def asked(times):
+            async with asyncio.timeout(10):
+                while screen.asked < times or screen.state != "starting":
+                    await asyncio.sleep(0.01)
+
+        await team.order("조사", [lookup, 'open_url "closed.example" ;; say "막힘"', 'escalate "run_bash"'])
+        assert (await asyncio.wait_for(got.get(), 20))[1].count("(completed)") == 3 and not screen.asked
+
+        await team.order("앱 둘", [app, app, lookup])  # both wait for the one question, the lookup for nothing
+        await asked(1)
+        async with asyncio.timeout(10):
+            while ("click", "https://a.example") not in web.log[-2:]:
+                await asyncio.sleep(0.01)
+        screen.answer(True)
+        report = (await asyncio.wait_for(got.get(), 20))[1]
+        assert report.count("(completed)") == 3 and screen.asked == 1
+        assert sorted(v for v, *_ in screen.hands.done) == ["open_app", "open_app", "type", "type"]
+
+        screen.on = False
+        screen.hands.done.clear()
+        rt.cfg.agent.max_agents = 1
+        await team.order("거절", [app, app, lookup])
+        await asked(2)
+        screen.answer(False)
+        report = (await asyncio.wait_for(got.get(), 20))[1]
+        assert "읽음" in report and screen.asked == 2 and not screen.hands.done  # not asked again for the same request
+        assert "was not opened, or was closed by the user" in "\n".join(rt.llm.said)
+
+        await team.order("다시", [app])
+        await asked(3)  # but for the next one
+        await team.stop()
+        assert screen.state == "off"  # the question goes with the work it was for
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_opening_the_own_screen_while_it_is_still_closing(tmp_path, monkeypatch):
+    """The real one, with a window that takes its time to go away."""
+    monkeypatch.setattr("sys.platform", "win32")
+
+    class _Window:
+        gone = False
+
+        def poll(self):
+            return 0 if self.gone else None
+
+    class _Real(AgentScreen):
+        def start(self, texts):
+            assert self.state == "off"
+            self.closed = self._stopping = False
+            self._viewer, self._folder = _Window(), tmp_path / str(len(windows))
+            self._folder.mkdir()
+            windows.append(self)
+
+    windows = []
+
+    async def run():
+        screen = _Real(0, lambda: None)
+        screen.show(["\u25b6 표 만들기"])
+        first = asyncio.create_task(screen.open())
+        await asyncio.sleep(0.05)
+        assert screen.state == "starting" and "표 만들기" in (tmp_path / "0" / "status.txt").read_text("utf-8")  # what it is for
+        first.cancel()  # the work was stopped
+        await asyncio.sleep(0.05)
+        assert (tmp_path / "0" / "stop.flag").exists() and screen.closed
+
+        screen.closed = False  # the next request
+        second = asyncio.create_task(screen.open())
+        await asyncio.sleep(0.4)
+        assert len(windows) == 1 and not second.done()  # the old window is still there
+        screen._viewer.gone = True
+        await asyncio.sleep(0.4)
+        assert len(windows) == 2 and screen.state == "starting"
+        third = asyncio.create_task(screen.open())
+        await asyncio.sleep(0.05)
+        screen._viewer.gone = True  # the user says no
+        for waiting in (second, third):
+            with pytest.raises(ScreenGone, match="not opened"):
+                await waiting
+        assert len(windows) == 2
+
+    asyncio.run(asyncio.wait_for(run(), 20))

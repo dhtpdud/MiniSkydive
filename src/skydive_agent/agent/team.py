@@ -2,6 +2,7 @@
 
 What a sub-agent opens decides where it works. Web pages open in a hidden browser, files and commands need no screen, and for
 neither has it to wait for the others. Only other apps need the AI's own screen, whose mouse and keyboard all of them share.
+That one opens when the first of them needs it, and stays closed otherwise.
 """
 from __future__ import annotations
 
@@ -38,12 +39,14 @@ _ORDER = """You work in the background, out of the user's sight, and other agent
 - Do not sign in, buy, send, post or delete anything, or change settings, unless the job itself says so. If that is what it takes, if a site does not let you in, or if you cannot go on, do not look for a way around it: report what is missing and stop.
 Your job: """
 _APPS = (
-    "`open_app`, which opens a window on a separate screen. The agents share it and take turns on its mouse and keyboard. "
+    "`open_app`, which opens a window on a separate screen. If that screen is not on yet, the user is asked to approve it and to "
+    "enter a password, so use it only for what cannot be done with web pages, files and commands. "
+    "The agents share it and take turns on its mouse and keyboard. "
     "You see your own windows there; what belongs to the others is grey. It has an ordinary browser as well, for a page "
-    "that does not work in the hidden one: `open_app \"browser\"`. From a web page, `open_app` brings you back to an app you "
+    "that the job cannot do without and that does not work in the hidden one: `open_app \"browser\"`. From a web page, `open_app` brings you back to an app you "
     "had opened. What you copied in a web page cannot be pasted into an app, nor the other way round: type it."
 )
-_NO_APPS = "none. They need the AI's own screen, which the user has not turned on. If the job cannot do without one, report that."
+_NO_APPS = "none. They need the AI's own screen, which the user does not allow. If the job cannot do without one, report that."
 
 
 def _blank() -> ScreenFrame:
@@ -78,7 +81,12 @@ class _Hands:
         if not self._team.screen_ready:
             if self._place == "screen":
                 raise ScreenGone("the AI's own screen was turned off")
-            return "the user has not turned on the AI's own screen, so only web pages, files and commands work"
+            if not self._team.apps:
+                return "the user does not allow the AI's own screen, so only web pages, files and commands work"
+            try:
+                await self._team.screen.open()
+            except ScreenGone as exc:
+                return f"{exc}, so only web pages, files and commands work"
         if cmd.verb in ("open_app", "open_url"):
             back, self._place = self._place == "web", "screen"
             app = str(cmd.args.get("text", "")).strip().lower()
@@ -168,7 +176,7 @@ class _Helper(SkyDiveRuntime):
 
     async def work(self, job: str) -> dict:
         self._store_captured_frame(await self._look(), "initial")
-        order = _ORDER.format(folder=self.history.session_dir.resolve(), apps=_APPS if self._team.screen_ready else _NO_APPS)
+        order = _ORDER.format(folder=self.history.session_dir.resolve(), apps=_APPS if self._team.apps else _NO_APPS)
         return await self.submit_text(order + job, source="planner")
 
     # What the runtime would otherwise do on the user's own screen
@@ -205,14 +213,19 @@ class AgentTeam:
         self._tried: list[str] = []  # those the user has not been told of yet
 
     @property
+    def apps(self) -> bool:
+        """Whether any app can be used, on the AI's own screen. It is opened once one is needed."""
+        return self._owner.cfg.agent.own_screen and self.screen.state != "unsupported"
+
+    @property
     def screen_ready(self) -> bool:
-        """Whether apps can be used too, on the AI's own screen."""
-        return self.screen.ready and self._owner.cfg.agent.own_screen
+        """Whether that screen is on."""
+        return self.apps and self.screen.ready
 
     @property
     def ready(self) -> bool:
         agent = self._owner.cfg.agent
-        return not agent.dry_run and (self.screen_ready or (self.browser.available and agent.max_agents > 0))
+        return not agent.dry_run and (self.apps or (self.browser.available and agent.max_agents > 0))
 
     async def order(self, request: str, jobs: list[str]) -> str:
         """Put helpers to work on `jobs`, or stop them all if there are none. Returns what the planner should know."""
@@ -231,14 +244,16 @@ class AgentTeam:
         if all(self._orders.values()):  # none at work, so that a changed limit can apply
             self._board.clear()
             self._places = asyncio.Semaphore(at_once)
+            self.screen.closed = False  # a no was for the request before
         task = asyncio.create_task(self._run(request, jobs), name=request)  # `take_back` goes by the name
         self._orders[task] = False
         task.add_done_callback(self._orders.pop)
         note = (
             f"{len(jobs)} job(s) are now being done in the background, up to {at_once} at a time. You will be called again "
-            "with all reports, so do not wait for them, check on them or do these jobs here. If nothing else of the request "
-            "is left, return task_completed=true with a `say` in next_action_plan that tells the user in one short "
-            "sentence what is being done and that you will come back with the result."
+            "with all reports, so do not wait for them, check on them or do these jobs here. If the request asks for more on "
+            "this screen that needs no report, go on with that now. If nothing is left, or only what needs the reports, "
+            "return task_completed=true with a `say` in next_action_plan that tells the user in one short sentence what is "
+            "being done and that you will come back with the result, or go on here with it."
         )
         if made:
             note += "\nThe agent you made can be used again for later jobs like these."

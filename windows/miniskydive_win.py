@@ -51,7 +51,7 @@ if __package__:
     from . import ui_ink, ui_text
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import resolve_language, tr
+    from .ui_i18n import agent_window_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -61,7 +61,7 @@ else:
     import ui_text
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import resolve_language, tr
+    from ui_i18n import agent_window_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -1385,6 +1385,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["effort"] = str(saved["effort"])
         if "token" in saved:  # "" means this server needs no key: also keep the environment's key away from it
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        # For when an agent needs the AI's own screen, which the brain then opens by itself
+        cfg_payload["agent_window"] = agent_window_texts(saved.get("ui_language"))
         if saved.get("profiles"):
             modes = saved.get("modes") or first_modes(saved, resolve_language(saved.get("ui_language", "auto")))
             cfg_payload.update(brain_modes({**saved, "modes": modes}))

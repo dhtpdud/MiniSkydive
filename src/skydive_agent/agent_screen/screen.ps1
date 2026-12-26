@@ -209,12 +209,16 @@ public class AgentScreen : Form {
   string P(string name) { return Path.Combine(dir, name); }
   void Log(string s) { try { File.AppendAllText(P("viewer.log"), DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8); } catch (IOException) { } }
   void Say(string s) { if (words.Text != s) words.Text = s; }
+  // What it is opened for, when an agent needs it. Nothing if the user turned it on
+  string Work() {
+    try { return "\r\n" + File.ReadAllText(P("status.txt"), Encoding.UTF8); } catch (IOException) { return ""; }
+  }
   void Quit(string why, string tell) {
     Log("exit: " + why); if (tell != null) File.WriteAllText(P("error.txt"), tell, new UTF8Encoding(false));
     Environment.Exit(0);  // without disposing of the control, which hangs
   }
   void Approve() {
-    Say(T("approve", "Approve the administrator prompt. It may be flashing in the taskbar."));
+    Say(T("approve", "Approve the administrator prompt. It may be flashing in the taskbar.") + Work());
     try {
       Process.Start(new ProcessStartInfo("powershell.exe", helper + " -ViewerPid " + Process.GetCurrentProcess().Id) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
       Say(T("preparing", "Getting the screen ready..."));
@@ -243,7 +247,7 @@ public class AgentScreen : Form {
         prompt.AllowPromptingForCredentials = true; prompt.AllowCredentialSaving = false;
         object yes = true; ((IMsRdpExtendedSettings)c).set_Property("ConnectToChildSession", ref yes);
       }
-      Say(T("sign_in", "Enter the password of your Windows account, not the PIN.")); c.Connect();
+      Say(T("sign_in", "Enter the password of your Windows account, not the PIN.") + Work()); c.Connect();
     } catch (Exception e) { Log("connect: " + e.Message); if (auto) Quit("connect failed", null); Say(e.Message); again.Visible = true; }
   }
   void Tick() {

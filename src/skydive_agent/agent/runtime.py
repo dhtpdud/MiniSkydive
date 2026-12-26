@@ -363,7 +363,7 @@ class SkyDiveRuntime:
         team = self.agents if self.agents is not None and self.agents.ready else None
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
-            apps=team is not None and team.screen_ready, modes=modes_prompt(self.cfg.agent))
+            apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent))
         return prompt + user_instructions(self.cfg.agent.common_instructions)
 
     def sync_target_prompt(self) -> bool:

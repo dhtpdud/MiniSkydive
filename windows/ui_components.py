@@ -20,11 +20,11 @@ from PIL import Image
 
 if __package__:
     from . import ui_glass, ui_theme as theme
-    from .ui_i18n import AGENT_WINDOW_TEXTS, resolve_language, status_label_text, tr
+    from .ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 else:
     import ui_glass
     import ui_theme as theme
-    from ui_i18n import AGENT_WINDOW_TEXTS, resolve_language, status_label_text, tr
+    from ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
@@ -1853,6 +1853,7 @@ class RichWindowsUIMixin:
     def set_ui_language(self, pref):
         self.ui_language_pref = pref
         self._save_settings_fn({"ui_language": pref})
+        self._post_config({"agent_window": agent_window_texts(pref)})
         self._change_appearance()
 
     def set_theme(self, pref):
@@ -2156,9 +2157,6 @@ class RichWindowsUIMixin:
         self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
                         allowed, pick("own_screen"))
         describe(group, "desc_own_screen")
-        if allowed == "1" and self.agent_screen_state in ("off", "starting"):
-            self._label(group, t("hint_own_screen_off"), 12, color="amber", wraplength=sp(420),
-                        justify="left").pack(anchor="w", pady=(0, sp(7)))
 
     def _names_combo(self, row, typed, options, chosen, on_pick):
         """A drop-down of names. `options()`: (name, whether it is being changed in the field `typed` right now)."""
@@ -2613,7 +2611,7 @@ class RichWindowsUIMixin:
         """Turn the helper agents' screen on or off, or only ask how it stands (`on=None`)."""
         data = None
         if on is not None:
-            texts = {key: self._t("agent_window_" + key) for key in AGENT_WINDOW_TEXTS}
+            texts = agent_window_texts(self.ui_language_pref)
             data = json.dumps({"on": on, "texts": texts}).encode("utf-8")
 
         def ask():

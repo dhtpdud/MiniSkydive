@@ -35,8 +35,8 @@ windows\start_windows.bat
 A model profile is a brain: a server, a key and a model. An agent is who works with it: it says which models it uses, how they work together and what it may do. **Settings → API & Model** has two separate parts for them:
 
 - **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, two more settings are here, and they stay when you pick another agent:
-  - **Sub-agents at once**: how many agents may do work at the same time that does not need your screen, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, only while its own screen is on. 4 or more use far more tokens, and a local model may run out of VRAM.
-  - **AI's own screen**: whether such work may also use other apps, on the AI's own screen, see below.
+  - **Maximum sub-agents**: the most sub-agents it may have at work at the same time, also while it works on your screen itself, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
+  - **AI's own screen**: whether an agent that needs a mouse and keyboard may open the AI's own screen for it instead of taking yours, see below.
 - **Agent profiles** lists them all. *Normal* and *Deep* are there to start with, and you can add, copy and delete agents, or click one to change it. That does not change the default.
 
 Each agent has:
@@ -52,25 +52,32 @@ When the default agent has jobs done in the background, it can call one of your 
 
 If none of your agents fits, the AI can make one for that request from the model profiles you already have. It cannot add servers or keys, and the instructions of your default agent stay in force. Such an agent is gone once MiniSkydive is closed, unless you click **Keep** next to it in the agent profiles.
 
-## Work in the background
+## Sub-agents
 
-When something needs neither your windows nor your sign-ins ("compare this on five shops", "look this up and write it into a file"), MiniSkydive hands it to sub-agents and tells you the result when it is done. You keep your screen, mouse and keyboard meanwhile. What a sub-agent needs decides where it works:
+MiniSkydive hands whatever needs neither your windows nor your sign-ins to sub-agents, which do not get in your way:
+
+- **A whole request**, like "compare this on five shops" or "rename the photos in this folder by date". You keep your screen, mouse and keyboard, and are told the result when it is done.
+- **Part of the work on your screen**, like "fill in the phone numbers missing in this table". Sub-agents look the numbers up while MiniSkydive does what it can on your screen, and it fills them in when they are back.
+
+What a sub-agent needs decides where it works:
 
 | It needs | It works | Waits for the others |
 |---|---|---|
 | Web pages | in a hidden browser of its own (Google Chrome or Microsoft Edge) | no |
 | Files and commands | without any screen | no |
-| Other apps | on the AI's own screen, if you turn that on | yes, they take turns with one mouse and keyboard |
+| Other apps, so a mouse and keyboard | on the AI's own screen, which opens for it | yes, they take turns with one mouse and keyboard |
 
 - The hidden browser is not signed in to your accounts, and everything in it is gone when the job ends. What it downloads stays in the folder of the job.
-- Some sites do not let a hidden browser in. MiniSkydive does not try to get around that: it opens the page in the ordinary browser on the AI's own screen if that is on, and otherwise tells you.
-- To stop the work, press **Stop** or `Esc` × 2, or say "stop". If you never want it, set **Sub-agents at once** to 0 and **AI's own screen** to **Don't allow**.
+- Some sites do not let a hidden browser in. MiniSkydive does not try to get around that: it opens the page in the ordinary browser on the AI's own screen if that is on, and otherwise tells you or opens that screen if the job cannot do without the page.
+- To stop the work, press **Stop** or `Esc` × 2, or say "stop". If you never want it, set **Maximum sub-agents** to 0 and **AI's own screen** to **Don't allow**.
 
 ## The AI's own screen
 
-Turn it on under **Settings → General → AI's own screen**, so that work in the background can use other apps too. It is a second Windows session of this PC, shown in a window you can cover or minimize, so your own mouse and keyboard stay free. Sub-agents share one mouse and keyboard there and take turns with it.
+If an agent needs a mouse and keyboard, this screen opens for it, so that yours stay free. If none does, it stays closed. You can also turn it on beforehand under **Settings → General → AI's own screen**. It is a second Windows session of this PC, shown in a window you can cover or minimize, so your own mouse and keyboard stay free. Sub-agents share one mouse and keyboard there and take turns with it.
 
-- Turning it on asks for administrator approval and the password of your Windows account (with a Microsoft account, its password; a PIN does not work). MiniSkydive never sees or stores the password.
+- Windows and sign-ins that are open on your own screen do not exist there. Work on those is still done on your screen, with your mouse and keyboard.
+- If you say no or close the window, MiniSkydive tells you what it could not do, and does not ask again for the same request.
+- Opening it asks for administrator approval and the password of your Windows account (with a Microsoft account, its password; a PIN does not work). MiniSkydive never sees or stores the password.
 - While it signs in (about 90 seconds), the programs that start with Windows are switched off, so that none of them runs twice. They are switched back on afterwards, or at the next start of Windows if the PC was turned off meanwhile.
 - The browser there is a separate one that is not signed in to your accounts.
 - Turning the screen off closes every program inside, and what was not saved is lost.
