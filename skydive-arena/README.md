@@ -2,7 +2,7 @@
   <h1>Skydive-Arena</h1>
   <p><strong>A Controlled Real-Time Desktop Benchmark for Full-Duplex Human–AI Collaboration</strong></p>
   <p>
-    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a> &nbsp;|&nbsp; <a href="../README.md">← Back to MiniSkydive</a>
+    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a> &nbsp;|&nbsp; <a href="https://huggingface.co/spaces/lxysl/skydive-arena">🤗 Try Online</a> &nbsp;|&nbsp; <a href="../README.md">← Back to MiniSkydive</a>
   </p>
 </div>
 
@@ -15,6 +15,8 @@
 ---
 
 ## Quick Start
+
+**Try online:** all 13 tasks run on [Hugging Face Spaces](https://huggingface.co/spaces/lxysl/skydive-arena). For a full-page view, which is also the one to point an agent at, open [lxysl-skydive-arena.static.hf.space](https://lxysl-skydive-arena.static.hf.space/?lang=en).
 
 ### 1. Run in Browser (100% Offline, Zero Setup)
 

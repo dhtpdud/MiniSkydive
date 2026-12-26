@@ -1,7 +1,7 @@
 # MiniSkydive configuration
 # Compatible with any OpenAI-style Vision LLM API and ASR endpoint.
 # Every URL, model, and API token below can be set here, via `.env.local`,
-# via `POST /v1/config`, or directly inside the macOS App UI.
+# via `POST /v1/config`, or directly inside the Desktop App UI (macOS / Windows / Linux).
 
 [server]
 host = "127.0.0.1"  # keep on loopback: the API has no login

@@ -1327,9 +1327,13 @@ class WindowsExecutor:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
+        if any(ch in cleaned for ch in "&|<>^;`\r\n\x00"):
+            raise ValueError(f"Unsafe Windows application name: {raw_name!r}")
         mapped = WINDOWS_APP_ALIASES.get(cleaned.lower(), WINDOWS_APP_ALIASES.get(cleaned, cleaned))
-        # Direct URI scheme (e.g. `ms-settings:`)
-        if mapped.endswith(":") or "://" in mapped:
+        if any(ch in mapped for ch in "&|<>^;`\r\n\x00"):
+            raise ValueError(f"Unsafe Windows application target: {mapped!r}")
+        # Direct URI scheme (e.g. `ms-settings:` or `ms-settings:privacy-microphone`, excluding `C:\...` drive paths)
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", mapped) and not re.match(r"^[a-zA-Z]:[\\/]", mapped):
             os.startfile(mapped)  # type: ignore[attr-defined]
             if self.app_open_wait_ms > 0:
                 await asyncio.sleep(self.app_open_wait_ms / 1000.0)
@@ -1341,21 +1345,11 @@ class WindowsExecutor:
         if not target:
             target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
 
-        if target:
-            os.startfile(target)  # type: ignore[attr-defined]
+        launch_target = target or mapped
+        if hasattr(os, "startfile"):
+            os.startfile(launch_target)  # type: ignore[attr-defined]
         else:
-            proc = await asyncio.create_subprocess_exec(
-                "cmd.exe",
-                "/c",
-                "start",
-                "",
-                mapped,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            rc = await proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"Failed to open Windows application {raw_name!r}")
+            raise RuntimeError(f"Failed to open Windows application {raw_name!r}: os.startfile unavailable")
         if self.app_open_wait_ms > 0:
             await asyncio.sleep(self.app_open_wait_ms / 1000.0)
 

@@ -553,3 +553,62 @@ def test_issue17_clock_report_measured_stages_frame_confirmed_and_outcomes(tmp_p
             assert err_outcome is not None
             assert err_outcome["state"] == "stopped"
             assert err_outcome["outcome"] == "error"
+
+
+# ---------------------------------------------------------------------------
+# Issue #71 (Items 5, 6, 7): Windows open_app cmd.exe metacharacter safety & .bat echo redirection
+# ---------------------------------------------------------------------------
+def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(monkeypatch):
+    from pathlib import Path
+    from skydive_agent.actions.executor import ScreenFrame
+    from skydive_agent.actions.parser import ActionCommand, parse_action_line
+    from skydive_agent.actions import windows_executor as win_mod
+    from skydive_agent.actions.windows_executor import WindowsExecutor
+
+    started: list[str] = []
+    spawned: list[tuple[Any, ...]] = []
+
+    monkeypatch.setattr(win_mod, "sys", types.SimpleNamespace(platform="win32"))
+    monkeypatch.setattr("os.startfile", lambda p: started.append(str(p)), raising=False)
+    monkeypatch.setattr(win_mod.shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(win_mod, "_find_windows_shortcut", lambda _name: None)
+
+    async def _forbid_subprocess(*args: Any, **_kwargs: Any) -> Any:
+        spawned.append(args)
+        raise AssertionError("cmd.exe subprocess must not be invoked by _open_app")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_subprocess)
+
+    ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel")
+    frame = ScreenFrame(jpeg_bytes=_make_jpeg(320, 180), width=320, height=180, seq=1)
+
+    async def _run() -> None:
+        # Unresolved App Paths names and sub-page ms-settings URIs launch directly via ShellExecute (os.startfile)
+        for ok_line in ('open_app "WeChat"', 'open_app "ms-settings:privacy-microphone"'):
+            cmd = parse_action_line(ok_line)
+            assert cmd is not None
+            res = await ex.execute(cmd, frame)
+            assert res.ok, res.error
+
+        # Shell metacharacters must be rejected cleanly without invoking cmd.exe or os.startfile
+        for bad_name in ("notepad & calc", "chrome | whoami", "app;del /q *", "foo>bar", "line1\nline2"):
+            res = await ex.execute(ActionCommand(verb="open_app", args={"text": bad_name}, raw=f"open_app {bad_name}"), frame)
+            assert not res.ok
+            assert "Unsafe Windows application" in (res.error or "")
+
+    asyncio.run(_run())
+    assert started == ["WeChat", "ms-settings:privacy-microphone"]
+    assert spawned == []
+
+    # Verify Windows .bat scripts contain no unescaped `>` redirection on `echo` lines (Issue #71 Item 7)
+    repo_root = Path(__file__).resolve().parent.parent
+    bat_files = sorted((repo_root / "windows").glob("*.bat"))
+    assert len(bat_files) >= 3
+    for bat in bat_files:
+        for lineno, raw_line in enumerate(bat.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = raw_line.strip()
+            if stripped.lower().startswith("echo "):
+                # Remove caret-escaped `^>` before checking for stray redirection `>`
+                cleaned = stripped.replace("^>", "")
+                assert ">" not in cleaned, f"{bat.name}:{lineno} has unescaped '>' in echo: {raw_line!r}"
+
