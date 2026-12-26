@@ -32,6 +32,7 @@ from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
 from ..agent_screen import AgentScreen
+from ..agent_screen.browser import HiddenBrowser
 from ..config import AIProfile, AppConfig, LLMConfig, ModeProfile, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
@@ -174,6 +175,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             session.runtime.sync_target_prompt()  # helpers at work find out by themselves and say so in their report
 
     agent_screen = AgentScreen(rt.cfg.server.port, agent_screen_changed)
+    hidden_browser = HiddenBrowser()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -184,6 +186,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         finally:
             agent_screen.stop()
             await sessions.aclose_all()
+            await hidden_browser.aclose()
 
     async def _safe_prewarm(asr_obj: Any) -> None:
         try:
@@ -323,9 +326,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             if type(body.get("max_agents")) is int:
                 r.cfg.agent.max_agents = max(0, min(99, body["max_agents"]))
             if isinstance(body.get("own_screen"), bool):
-                r.cfg.agent.own_screen = body["own_screen"]
-                if r.agents is not None and not r.cfg.agent.own_screen:
-                    await r.agents.stop()
+                r.cfg.agent.own_screen = body["own_screen"]  # helpers at work there find out by themselves
             if isinstance(body.get("keep_requests"), bool):
                 r.cfg.context.keep_requests = body["keep_requests"]
             for key, most in (("route_min_actions", 20), ("route_max_mb", 20)):
@@ -609,7 +610,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             target.unsubscribe(q)
 
     async def skydive_session_ws(ws: WebSocket) -> None:
-        session = SkydiveAppSession(ws, rt, agent_screen)
+        session = SkydiveAppSession(ws, rt, agent_screen, hidden_browser)
         sessions.register_app_session(session)
         try:
             await session.run()

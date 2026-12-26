@@ -223,8 +223,8 @@ class AgentConfig:
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     mode: str = "normal"  # "normal" (`llm.fast` acts, `llm` plans and checks) | "deep" (`llm` picks every action)
     common_instructions: str = ""  # The user's own words for every model
-    own_screen: bool = True  # Work that does not need the user's screen may go to the AI's own one, while that is on (Windows)
-    max_agents: int = 3  # Sub-agents at work at once on that screen, 0 = only the AI itself
+    own_screen: bool = True  # Background work may use any app, on the AI's own screen, while that is on (Windows)
+    max_agents: int = 3  # Sub-agents at work at once in the background. 0 = none, the AI does it alone, and only on its own screen
     profiles: list[AIProfile] = field(default_factory=list)  # Sent by the client, as are the modes
     modes: list[ModeProfile] = field(default_factory=list)
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"

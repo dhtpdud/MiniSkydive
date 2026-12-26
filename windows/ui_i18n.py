@@ -94,8 +94,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI's own screen",
         "opt_allow": "Allow",
         "opt_deny": "Don't allow",
-        "desc_own_screen": "Work that does not need your screen is done on the AI's own one, so your mouse and keyboard stay free.",
-        "hint_own_screen_off": "That screen is off right now. Turn it on in the General tab to use it.",
+        "desc_own_screen": "If such work takes other apps too, the AI uses them on its own screen, so your mouse and keyboard stay free.",
+        "hint_own_screen_off": "That screen is off right now. Turn it on in the General tab for the AI to use other apps there.",
         "lbl_use_for": "Use it for",
         "ph_use_for": "e.g. quick lookups and price checks",
         "desc_use_for": "The default agent reads this when it chooses an agent for a job.",
@@ -103,7 +103,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_keep": "Keep",
         "btn_discard": "Discard",
         "lbl_max_agents": "Sub-agents at once",
-        "desc_max_agents": "How many agents it may put to work there at the same time; the same one called twice counts as 2. With 0, it works there alone.",
+        "desc_max_agents": "How many agents may do work at the same time that does not need your screen: web pages in a hidden browser, files without any screen. The same one called twice counts as 2. With 0, none is called, and the AI does such work alone, only while its own screen is on.",
         "warn_max_agents": "4 or more use far more tokens, and a local model may run out of VRAM.",
         "agent_mode_normal": "Normal",
         "agent_mode_deep": "Deep",
@@ -179,7 +179,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "agent_screen_off": "Off",
         "agent_screen_starting": "Turning on…",
         "agent_screen_on": "On",
-        "desc_agent_screen": "The AI and its sub-agents work on a second screen of this PC while you keep using your mouse and keyboard. "
+        "desc_agent_screen": "The AI and its sub-agents use apps on a second screen of this PC while you keep using your mouse and keyboard. "
+                             "Web pages and files do not need it. "
                              "Whether they may, and how many at once, is set with the default agent. Turning it on needs "
                              "administrator approval and your Windows password. While it signs in (about 90 seconds), the programs that "
                              "start with Windows are switched off, so that none of them runs twice.",
@@ -352,8 +353,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI 专用屏幕",
         "opt_allow": "允许",
         "opt_deny": "不允许",
-        "desc_own_screen": "不需要操作您屏幕的任务，AI 会在自己的屏幕上完成，您可以继续使用鼠标和键盘。",
-        "hint_own_screen_off": "专用屏幕目前已关闭。请在“通用”标签页中开启后使用。",
+        "desc_own_screen": "如果这类任务还需要其他应用，AI 会在自己的屏幕上使用，您可以继续使用鼠标和键盘。",
+        "hint_own_screen_off": "专用屏幕目前已关闭。在“通用”标签页中开启后，AI 才能在那里使用其他应用。",
         "lbl_use_for": "适用场景",
         "ph_use_for": "例如：简单查询和比价",
         "desc_use_for": "默认智能体为任务选择智能体时会参考这句话。",
@@ -361,7 +362,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_keep": "保留",
         "btn_discard": "丢弃",
         "lbl_max_agents": "同时工作的子智能体数",
-        "desc_max_agents": "它可以同时派去那里工作的智能体数量，同一个被调用两次算 2 个。设为 0 时由它独自工作。",
+        "desc_max_agents": "可以同时处理不需要您屏幕的任务的智能体数量：网页在隐藏的浏览器中打开，文件任务不需要屏幕。同一个被调用两次算 2 个。设为 0 时不调用，仅在专用屏幕开启时由 AI 独自完成。",
         "warn_max_agents": "4 个或更多会消耗多得多的 token，本地模型还可能显存不足。",
         "agent_mode_normal": "普通",
         "agent_mode_deep": "深度",
@@ -436,7 +437,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "agent_screen_off": "已关闭",
         "agent_screen_starting": "正在开启…",
         "agent_screen_on": "已开启",
-        "desc_agent_screen": "您继续使用鼠标和键盘时，AI 及其子智能体在这台电脑的第二个屏幕上工作。"
+        "desc_agent_screen": "您继续使用鼠标和键盘时，AI 及其子智能体在这台电脑的第二个屏幕上使用应用。网页和文件任务不需要它。"
                              "是否允许以及可同时工作的数量在默认智能体处设置。开启时需要管理员批准和 Windows 密码。"
                              "登录期间（约 90 秒）会暂时关闭随 Windows 启动的程序，以免它们重复运行。",
         "agent_window_title": "MiniSkydive – AI 专用屏幕",
@@ -608,8 +609,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "lbl_own_screen": "AI 전용 화면",
         "opt_allow": "허용",
         "opt_deny": "허용 안 함",
-        "desc_own_screen": "내 화면을 직접 만지지 않아도 되는 일은 AI가 전용 화면에서 합니다. 그동안 마우스와 키보드를 계속 쓸 수 있습니다.",
-        "hint_own_screen_off": "지금은 전용 화면이 꺼져 있습니다. ‘일반’ 탭에서 켜면 쓸 수 있습니다.",
+        "desc_own_screen": "그런 일에 다른 앱도 필요하면 AI가 전용 화면에서 씁니다. 그동안 마우스와 키보드를 계속 쓸 수 있습니다.",
+        "hint_own_screen_off": "지금은 전용 화면이 꺼져 있습니다. ‘일반’ 탭에서 켜면 다른 앱도 쓸 수 있습니다.",
         "lbl_use_for": "이럴 때 사용",
         "ph_use_for": "예: 간단한 검색과 가격 확인",
         "desc_use_for": "기본 에이전트가 일을 맡길 하위 에이전트를 고를 때 읽습니다.",
@@ -617,7 +618,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_keep": "저장",
         "btn_discard": "버리기",
         "lbl_max_agents": "동시에 부를 하위 에이전트 수",
-        "desc_max_agents": "이 에이전트가 전용 화면에서 동시에 일을 맡길 수 있는 수입니다. 같은 에이전트를 두 번 부르면 2로 셉니다. 0이면 혼자 일합니다.",
+        "desc_max_agents": "내 화면이 필요 없는 일을 동시에 맡길 수 있는 수입니다. 웹 페이지는 보이지 않는 브라우저에서, 파일 작업은 화면 없이 합니다. 같은 에이전트를 두 번 부르면 2로 셉니다. 0이면 부르지 않고, 전용 화면이 켜져 있을 때만 AI가 혼자 합니다.",
         "warn_max_agents": "4 이상이면 토큰을 훨씬 많이 쓰고, 로컬 모델은 VRAM이 부족해질 수 있습니다.",
         "agent_mode_normal": "일반",
         "agent_mode_deep": "심층",
@@ -693,7 +694,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "agent_screen_off": "꺼짐",
         "agent_screen_starting": "켜는 중…",
         "agent_screen_on": "켜짐",
-        "desc_agent_screen": "내가 마우스와 키보드를 계속 쓰는 동안, AI와 하위 에이전트가 이 PC의 두 번째 화면에서 일합니다. "
+        "desc_agent_screen": "내가 마우스와 키보드를 계속 쓰는 동안, AI와 하위 에이전트가 이 PC의 두 번째 화면에서 앱을 씁니다. "
+                             "웹 페이지와 파일 작업에는 필요 없습니다. "
                              "이 화면을 쓸지, 몇이 동시에 일할지는 기본 에이전트 설정에서 정합니다. "
                              "켤 때 관리자 승인과 Windows 암호가 필요합니다. 로그인하는 약 90초 동안은 Windows와 함께 시작되는 "
                              "프로그램이 두 번 켜지지 않도록 자동 실행을 잠시 꺼 둡니다.",

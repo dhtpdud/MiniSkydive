@@ -11,7 +11,7 @@ from PIL import ImageColor
 
 from ..types import ActionCommand
 
-_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "own_screen"}
+_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "background"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
@@ -477,7 +477,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "own_screen"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "background"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"

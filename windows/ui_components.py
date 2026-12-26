@@ -2135,14 +2135,6 @@ class RichWindowsUIMixin:
     def _own_screen_fields(self, group, pick, describe):
         """Only the mode in use hands out jobs, so these are not part of a mode."""
         sp, t, var, allowed = self._sp, self._t, self._form["max_agents"], self._form["own_screen"].get()
-        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
-                        allowed, pick("own_screen"))
-        describe(group, "desc_own_screen")
-        if allowed != "1":
-            return
-        if self.agent_screen_state in ("off", "starting"):
-            self._label(group, t("hint_own_screen_off"), 12, color="amber", wraplength=sp(420),
-                        justify="left").pack(anchor="w", pady=(0, sp(7)))
         entry = self._entry(self._row(group, "lbl_max_agents", 41), "max_agents", width=63)
         entry.configure(validate="key", validatecommand=(self.root.register(
             lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
@@ -2161,6 +2153,12 @@ class RichWindowsUIMixin:
         warn()
         trace = var.trace_add("write", warn)
         entry.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
+        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
+                        allowed, pick("own_screen"))
+        describe(group, "desc_own_screen")
+        if allowed == "1" and self.agent_screen_state in ("off", "starting"):
+            self._label(group, t("hint_own_screen_off"), 12, color="amber", wraplength=sp(420),
+                        justify="left").pack(anchor="w", pady=(0, sp(7)))
 
     def _names_combo(self, row, typed, options, chosen, on_pick):
         """A drop-down of names. `options()`: (name, whether it is being changed in the field `typed` right now)."""

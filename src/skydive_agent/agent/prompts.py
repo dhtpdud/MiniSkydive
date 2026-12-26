@@ -83,17 +83,16 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
-# Only while the agents' own screen is on (`agent_screen`), so nobody else's prompt changes
-# While the AI has a screen of its own to work on
+# Only while work can be handed to the background (`agent/team.py`), so nobody else's prompt changes
 _AGENTS_PROMPT = {
-    "__AGENTS_FAST__": """   - **You also have a second screen of your own**, with its own mouse, keyboard and browser (where the user is not signed in). Work done there leaves this screen and the user's mouse alone. When a request needs nothing that is open or signed in here, and the user only wants its result (look something up, compare shops, write a file), or wants it done in the background, do NOT do it on this screen:
-     * One job you can simply do: emit `own_screen "JOB"`, then `say` in one short sentence what you are doing there and that you will come back with the result, then `done`; if more of the request is left to do on this screen, go on with that instead of `done`. It is carried out by another you that knows NOTHING but this line, neither this conversation nor this screen, so write it complete, in the user's language: what to find or do, where, under which conditions, and what to report back.
-     * It needs a plan or is better split (several shops, sites, topics or files), the user wants several agents, the job is something the user would have to approve first, or such work is to be stopped: emit only `escalate "do this on my own screen"`.
-     * Whatever the user wants opened, played, shown or changed on this screen, or what needs its windows or sign-ins, stays your own job here.
+    "__AGENTS_FAST__": """   - **You can also work in the background**, out of the user's sight: __WHERE__. Work done there leaves this screen and the user's mouse alone. If you can answer at once, from what you know or with your own web search, just answer. Otherwise, when a request needs nothing that is open or signed in here, and the user only wants its result (look something up, compare shops, write a file), or wants it done in the background, do NOT do it on this screen:
+     * One job you can simply do: emit `background "JOB"`, then `say` in one short sentence what you are doing and that you will come back with the result, then `done`; if more of the request is left to do on this screen, go on with that instead of `done`. It is carried out by another you that knows NOTHING but this line, neither this conversation nor this screen, so write it complete, in the user's language: what to find or do, where, under which conditions, and what to report back.
+     * It needs a plan or is better split (several shops, sites, topics or files), the user wants several agents, the job is something the user would have to approve first, or such work is to be stopped: emit only `escalate "do this in the background"`.
+     * Whatever the user wants opened, played, shown or changed on this screen, or what needs its windows or sign-ins__ONLY_HERE__, stays your own job here.
 """,
     "__AGENTS_PLANNER__": """
-     * `run_agents`, then one job per line starting with `- `: has the jobs done on your own second screen, not on the user's, __AT_ONCE__ You are called again with all reports. Use it for one job as well, whenever that keeps you off the user's screen. A job started with `own_screen` is already being done there: do not hand it out again. Split a request only into jobs that need nothing from each other, one per shop, site, topic or file. Whoever does a job knows NOTHING but its line, neither this conversation nor this screen, so write each job complete: what to find or do, where, under which conditions, and what to report back, in the user's language. The browser there is a separate one where the user is not signed in. Never hand out anything the user would have to approve first, nor work on windows that are open here.
-     * `stop_agents`: ends all work on your own screen.__MODES__""",
+     * `run_agents`, then one job per line starting with `- `: has the jobs done in the background (__WHERE__), not on the user's screen, __AT_ONCE__ You are called again with all reports. Use it for one job as well, whenever that keeps you off the user's screen. A job started with `background` is already being done there: do not hand it out again. Split a request only into jobs that need nothing from each other, one per shop, site, topic or file, and never two that write to the same file. Whoever does a job knows NOTHING but its line, neither this conversation nor this screen, so write each job complete: what to find or do, where, under which conditions, and what to report back, in the user's language. Never hand out anything the user would have to approve first, nor what needs windows that are open here__ONLY_HERE__.
+     * `stop_agents`: ends all work in the background.__MODES__""",
     "__AGENTS_DEEP__": ", `run_agents`",
 }
 
@@ -185,7 +184,7 @@ __AGENTS_FAST__   - For desktop UI navigation/clicking: operate in a **1-action-
 
 
 def modes_prompt(agent: AgentConfig) -> str:
-    """The user's agents that can do a job on the AI's own screen, and the AIs a new one can use."""
+    """The user's agents that can do a job in the background, and the AIs a new one can use."""
     if not agent.modes:
         return ""
     ais = {p.id: f"`{p.name}` ({p.llm.model})" for p in agent.profiles}
@@ -197,15 +196,18 @@ def modes_prompt(agent: AgentConfig) -> str:
         return f"\n       - `{m.name}`{' (you)' if m.chosen else ''}: {how}" + (f". For: {m.use_for}" if m.use_for else "")
 
     return f"""
-     * Agents that can do a job on your own screen, each with its own AI. Begin a job with `[AGENT]` to give it to that one (`own_screen "[AGENT] JOB"` as well); without it, one like you does it. A heavy AI is wasted on a simple lookup and a light one fails at hard work, so choose for each job by what an agent is for.{"".join(map(line, agent.modes))}
+     * Agents that can do a job in the background, each with its own AI. Begin a job with `[AGENT]` to give it to that one (`background "[AGENT] JOB"` as well); without it, one like you does it. A heavy AI is wasted on a simple lookup and a light one fails at hard work, so choose for each job by what an agent is for.{"".join(map(line, agent.modes))}
        Only if none of them fits, make one for this request, on a line of its own before the jobs: `+ NAME | AI that acts | AI that plans, or - if one does it alone | what the agent is for | extra instructions, or -`. The AIs there are: {", ".join(ais.values())}. Such an agent is gone later unless the user keeps it in the settings, which only the user can do."""
 
 
-def build_system_prompt(target: str = "macos", *, host_platform: str | None = None, agents: int | None = None, modes: str = "") -> str:
+def build_system_prompt(
+    target: str = "macos", *, host_platform: str | None = None, agents: int | None = None, apps: bool = False, modes: str = ""
+) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
     `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
-    `agents`: how many sub-agents may work at once on the AI's own screen, 0 = only the AI itself. None = no such screen.
+    `agents`: how many sub-agents may work at once in the background, 0 = only the AI itself. None = nothing can be done there.
+    `apps`: whether that includes any app, on the AI's own screen, and not just web pages, files and commands.
     `modes`: what `modes_prompt` says about them.
     """
     resolved = normalize_device_target(target)
@@ -215,7 +217,10 @@ def build_system_prompt(target: str = "macos", *, host_platform: str | None = No
     for mark, text in _AGENTS_PROMPT.items():
         template = template.replace(mark, "" if agents is None else text)
     at_once = f"by up to {agents} helper agents at the same time." if agents else "one after another. One line is usually enough."
-    template = template.replace("__AT_ONCE__", at_once)
+    where = "on web pages in a hidden browser of your own, where the user is not signed in"
+    where += ", on files and with commands, and in other apps on a second screen with a mouse and keyboard of its own" if apps else ", and on files and with commands"
+    for mark, text in (("__AT_ONCE__", at_once), ("__WHERE__", where), ("__ONLY_HERE__", "" if apps else ", or any other app")):
+        template = template.replace(mark, text)
     return (
         template
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)

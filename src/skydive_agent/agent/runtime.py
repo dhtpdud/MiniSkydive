@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
-_NON_GUI_VERBS = _OVERLAY_VERBS | {"say", "done", "noop", "standby", "escalate", "own_screen"}
+_NON_GUI_VERBS = _OVERLAY_VERBS | {"say", "done", "noop", "standby", "escalate", "background"}
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -82,7 +82,7 @@ _DEEP_OUTPUT = (
     + "or only `escalate \"what to inspect\"` when you need a shell command or the archived memory "
     "(never output `noop` to a direct user request). No prose."
 )
-_OWN_SCREEN_OUTPUT = ' For one job on your own screen: `own_screen "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
+_BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = {"say", "label", "caption", "done", "noop", "standby", "escalate"}
 _MAX_TALK_ROUNDS = 3  # Planner rounds in a row that only talked, with nothing done on screen or with a tool
 _MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
@@ -360,8 +360,10 @@ class SkyDiveRuntime:
         return normalize_device_target(self.cfg.agent.device_target)
 
     def _system_prompt(self) -> str:
-        agents = self.cfg.agent.max_agents if self.agents is not None and self.agents.ready else None
-        prompt = build_system_prompt(self._resolved_target(), agents=agents, modes=modes_prompt(self.cfg.agent))
+        team = self.agents if self.agents is not None and self.agents.ready else None
+        prompt = build_system_prompt(
+            self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
+            apps=team is not None and team.screen_ready, modes=modes_prompt(self.cfg.agent))
         return prompt + user_instructions(self.cfg.agent.common_instructions)
 
     def sync_target_prompt(self) -> bool:
@@ -1130,7 +1132,7 @@ class SkyDiveRuntime:
         all_steps: list[dict[str, Any]] = []
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
-        ordered = False  # a job on the AI's own screen, by the acting model itself
+        ordered = False  # a job for the background, by the acting model itself
         any_overlay_executed_in_task = False
         active_plan = ""
         recalled_history = ""
@@ -1191,7 +1193,7 @@ class SkyDiveRuntime:
                     and not early_partial and source not in ("agents", "screen_watch")
                 )
                 if may_order:
-                    output_rule += _OWN_SCREEN_OUTPUT
+                    output_rule += _BACKGROUND_OUTPUT
                 attach_frame: ScreenFrame | None = None
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
@@ -1266,7 +1268,7 @@ class SkyDiveRuntime:
                         else "New user request"
                     )
                     if continued and self.agents is not None and await self.agents.take_back(goal):
-                        intro += " (what you had begun on your own screen for it was stopped: start it again for the whole request)"
+                        intro += " (what you had begun in the background for it was stopped: start it again for the whole request)"
                     fast_user_text = (
                         f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
@@ -1413,10 +1415,10 @@ class SkyDiveRuntime:
                             return
                         if self._cancel_event.is_set() or refused:
                             continue
-                        if cmd.verb == "own_screen" and (ordered or not may_order):
+                        if cmd.verb == "background" and (ordered or not may_order):
                             refused = True  # so the `say` after it must not tell the user that it is being done
                             step_results.append(ActionResult(
-                                command=cmd, ok=False, error="not started: one job per request of the user, while that screen is on"))
+                                command=cmd, ok=False, error="not started: one job per request of the user"))
                             continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
@@ -1465,7 +1467,7 @@ class SkyDiveRuntime:
                                 ok=True,
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
-                        elif cmd.verb == "own_screen":
+                        elif cmd.verb == "background":
                             assert self.agents is not None
                             await self.agents.order(request, [str(cmd.args["text"])])
                             ordered = True
@@ -1521,7 +1523,7 @@ class SkyDiveRuntime:
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 if refused:
-                    raw_action_text += "\n# own_screen was NOT started, and the lines after it were left out"
+                    raw_action_text += "\n# background was NOT started, and the lines after it were left out"
                 m = _ROUTE_USED_RE.search(raw_action_text) if keeps_routes else None
                 if m and f"#{int(m[1])}" in self._routes_shown:
                     self._route_in_use = int(m[1])
@@ -1654,7 +1656,7 @@ class SkyDiveRuntime:
                 # `standby` on its own announces the action that starts the sound, so go on and get that action.
                 only_standby = bool(step_results) and not proactive_watch and all(r.command.verb == "standby" for r in step_results)
                 # A job handed out without `done`: the user has not been told yet, or the rest of the request comes next
-                goes_on = not refused and any(r.command.verb == "own_screen" for r in step_results)
+                goes_on = not refused and any(r.command.verb == "background" for r in step_results)
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
@@ -1934,7 +1936,7 @@ class SkyDiveRuntime:
                             else:
                                 note = await self.agents.order(request, jobs)
                             report = await self.reflector.evaluate_with_note(
-                                goal=goal, step=step, memory=self.memory, note=f"[YOUR OWN SCREEN]\n{note}", tool_index=tool_rounds
+                                goal=goal, step=step, memory=self.memory, note=f"[BACKGROUND WORK]\n{note}", tool_index=tool_rounds
                             )
                         else:
                             assert bash_cmd is not None
