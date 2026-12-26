@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -196,11 +196,37 @@ class VoiceConfig:
 
 
 @dataclass
+class AIProfile:
+    """One of the user's AIs, for sub-agents that work with another one than the chosen mode."""
+
+    id: str
+    name: str
+    llm: LLMConfig
+
+
+@dataclass
+class ModeProfile:
+    """An agent as the user sees it (a "mode" in earlier versions and in saved files): how a sub-agent works. The fields are those of the settings; `chosen` = the mode of the AI itself."""
+
+    name: str
+    agent_mode: str  # as `AgentConfig.mode`
+    fast_profile: str  # id of the AI that acts
+    planner_profile: str = ""  # id of the one that plans; empty = the same
+    use_for: str = ""
+    common_instructions: str = ""
+    chosen: bool = False
+
+
+@dataclass
 class AgentConfig:
     max_steps_per_task: float = math.inf  # No limit: a task goes on while the planner says work is left
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     mode: str = "normal"  # "normal" (`llm.fast` acts, `llm` plans and checks) | "deep" (`llm` picks every action)
     common_instructions: str = ""  # The user's own words for every model
+    own_screen: bool = True  # An agent that needs a mouse and keyboard may open the AI's own screen for it (Windows)
+    max_agents: int = 3  # The most sub-agents at work at once. 0 = none, the AI does it alone, and only on its own screen
+    profiles: list[AIProfile] = field(default_factory=list)  # Sent by the client, as are the modes
+    modes: list[ModeProfile] = field(default_factory=list)
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
@@ -229,6 +255,14 @@ class AgentConfig:
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0
     slow_max_tool_rounds: int = 12
+
+    def llm_of(self, mode: ModeProfile) -> LLMConfig | None:
+        """The model(s) of a mode as `AppConfig.llm`. None if its AI is gone."""
+        llms = {p.id: p.llm for p in self.profiles}
+        acting = llms.get(mode.fast_profile)
+        if acting is None or mode.agent_mode == "deep":
+            return acting
+        return replace(llms.get(mode.planner_profile, acting), fast=acting)
 
 
 @dataclass

@@ -49,9 +49,9 @@ from skydive_agent.types import ScreenFrame
 
 if __package__:
     from . import ui_ink, ui_text
-    from .ui_components import RichWindowsUIMixin, acting_llm
+    from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import resolve_language, tr
+    from .ui_i18n import agent_window_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -59,9 +59,9 @@ else:
         sys.path.insert(0, _WIN_DIR)
     import ui_ink
     import ui_text
-    from ui_components import RichWindowsUIMixin, acting_llm
+    from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import resolve_language, tr
+    from ui_i18n import agent_window_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -1385,10 +1385,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["effort"] = str(saved["effort"])
         if "token" in saved:  # "" means this server needs no key: also keep the environment's key away from it
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        # For when an agent needs the AI's own screen, which the brain then opens by itself
+        cfg_payload["agent_window"] = agent_window_texts(saved.get("ui_language"))
         if saved.get("profiles"):
-            acting = next((p for p in saved["profiles"] if p["id"] == saved.get("fast_profile")), None)
-            cfg_payload["fast_llm"] = acting_llm(acting, saved.get("api_keys") or {})
-            cfg_payload["agent_mode"] = saved.get("agent_mode", "normal")
+            modes = saved.get("modes") or first_modes(saved, resolve_language(saved.get("ui_language", "auto")))
+            cfg_payload.update(brain_modes({**saved, "modes": modes}))
             cfg_payload["web_search"] = saved.get("web_search") is True
             for key in ("instructions", "common_instructions"):
                 cfg_payload[key] = saved.get(key, "")
@@ -1690,6 +1691,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("say", d.get("text", "")))
                             elif etype == "task.updated":
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
+                            elif etype == "mode.made":
+                                self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")

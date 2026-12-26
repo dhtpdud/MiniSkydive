@@ -196,6 +196,21 @@ class PostActionReflector:
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
         )
 
+    async def evaluate_with_note(
+        self, *, goal: str, step: int, memory: SharedKVCacheMemory32K, note: str, tool_index: int
+    ) -> ReflectionReport:
+        """Let the planner go on from `note`, the answer to its last directive."""
+        return await self._run_reflect_turn(
+            prompt=(
+                f"[MODE: LOW_THINK_REFLECT]\nTimestamp: {format_ts()}\nGoal: {goal}\n{note}\n"
+                "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            ),
+            memory=memory,
+            frame=None,
+            extra_frames=None,
+            tag_prefix=f"reflect_note_{tool_index}_step_{step}",
+        )
+
     async def cleanup_proactive_state(
         self,
         *,

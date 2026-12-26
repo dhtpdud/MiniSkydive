@@ -27,7 +27,7 @@ from concurrent.futures import Future
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -928,8 +928,17 @@ def capture_windows_thumbnail() -> Image.Image:
     return whole.resize((whole.width // 4, whole.height // 4), Image.Resampling.NEAREST).convert("L")
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+def capture_windows_screen(
+    *,
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    edit: Callable[[Image.Image], Image.Image] | None = None,
+) -> ScreenFrame:
+    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
+
+    `edit` changes the full-size picture before it is scaled down.
+    """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
@@ -948,6 +957,8 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
 
     if rgb is None:
         rgb = _grab_primary_display()
+    if edit is not None:
+        rgb = edit(rgb)
 
     pw, ph = rgb.size
     longest = max(pw, ph)

@@ -192,12 +192,13 @@ class UnifiedDualModeLLM:
         # (base_url, model) -> optional fields that server refused; shared with child sessions.
         self._refused: dict[tuple[str, str], set[str]] = {}
 
-    def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
-        """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
-        child = UnifiedDualModeLLM(self.cfg, http_client=self._client, session_id=session_id)
-        child._dedup_checked = self._dedup_checked
-        child._dedup_enabled = self._dedup_enabled
-        child._fallback_active = self._fallback_active
+    def for_session(self, session_id: str, cfg: LLMConfig | None = None) -> "UnifiedDualModeLLM":
+        """Create a lightweight session-isolated client sharing the underlying HTTP pool. `cfg`: for other models than these."""
+        child = UnifiedDualModeLLM(cfg or self.cfg, http_client=self._client, session_id=session_id)
+        if (child.cfg.base_url, child.cfg.model) == (self.cfg.base_url, self.cfg.model):  # what is known of the server
+            child._dedup_checked = self._dedup_checked
+            child._dedup_enabled = self._dedup_enabled
+            child._fallback_active = self._fallback_active
         child._refused = self._refused
         return child
 

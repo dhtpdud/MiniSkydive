@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 
 from ..actions.executor import normalize_device_target
+from ..config import AgentConfig, ModeProfile
 
 # `run_bash` executes on the machine running MiniSkydive (not the controlled device), through
 # `cmd.exe` on Windows hosts. Only Windows hosts get this hint, so other hosts keep their prompt unchanged.
@@ -82,6 +83,19 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
+# Only while work can be handed to the background (`agent/team.py`), so nobody else's prompt changes
+_AGENTS_PROMPT = {
+    "__AGENTS_FAST__": """   - **You can also work in the background**, out of the user's sight: __WHERE__. Work done there leaves this screen and the user's mouse alone. If you can answer at once, from what you know or with your own web search, just answer. Otherwise, what the user only wants the result of, and what needs nothing that is open or signed in here, goes there (look something up, compare shops, read, write or rename files), and so does what the user wants done in the background: do NOT do it on this screen. This goes for a part of your work on this screen as well, unless you would be done with that part here in a step or two: have it done there while you go on here, and use its result here once it is back (look up what a table that is open here lacks, then fill it in):__OPENS__
+     * One job you can simply do: emit `background "JOB"`, then `say` in one short sentence what you are doing and that you will come back with the result, then `done`; if there is more of the request that you can do on this screen meanwhile, go on with that instead of `done`. It is carried out by another you that knows NOTHING but this line, neither this conversation nor this screen, so write it complete, in the user's language: what to find or do, where, under which conditions, what you see here that it needs (names, file paths), and what to report back.
+     * It needs a plan or is better split (several shops, sites, topics or files), the user wants several agents, the job is something the user would have to approve first, or such work is to be stopped: emit only `escalate "do this in the background"`.
+     * Whatever the user wants opened, played, shown or changed on this screen, or what needs its windows or sign-ins__ONLY_HERE__, stays your own job here.
+""",
+    "__AGENTS_PLANNER__": """
+     * `run_agents`, then one job per line starting with `- `: has the jobs done in the background (__WHERE__), not on the user's screen, __AT_ONCE__ You can go on on this screen meanwhile, and are called again with all reports, to do here what needed them. Use it for one job as well, and for parts of work on this screen: whenever that keeps you off the user's screen or saves time. A job started with `background` is already being done there: do not hand it out again, do it here or wait for it. Split a request only into jobs that need nothing from each other, one per shop, site, topic or file, and never two that write to the same file. Whoever does a job knows NOTHING but its line, neither this conversation nor this screen, so write each job complete: what to find or do, where, under which conditions, what you see here that it needs (names, file paths), and what to report back, in the user's language. Never hand out anything the user would have to approve first, nor what needs windows that are open here__ONLY_HERE__.
+     * `stop_agents`: ends all work in the background.__MODES__""",
+    "__AGENTS_DEEP__": ", `run_agents`",
+}
+
 _SYSTEM_PROMPT_TEMPLATE = """You are MiniSkydive, a 7x24 always-on desktop AI assistant ("You speak, I act").
 __DEVICE_INTRO__
 
@@ -130,7 +144,7 @@ You operate in THREE strictly separated modes indicated by the final user messag
    - Ground actions in what is visible on screen or discovered via search and navigation — do not guess unverified URLs, IDs, or paths from memory.
    - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.__LABEL_PLACEMENT__
    - **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting a local code project/repo/directory, reading files, checking git history, searching logs, running shell/Python scripts, or querying earlier archived session memory (`history.txt` / past screenshots): do **NOT** guess from memory and do **NOT** click around blindly! Emit `escalate "what to inspect via bash or memory"` immediately (optionally preceded by a brief `say "Checking..."`) so the Slow Planner takes over right away with `run_bash` and `recall_history`!
-   - For desktop UI navigation/clicking: operate in a **1-action-per-step** fast closed loop — emit **EXACTLY ONE** executable action line (e.g. one `click`, one `type`, one `press`, one `scroll`, or one `open_url`), then immediately stop so you receive the updated screenshot before deciding the next action. Do NOT chain blind UI clicks. Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`).
+__AGENTS_FAST__   - For desktop UI navigation/clicking: operate in a **1-action-per-step** fast closed loop — emit **EXACTLY ONE** executable action line (e.g. one `click`, one `type`, one `press`, one `scroll`, or one `open_url`), then immediately stop so you receive the updated screenshot before deciding the next action. Do NOT chain blind UI clicks. Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`).
    - **Carry the task through yourself.** Being unsure, a screen that is hard to read, or a risky move in a game is no reason to stop, to ask the user how to do it, or to emit `done`: take the action the screen supports best, or `escalate` so the planner works it out (always for a game move). When the user tells you to go on ("계속해", "끝까지 해", "keep going"), carry on with the unfinished request, even if you stopped or declined earlier in this conversation. Stop to ask (`say` + `done`) ONLY for what nobody but the user can give: a login or secret, a fact you cannot look up, a choice that is truly theirs, or approval before something irreversible or paid.
    - **Game moves are the planner's.** In a turn-based game or puzzle (Gomoku, chess, cards, dice, Minesweeper), when it is your turn and the plan holds no unplayed move, emit only `escalate "my turn: choose the next move"`, however obvious the move looks. Then play the planner's move exactly, `wait` for the opponent, and `escalate` again. Menus and start buttons are ordinary clicks.
    - **For on-screen drawing, annotating, or live subtitles directly on the desktop** (when no drawing app or open canvas board is requested): use zero-click overlay commands (`pen`, `marker`, `circle ... color=...`, `ellipse ... color=...`, `label`, `caption`, `clear`) __OVERLAY_SURFACE_RULE__ and do NOT bypass live drawing with a background `run_bash`/PIL image generator unless the user explicitly asks to save an image file. When asked to circle/highlight a rectangular or wide item (button, text, table, card, chat row), use `ellipse CX CY RX RY 0 color=... width=5` fitted closely to its aspect ratio instead of an oversized round `circle`. For creative sketches (flowers, stars, scenes), combine `circle ... color=...` and rotated `ellipse ... color=...` (`width=16..24` for soft watercolor wash or `width=4..7` for crisp ink) with multi-point `pen` curves and `marker` highlights, streamed back-to-back in ONE turn ending with `done` so every stroke blooms live in real time.__INK_RECIPE__
@@ -158,27 +172,58 @@ You operate in THREE strictly separated modes indicated by the final user messag
    - If the entire goal is genuinely complete AND the user has already seen the result (on screen or via `say`/`label`): `task_completed=true`, `should_continue=false`, `next_action_plan=""`. For ongoing monitoring/watching requests where the user has been acknowledged via `say`, also return `task_completed=true`, `should_continue=false` immediately (do NOT loop on `wait`, because continuous screen & audio monitoring will automatically re-trigger on every new change). If you gathered the final answer via `run_bash` or `recall_history` and have NOT yet presented it to the user, ALWAYS deliver it via `say "..."` (either set `task_completed=false`, `should_continue=true`, `next_action_plan='say "..." and done'`, or put `say "..."` cleanly in `next_action_plan`).
    - **Memory Range Recall & Bash Tools (Slow Model Only)**: You can inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`) or run a local shell command before deciding the next GUI step by setting `task_completed=false`, `should_continue=true`, and putting ONE tool directive in `next_action_plan`:
      * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns 1-6` | `recall_history seq 2-8` (optionally followed by `"keyword"`): immediately returns BOTH the recorded operations/events AND evenly sampled historical screenshots from that interval.
-     * `run_bash <shell command>`: executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT__
+     * `run_bash <shell command>`: executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT____AGENTS_PLANNER__
    - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with exact pixel coordinates `X, Y` in `0..W, 0..H` for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
    - **Choosing a move in a turn-based game or puzzle**: the fast executor cannot think and plays exactly what you write, so work the move out here. List every piece on the latest screenshot in board coordinates and check the list against the image. Look first for a win now, then a threat you must stop, then a move whose threats cannot all be answered; otherwise weigh candidates against the opponent's best replies. Until the game is over, `next_action_plan` is exactly ONE move (every click it takes, with pixel coordinates), then "wait for the reply, then escalate". Never plan later moves: the plan stays in force after the opponent answers. Only in a puzzle with no opponent, list every move the screen already proves.
    - If truly blocked: `task_completed=false`, `should_continue=false`, and note the blocker briefly in `next_action_plan`. Blocked means ONLY that the user told you to stop, or that the next step needs what nobody but the user can give: a login or secret, a fact you cannot look up, a choice that is truly theirs, or approval before something irreversible or paid. It is NOT a blocker that the fast executor asked a question, declined, or was unsure, or that the screen is hard to read or a move in a game is risky: work out the best next action from the screenshot yourself, and return `should_continue=true` with that plan.
 
 3. `[MODE: DEEP_ACTION]` (planner and executor in one):
-   - Think the step through, then output ONLY command lines. The commands and rules of `FAST_ACTION` apply, except that nobody decides for you: `escalate` ONLY when you need `run_bash` or `recall_history`.
+   - Think the step through, then output ONLY command lines. The commands and rules of `FAST_ACTION` apply, except that nobody decides for you: `escalate` ONLY when you need `run_bash`__AGENTS_DEEP__ or `recall_history`.
    - In a turn-based game or puzzle, choose every move yourself the way "Choosing a move" says, even if an earlier plan says to `escalate`. Play ONE move, with `wait 4000` on the line after it so that the next screenshot shows the reply; `wait` again if it does not.
 """
 
 
-def build_system_prompt(target: str = "macos", *, host_platform: str | None = None) -> str:
+def modes_prompt(agent: AgentConfig) -> str:
+    """The user's agents that can do a job in the background, and the AIs a new one can use."""
+    if not agent.modes:
+        return ""
+    ais = {p.id: f"`{p.name}` ({p.llm.model})" for p in agent.profiles}
+
+    def line(m: ModeProfile) -> str:
+        acting = ais.get(m.fast_profile, "?")
+        planning = ais.get(m.planner_profile, "") if m.agent_mode == "normal" else ""
+        how = f"{acting} acts, {planning} plans and checks" if planning else f"{acting} alone"
+        return f"\n       - `{m.name}`{' (you)' if m.chosen else ''}: {how}" + (f". For: {m.use_for}" if m.use_for else "")
+
+    return f"""
+     * Agents that can do a job in the background, each with its own AI. Begin a job with `[AGENT]` to give it to that one (`background "[AGENT] JOB"` as well); without it, one like you does it. A heavy AI is wasted on a simple lookup and a light one fails at hard work, so choose for each job by what an agent is for.{"".join(map(line, agent.modes))}
+       Only if none of them fits, make one for this request, on a line of its own before the jobs: `+ NAME | AI that acts | AI that plans, or - if one does it alone | what the agent is for | extra instructions, or -`. The AIs there are: {", ".join(ais.values())}. Such an agent is gone later unless the user keeps it in the settings, which only the user can do."""
+
+
+def build_system_prompt(
+    target: str = "macos", *, host_platform: str | None = None, agents: int | None = None, apps: bool = False, modes: str = ""
+) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
     `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
+    `agents`: how many sub-agents may work at once in the background, 0 = only the AI itself. None = nothing can be done there.
+    `apps`: whether that includes any app, on the AI's own screen, and not just web pages, files and commands.
+    `modes`: what `modes_prompt` says about them.
     """
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
     shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
+    template = _SYSTEM_PROMPT_TEMPLATE
+    for mark, text in _AGENTS_PROMPT.items():
+        template = template.replace(mark, "" if agents is None else text)
+    at_once = f"by up to {agents} helper agents at the same time." if agents else "one after another. One line is usually enough."
+    where = "on web pages in a hidden browser of your own, where the user is not signed in"
+    where += ", on files and with commands, and in other apps on a second screen with a mouse and keyboard of its own" if apps else ", and on files and with commands"
+    opens = "\n     * If the user only wants the result, work in an app that is not open here, like filling in a file, goes there too, so that they keep their mouse. What they want to see or use themselves (\"open Notepad\", \"play a song\") is done here. The second screen stays closed until a job needs it. The user then has to approve it and enter the Windows password: if a job is sure to need one, say so in your `say`. Once open, it stays open for later jobs, and only the user closes it, with the X of its window."
+    for mark, text in (("__AT_ONCE__", at_once), ("__WHERE__", where), ("__OPENS__", opens if apps else ""), ("__ONLY_HERE__", "" if apps else ", or any other app")):
+        template = template.replace(mark, text)
     return (
-        _SYSTEM_PROMPT_TEMPLATE
+        template
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)
         .replace("__DEVICE_INTRO__", profile["device_intro"])
         .replace("__STROKE_HINT__", profile["stroke_hint"])
@@ -189,6 +234,7 @@ def build_system_prompt(target: str = "macos", *, host_platform: str | None = No
         .replace("__LABEL_PLACEMENT__", profile.get("label_placement", ""))
         .replace("__INK_TOOLS__", profile.get("ink_tools", ""))
         .replace("__INK_RECIPE__", profile.get("ink_recipe", ""))
+        .replace("__MODES__", modes)
     )
 
 

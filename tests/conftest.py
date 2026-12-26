@@ -10,3 +10,25 @@ os.environ["SKYDIVE_VOICE_PROFILE"] = os.path.join(tempfile.mkdtemp(), "voice_pr
 
 # Nor the routes MiniSkydive has learned for this user's tasks.
 os.environ["SKYDIVE_TASK_ROUTES"] = os.path.join(tempfile.mkdtemp(), "task_routes.jsonl")
+
+import pytest  # noqa: E402
+
+from skydive_agent.agent_screen import AgentScreen, browser  # noqa: E402
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_browser: starts a real Chrome or Edge, out of sight")
+
+
+@pytest.fixture(autouse=True)
+def nothing_real(request, monkeypatch):
+    """Only the tests that say so start a browser. None ever turns on the AI's own screen: that asks for administrator approval."""
+    def no_screen(self, texts):
+        raise AssertionError("a test must not turn on the AI's own screen")
+
+    monkeypatch.setattr(AgentScreen, "start", no_screen)
+    if "real_browser" not in request.keywords:
+        def none():
+            raise browser.BrowserError("a test must not start a browser")
+
+        monkeypatch.setattr(browser, "find_browser", none)
