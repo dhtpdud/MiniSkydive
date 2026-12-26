@@ -1336,7 +1336,7 @@ class WindowsExecutor:
                     self._send_inputs([self._vk_input(vk, up=False)])
                     pressed.append(vk)
                     time.sleep(0.006)
-                if pressed:
+                if pressed and 0x1B not in pressed:  # `GlobalEscMonitor` would take an Esc held that long for the user's
                     self._hold(pressed[-1], hold_ms(cmd.args), let_go)
             finally:
                 stuck: Exception | None = None

@@ -865,6 +865,9 @@ def test_a_held_key_stays_down_for_its_time_and_always_comes_up(monkeypatch):
         assert len(repeats) >= 4 and {k[:2] for k in repeats} == {(space, False)}  # as on a real keyboard
         assert repeats[0][2] - keys[1][2] >= 0.38
 
+        res, held = await press("press esc 500")  # must not look like the user's Esc, which stops the task
+        assert res.ok and held < 0.1
+
         res, held = await press("press right 3000", 0.15, lambda task: task.cancel())
         assert isinstance(res, asyncio.CancelledError) and held < 0.6 and keys[-1][:2] == (right, True)
         res, held = await press("press right 3000", 0.15, lambda _task: ex.let_go())

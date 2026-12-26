@@ -628,9 +628,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
-        self.executor.let_go()  # The network loop waits for a held key and could not pass it on
-        self.clear_ink(keep_pinned=True)
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
+        self.executor.let_go()  # After the message, or the brain would send the next key first
+        self.clear_ink(keep_pinned=True)
 
     def _wake_live_event(self) -> None:
         ev = self._live_state_event

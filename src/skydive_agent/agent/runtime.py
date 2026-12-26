@@ -1694,7 +1694,8 @@ class SkyDiveRuntime:
                 had_gui_action = bool(gui_verbs)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
-                only_keys = bool(gui_verbs & _KEY_VERBS) and gui_verbs <= _KEY_VERBS | {"wait"}
+                # Keys that did not get through have moved nothing, whatever else moves on the screen
+                only_keys = bool(gui_verbs & _KEY_VERBS) and gui_verbs <= _KEY_VERBS | {"wait"} and all(r.ok for r in step_results)
                 playing = only_keys and any(r.command.verb in _KEY_VERBS and hold_ms(r.command.args) for r in step_results)
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)

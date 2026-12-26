@@ -1619,7 +1619,7 @@ def test_every_game_move_is_chosen_by_the_planner(tmp_path):
         assert "turn-based game or puzzle" in prompt and "`escalate \"my turn" in prompt
 
 
-def _run_keys(tmp_path, turns, screens, **agent):
+def _run_keys(tmp_path, turns, screens, executor=None, **agent):
     """`screens(n)`: where the game character stands after the nth screenshot."""
     async def _run():
         cfg = AppConfig(
@@ -1636,7 +1636,7 @@ def _run_keys(tmp_path, turns, screens, **agent):
             im.save(buf := io.BytesIO(), format="JPEG", quality=65)
             return ScreenFrame(buf.getvalue(), 1280, 720, seq=seq)
 
-        rt = SkyDiveRuntime(cfg, llm=(llm := _WorkLeftLLM(turns)), asr=MockASR(), executor=DryRunExecutor(),
+        rt = SkyDiveRuntime(cfg, llm=(llm := _WorkLeftLLM(turns)), asr=MockASR(), executor=executor or DryRunExecutor(),
                             history=HistoryStore(tmp_path, session_id="keys"), frame_provider=screen)
         llm.rt = rt
         res = await rt.submit_text("팝콘을 받아줘", wait=True)
@@ -1657,6 +1657,15 @@ def test_the_same_key_again_is_a_loop_only_if_the_screen_stays_the_same(tmp_path
     # There and back again gets nowhere, although every press changes the screen
     assert checks("swing", ["press left\n", "press right\n"] * 2, lambda n: 40 + n % 2 * 300) == [4, 5]
     assert checks("toggle", ["press space\n"] * 4, lambda n: 40 + n % 2 * 300) == [4, 5]
+    # Keys that do not get through (the game runs as administrator) are no progress, although the game goes on
+
+    async def refuse(cmd, frame):
+        return ActionResult(command=cmd, ok=False, error="Windows UIPI")
+
+    refused = CallbackExecutor(refuse)
+    assert _run_keys(tmp_path / "refused", ["press right 20\n"] * 4, moves, refused)[1].checks == [2, 4, 5]
+    changing = [f"press right {n}\n" for n in range(20, 50)]
+    assert _run_keys(tmp_path / "refused-12", changing, moves, refused)[1].checks == [12, 24, 31]
     # A click repeats because it missed, whatever else moves on the screen
     assert checks("click", ["click 10 10\n"] * 4, moves) == [2, 4, 5]
     assert checks("click-key", ["click 10 10\n", "press down\n"] * 2, moves) == [4, 5]

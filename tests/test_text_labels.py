@@ -148,6 +148,13 @@ def test_canvas_fallback_honors_color_background_and_size():
     assert client.canvas.create_rectangle.call_args.kwargs["fill"] == "#F8FAFC"  # dark text gets a light plate
 
 
+def test_stop_tells_the_brain_before_it_lets_go_of_a_held_key():
+    calls = Mock()
+    client = _client(_post_net=calls.post, executor=calls.executor, clear_ink=calls.clear_ink)
+    client._on_stop_clicked()
+    assert [call[0] for call in calls.mock_calls] == ["post", "executor.let_go", "clear_ink"]
+
+
 def test_a_repeated_label_replaces_the_old_one(monkeypatch):
     class Layer:
         def __init__(self, *_args, ttl, **_kwargs):
