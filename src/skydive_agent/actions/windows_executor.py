@@ -32,6 +32,7 @@ from typing import Any, Callable
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .parser import hold_ms
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -70,6 +71,10 @@ DIB_RGB_COLORS = 0
 BI_RGB = 0
 
 WHEEL_DELTA = 120
+
+# A key that is held down repeats, like on a real keyboard
+KEY_REPEAT_DELAY_S = 0.4
+KEY_REPEAT_EVERY_S = 0.035
 
 WINDOWS_VK: dict[str, int] = {
     "backspace": 0x08,
@@ -1081,6 +1086,11 @@ class WindowsExecutor:
     def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self._let_go = threading.Event()
+
+    def let_go(self) -> None:
+        """End a `press KEY MS` that is still holding its keys down."""
+        self._let_go.set()
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -1157,7 +1167,15 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def _hold(self, vk: int, ms: int, let_go: threading.Event) -> None:
+        """Wait while the keys are down. `vk`, the last of them, repeats: some games move only on every repeat."""
+        end = time.perf_counter() + ms / 1000.0
+        pause = KEY_REPEAT_DELAY_S
+        while not let_go.wait(max(0.0, min(pause, end - time.perf_counter()))) and time.perf_counter() < end:
+            self._send_inputs([self._vk_input(vk, up=False)])
+            pause = KEY_REPEAT_EVERY_S
+
+    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None, let_go: threading.Event) -> None:
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         pbounds = get_windows_primary_bounds()
@@ -1318,9 +1336,17 @@ class WindowsExecutor:
                     self._send_inputs([self._vk_input(vk, up=False)])
                     pressed.append(vk)
                     time.sleep(0.006)
+                if pressed:
+                    self._hold(pressed[-1], hold_ms(cmd.args), let_go)
             finally:
+                stuck: Exception | None = None
                 for vk in reversed(pressed):
-                    self._send_inputs([self._vk_input(vk, up=True)])
+                    try:
+                        self._send_inputs([self._vk_input(vk, up=True)])
+                    except RuntimeError as exc:
+                        stuck = exc  # The other keys must still come up
+                if stuck is not None:
+                    raise stuck
             return
 
     async def _open_app(self, raw_name: str) -> None:
@@ -1390,7 +1416,13 @@ class WindowsExecutor:
             if verb == "open_url":
                 await self._open_url(str(cmd.args.get("text", "")))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            # One per call, so that the next call cannot take back the end of a hold. The wait for it is in the thread,
+            # which Python lets finish before it exits: the keys come up even if the app is closed meanwhile.
+            self._let_go = let_go = threading.Event()
+            try:
+                await asyncio.to_thread(self._exec_win32_sync, cmd, frame, let_go)
+            finally:
+                let_go.set()
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:
             return ActionResult(

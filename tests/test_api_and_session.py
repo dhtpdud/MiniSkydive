@@ -461,6 +461,10 @@ def test_macos_helpers_and_skydive_command_translation():
     line4, _ = translate_command_to_skydive(ActionCommand("hotkey", {"keys": ["cmd", "l"]}, "hotkey cmd+l"), frame)
     assert line4 == "press cmd+l"
 
+    held = ActionCommand("press", {"keys": ["right"], "ms": 9999}, "press right 9999")
+    assert translate_command_to_skydive(held, frame)[0] == "press right"  # a client that would not understand the time
+    assert translate_command_to_skydive(held, frame, key_hold=True)[0] == "press right 3000"
+
     # 24kHz -> 16kHz downsampling length check
     pcm24 = _speech_pcm24k(0.1)
     pcm16 = resample_pcm16(pcm24, 24000, 16000)

@@ -36,7 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, is_resting, match_instant_clear, match_instant_partial_prep
+from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_resting, match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
@@ -194,11 +194,13 @@ def translate_command_to_skydive(
     display_id: int = 0,
     coord_space: str = "normalized",
     model_frame: ScreenFrame | None = None,
+    key_hold: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Translate an ActionCommand into MiniSkydive Swift CommandParser grammar.
 
     Returns `(wire_line, target_dict)`. `wire_line` is `None` for verbs that should be
     handled locally on the brain side (e.g. `open_app`, `noop`).
+    `key_hold`: the client knows `press KEY MS`. The macOS app would take `right 800` for the name of a key.
     """
     verb = cmd.verb.lower()
     args = cmd.args
@@ -277,7 +279,8 @@ def translate_command_to_skydive(
         keys = [str(k).strip().lower() for k in args.get("keys", []) if str(k).strip()]
         if not keys:
             return None, None
-        return f"press {'+'.join(keys)}", None
+        ms = hold_ms(args) if key_hold else 0
+        return f"press {'+'.join(keys)}" + (f" {ms}" if ms else ""), None
     if verb == "wait":
         ms = max(0, min(10_000, int(args.get("ms", 200))))
         return f"wait {ms}", None
@@ -500,6 +503,7 @@ class _SkydiveWireExecutor:
             display_id=self._session.display_id,
             coord_space=self._session.runtime.cfg.agent.coord_space,
             model_frame=frame,
+            key_hold="key_hold" in self._session.client_capabilities,
         )
         if wire_line is None:
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)

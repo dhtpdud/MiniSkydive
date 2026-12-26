@@ -102,6 +102,17 @@ def text_style(key: str, raw: object) -> object | None:
     return _ON_OFF.get(value.lower()) if color is None and key in ("outline", "shadow", "glow") else color
 
 
+MAX_HOLD_MS = 3000  # Nothing on the screen is looked at meanwhile, and only the app's Stop button ends a hold early
+
+
+def hold_ms(args: dict) -> int:
+    """How long `press KEY MS` keeps the keys down. 0 = only a tap."""
+    try:
+        return max(0, min(MAX_HOLD_MS, int(args.get("ms") or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _clamp(raw: str) -> int:
     cleaned = raw.strip().strip("(),[]")
     return max(0, min(10_000, int(round(float(cleaned)))))
@@ -442,8 +453,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 raw=line,
             )
         if verb in ("press", "hotkey") and len(rest) >= 1:
-            keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
-            return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
+            args = {"keys": [k.strip().lower() for k in rest[0].split("+") if k.strip()]}
+            if len(rest) >= 2 and (m := re.fullmatch(r"(\d{1,6})(?:ms)?", rest[1].lower())):
+                args["ms"] = int(m[1])
+            return ActionCommand(verb=verb, args=args, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb in ("noop", "standby"):
@@ -497,7 +510,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     if v in ("press", "hotkey"):
         val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
         if val:
-            return f"{v} {val}"
+            return f"{v} {val} {params.get('ms', '')}"
     if v == "wait":
         val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
         return f"wait {val}"
