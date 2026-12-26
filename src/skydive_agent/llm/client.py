@@ -10,7 +10,8 @@ Supports two execution modes, against the SAME deployed model & shared KV-cache 
 
 In deep mode `stream_deep_action(messages)` replaces the first: the same action lines, thought through by the planner.
 
-Payloads are built in chat-completions form; for api.anthropic.com they are rewritten to the native Messages API.
+Payloads are built in chat-completions form; for api.anthropic.com they are rewritten to the native Messages API,
+which `claude_code` also answers for the Claude Code on this PC.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from .claude_code import SCHEME, ClaudeCodeTransport, is_claude_code
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -181,6 +183,7 @@ class UnifiedDualModeLLM:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            mounts={SCHEME: ClaudeCodeTransport()},
         )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
@@ -293,10 +296,10 @@ class UnifiedDualModeLLM:
         return ("opencode.ai" in u) or key.startswith("oc_sk_")
 
     def _is_claude(self) -> bool:
-        return "api.anthropic.com" in (self.cfg.base_url or "").lower()
+        return "api.anthropic.com" in (self.cfg.base_url or "").lower() or is_claude_code(self.cfg.base_url)
 
     def _searches_web(self) -> bool:
-        return self.cfg.web_search and self._is_claude()
+        return self.cfg.web_search and self._is_claude() and not is_claude_code(self.cfg.base_url)
 
     def _headers(self) -> dict[str, str]:
         safe_sid = sanitize_ascii_field(self.session_id) or "default"

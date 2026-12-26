@@ -1,0 +1,212 @@
+"""Claude through the Claude Code that is installed and signed in on this PC, behind the address `claude-code://local`.
+
+`claude -p` prints the same stream events as Anthropic's Messages API, so this answers the API client's requests with them.
+Each request gets a process of its own, because the app sends its whole history every time and also rewrites it. A process
+takes over a second to start, so a spare one waits for the next request.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, AsyncIterator, Coroutine
+
+import httpx
+
+SCHEME = "claude-code://"
+_MODELS = ("sonnet", "opus", "haiku", "fable")  # Claude Code's own names for the newest of each
+_FLAGS = (
+    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config",
+    "--tools", "", "--setting-sources", "",  # only the app acts on this PC, and the user's hooks and CLAUDE.md stay out
+)
+_KEPT_ENV = {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GIT_BASH_PATH"}
+_LINE_LIMIT = 2**26  # one printed line can hold a whole reply
+_SPARES = 2  # acting and planning may use another model or effort
+_SPARE_S = 600.0  # a spare holds about 200 MB
+
+Key = tuple[str, str, str]  # model, effort, system prompt: fixed when a process starts
+
+
+def is_claude_code(url: str | None) -> bool:
+    return (url or "").strip().lower().startswith(SCHEME)
+
+
+def _child_env() -> dict[str, str]:
+    """Without API keys and addresses, which Claude Code would use, and bill, instead of the user's sign-in."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _KEPT_ENV or not k.upper().startswith(("ANTHROPIC", "CLAUDE"))}
+    return {**env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+
+def _pack(messages: list[dict[str, Any]]) -> bytes:
+    """The history as one user message, as the CLI takes no earlier replies. A turn never packs differently later: that would lose the cache."""
+    blocks: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg["role"] == "assistant":
+            text = "\n".join(b["text"] for b in msg["content"])
+            blocks.append({"type": "text", "text": f"<your_earlier_reply>\n{text}\n</your_earlier_reply>"})
+        else:
+            blocks += msg["content"]
+    return json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}).encode() + b"\n"
+
+
+async def _events(proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool) -> AsyncIterator[dict[str, Any]]:
+    """The API's stream events, and last the CLI's own `result`."""
+    assert proc.stdout
+    spoke = False
+    while True:
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), read_s)
+        except TimeoutError:
+            raise httpx.ReadTimeout("Claude Code did not answer in time") from None
+        if not line:
+            raise httpx.RemoteProtocolError("Claude Code stopped before it finished its reply")
+        item = json.loads(line)
+        event = item.get("event") or {}
+        # After a dropped connection the CLI writes the reply again from the start, and its actions would run twice.
+        if streaming and spoke and (item.get("subtype") == "api_retry" or event.get("type") == "message_start"):
+            raise httpx.RemoteProtocolError("Claude Code lost the connection in the middle of a reply")
+        spoke = spoke or bool((event.get("delta") or {}).get("text"))
+        if event:
+            yield event
+        elif item.get("type") == "result":
+            yield item
+            return
+
+
+class _Reply(httpx.AsyncByteStream):
+    def __init__(self, transport: ClaudeCodeTransport, proc: asyncio.subprocess.Process,
+                 first: dict[str, Any], rest: AsyncIterator[dict[str, Any]]):
+        self._transport, self._proc, self._first, self._rest = transport, proc, first, rest
+        self._done = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        event = self._first
+        while event["type"] != "result":
+            yield b"data: " + json.dumps(event).encode() + b"\n\n"
+            event = await anext(self._rest)
+        self._done = True
+        if event.get("is_error"):  # ending normally would run an action that was cut short
+            raise httpx.RemoteProtocolError(_error_text(event))
+
+    async def aclose(self) -> None:
+        self._transport.finish(self._proc, kill=not self._done)
+
+
+def _error_text(result: dict[str, Any]) -> str:
+    text = str(result.get("result") or result.get("subtype"))
+    return text.replace("Please run /login", "run `claude auth login` in a terminal")
+
+
+class ClaudeCodeTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self._spares: dict[Key, asyncio.subprocess.Process] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._dir: tempfile.TemporaryDirectory[str] | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/models":
+            return httpx.Response(200, json={"data": [{"id": name} for name in _MODELS]})
+        if request.url.path != "/messages":
+            return httpx.Response(404)
+        body = json.loads(await request.aread())
+        if not re.fullmatch(r"\w[\w.:/@\[\]-]*", body["model"]):  # goes on a command line
+            return httpx.Response(404, text=f"Not a model name: {body['model']}")
+        system = "\n\n".join(block["text"] for block in body.get("system", ()))
+        proc = await self._take((body["model"], (body.get("output_config") or {}).get("effort", ""), system))
+        events = _events(proc, request.extensions.get("timeout", {}).get("read"), body["stream"])
+        try:
+            assert proc.stdin
+            with suppress(ConnectionError):  # it already gave up; what it printed says why
+                proc.stdin.write(_pack(body["messages"]))
+                await proc.stdin.drain()
+            event = await anext(events)
+            while not body["stream"] and event["type"] != "result":
+                event = await anext(events)
+        except BaseException:
+            self.finish(proc, kill=True)
+            raise
+        if event["type"] != "result":
+            return httpx.Response(200, stream=_Reply(self, proc, event, events))
+        self.finish(proc)
+        if event.get("is_error"):
+            return httpx.Response(500, text=_error_text(event))  # not 400, which is read as a refused field
+        return httpx.Response(200, json={"type": "message", "content": [{"type": "text", "text": event.get("result") or ""}],
+                                         "stop_reason": event.get("stop_reason"), "usage": event.get("usage") or {}})
+
+    async def _start(self, key: Key) -> asyncio.subprocess.Process:
+        program = shutil.which("claude") or shutil.which("claude", path=str(Path.home() / ".local" / "bin"))
+        if not program:
+            raise httpx.ConnectError("Claude Code is not installed on this PC. Get it from https://claude.com/claude-code")
+        if self._dir is None:
+            self._dir = tempfile.TemporaryDirectory(prefix="miniskydive-claude-", ignore_cleanup_errors=True)
+        model, effort, system = key
+        prompt = Path(self._dir.name, f"{hash(system):x}.txt")  # too long for a Windows command line
+        if not prompt.exists():  # another process may be reading it right now
+            prompt.write_text(system, encoding="utf-8")
+        return await asyncio.create_subprocess_exec(
+            program, *_FLAGS, "--model", model, *(("--effort", effort) if effort else ()), "--system-prompt-file", str(prompt),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            cwd=self._dir.name, env=_child_env(), limit=_LINE_LIMIT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    async def _take(self, key: Key) -> asyncio.subprocess.Process:
+        proc = self._spares.pop(key, None)
+        if proc is None or proc.returncode is not None:
+            proc = await self._start(key)
+        self._background(self._keep_spare(key))
+        return proc
+
+    async def _keep_spare(self, key: Key) -> None:
+        with suppress(OSError, httpx.ConnectError):  # the next request will say what is wrong
+            proc = await self._start(key)
+            if key in self._spares:  # two requests came at once
+                return self.finish(proc)
+            self._spares[key] = proc
+            asyncio.get_running_loop().call_later(_SPARE_S, self._expire, key, proc)
+            while len(self._spares) > _SPARES:
+                self.finish(self._spares.pop(next(iter(self._spares))))
+
+    def _expire(self, key: Key, proc: asyncio.subprocess.Process) -> None:
+        if self._spares.get(key) is proc:
+            self.finish(self._spares.pop(key))
+
+    def finish(self, proc: asyncio.subprocess.Process, *, kill: bool = False) -> None:
+        """A process ends by itself once its input closes; only a reply that nobody wants any more is cut off."""
+        if proc.returncode is not None:
+            return
+        if kill:
+            # shortcut: behind npm's `claude.cmd` this ends only the shim, and Claude Code finishes that one reply unheard;
+            # end the whole process tree if that ever uses up too much of the plan.
+            with suppress(ProcessLookupError):
+                proc.kill()
+        else:
+            assert proc.stdin
+            proc.stdin.close()
+        self._background(self._reap(proc))
+
+    async def _reap(self, proc: asyncio.subprocess.Process) -> None:
+        try:
+            await asyncio.wait_for(proc.wait(), 5.0)
+        except TimeoutError:
+            self.finish(proc, kill=True)
+
+    def _background(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def aclose(self) -> None:
+        while self._spares or self._tasks:  # a spare may still be starting
+            for key in list(self._spares):
+                self.finish(self._spares.pop(key))
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._dir is not None:
+            self._dir.cleanup()
+            self._dir = None

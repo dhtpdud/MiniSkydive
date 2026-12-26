@@ -105,7 +105,7 @@ def test_presets_resolve_to_the_transport_they_name():
         provider = resolve_realtime_provider(LLMConfig(dialect=p.dialect, base_url=p.url, model=p.model))
         assert provider == (p.dialect if p.url.startswith("wss://") else None)
         # Local servers need no key page; hosted ones always link to theirs.
-        assert bool(p.key_url) != p.url.startswith("http://127.0.0.1")
+        assert bool(p.key_url) != p.url.startswith(("http://127.0.0.1", "claude-code://"))
 
 
 def test_url_origin_groups_schemes_of_one_server_and_separates_ports():
@@ -266,7 +266,7 @@ def test_a_web_search_never_breaks_a_command_or_the_plan():
 
 
 @pytest.mark.parametrize("url, on", [("https://api.anthropic.com/v1", False), ("https://api.deepseek.com/v1", True),
-                                     ("http://127.0.0.1:11434/v1", True)])
+                                     ("http://127.0.0.1:11434/v1", True), ("claude-code://local", True)])
 def test_no_other_server_is_ever_offered_a_web_search(url, on):
     llm = UnifiedDualModeLLM(_cfg(url, web_search=on))
     for payload in (llm.build_fast_action_payload(CLAUDE_MESSAGES), llm.build_low_reflect_payload(CLAUDE_MESSAGES)):
