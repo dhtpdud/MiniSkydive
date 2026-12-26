@@ -1208,6 +1208,7 @@ class WindowsExecutor:
             stderr=subprocess.DEVNULL,
             encoding="utf-8",
             errors="replace",
+            cwd=Path(__file__).parents[2],  # `-m` looks there first, however this app itself was started
             creationflags=0x08000000 | 0x00008000,  # CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
         )
         assert player.stdin and player.stdout

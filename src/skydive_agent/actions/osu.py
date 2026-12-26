@@ -86,19 +86,21 @@ def find_beatmap(name: str) -> Path:
     for path in beatmap_files():
         try:
             with open(path, "rb") as file:
-                head = file.read(4096)
+                if _MAGIC not in (start := file.read(32)):
+                    continue
+                about = (start + file.read()).partition(b"[HitObjects]")[0].decode("utf-8", "replace")
         except OSError:
             continue
-        if _MAGIC not in head[:32]:
-            continue
-        fields = dict(line.split(":", 1) for line in head.decode("utf-8", "replace").splitlines() if ":" in line)
+        fields = dict(line.split(":", 1) for line in about.splitlines() if ":" in line)
         value = {key: text.strip() for key, text in fields.items()}
         if value.get("Mode", "0") != "0":
             continue
         version, title = value.get("Version", ""), value.get("Title", "")
         known[plain(title + version)] = f"{title} [{version}]"
-        titles = [t for t in (plain(title), plain(value.get("TitleUnicode", ""))) if t and t in wanted]
-        if titles and plain(version) in wanted:
+        names = (plain(title), plain(value.get("TitleUnicode", "")))
+        # The difficulty's name must be there besides the title: a "Spice" of "SpiceTrousle" is not meant by its "Easy"
+        titles = [t for t in names if t and t in wanted and plain(version) in wanted.replace(t, " ", 1)]
+        if titles:
             creator = value.get("Creator", "")
             fit = 2 * len(plain(version)) + max(map(len, titles)) + 1000 * (plain(creator) in wanted)
             found.append((fit, creator, path.stat().st_mtime, path))

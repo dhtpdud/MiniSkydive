@@ -2,7 +2,6 @@
 import asyncio
 import ctypes
 import json
-import subprocess
 import sys
 import threading
 import time
@@ -214,10 +213,9 @@ def test_rhythm_line_reaches_the_player_in_screen_pixels(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 only")
-def test_the_player_process_starts_and_reports_what_is_wrong():
-    song = {"xs": [10], "from": 5, "line": 50, "vks": [0x44], "offset": 0, "game": 0}  # refused before it looks or types
-    out = subprocess.run(
-        [sys.executable, "-c", "import sys; sys.path[:0] = " + repr(sys.path) + "; from skydive_agent.actions.windows_rhythm import main; main()"],
-        input=json.dumps(song) + "\n", capture_output=True, encoding="utf-8", timeout=30,
-    )
-    assert "too close together" in out.stdout and out.returncode == 0
+def test_the_player_process_starts_and_reports_what_is_wrong(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    lanes = {"from": 5, "line": 50, "lanes": [["d", 10]], "offset": 0}  # refused before it looks or types
+    with pytest.raises(RuntimeError, match="too close together"):
+        WindowsExecutor()._play_rhythm(lanes, lambda x, y: (x, y), threading.Event())

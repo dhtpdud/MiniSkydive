@@ -1,14 +1,14 @@
 """osu! circles: the beatmap file says what to hit, the closing rings on the screen say when."""
-import json
 import os
-import subprocess
 import sys
+import threading
 
 import numpy as np
 import pytest
 
 from skydive_agent.actions import osu
 from skydive_agent.actions.parser import parse_action_line
+from skydive_agent.actions.windows_executor import WindowsExecutor
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.api.skydive_session import translate_command_to_skydive
 
@@ -80,6 +80,7 @@ def test_finding_a_beatmap(tmp_path, monkeypatch):
         return path
 
     write("old", age=99)
+    write("in the title", version="Song")
     hard, very_hard = write("hard"), write("very hard", version="Very Hard")
     assert osu.find_beatmap("test song [HARD]") == hard
     assert osu.find_beatmap("Nobody - 테스트 노래 [Very Hard]") == very_hard
@@ -174,13 +175,14 @@ def test_the_command():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 only")
-def test_the_player_process_names_the_maps_it_has(tmp_path):
+def test_the_player_process_names_the_maps_it_has(tmp_path, monkeypatch):
     folder = tmp_path / "osu" / "files" / "a" / "ab"
     folder.mkdir(parents=True)
-    (folder / "ab12").write_text(_map("1,1,1,1,0"), "utf-8")
-    out = subprocess.run(
-        [sys.executable, "-c", "import sys; sys.path[:0] = " + repr(sys.path) + "; from skydive_agent.actions.windows_rhythm import main; main()"],
-        input=json.dumps({"map": "Test Song [Hart]", "offset": 0, "game": 0}) + "\n", capture_output=True, encoding="utf-8", timeout=30,
-        env={**os.environ, "APPDATA": str(tmp_path), "LOCALAPPDATA": str(tmp_path)},
-    )
-    assert "did you mean Test Song [Hard]?" in out.stdout and out.returncode == 0
+    bookmarks = "[Editor]\nBookmarks: " + ",".join(map(str, range(9000))) + "\n\n[Metadata]"
+    (folder / "ab12").write_text(_map("1,1,1,1,0").replace("[Metadata]", bookmarks), "utf-8")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match=r"did you mean Test Song \[Hard\]\?"):
+        WindowsExecutor()._play_rhythm({"map": "Test Song [Hart]", "offset": 0}, lambda x, y: (x, y), threading.Event())
