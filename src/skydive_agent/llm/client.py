@@ -681,6 +681,8 @@ class UnifiedDualModeLLM:
 
     async def _max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        if is_claude_code(self.cfg.base_url):  # it tells no limit, and the first task would wait for a process to start
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)
