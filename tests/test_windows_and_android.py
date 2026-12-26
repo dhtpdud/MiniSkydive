@@ -1162,7 +1162,7 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         assert win_client.max_edge == 1600, "Windows client must follow /v1/config capture.max_edge"
         assert win_client.jpeg_quality == 82, "Windows client must follow /v1/config capture.jpeg_quality"
         assert sessions[0].live_on is True, "Windows client must auto-send live.start on connect so voice works immediately"
-        assert {"fresh_frame", "key_hold"} <= sessions[0].client_capabilities
+        assert {"fresh_frame", "key_hold", "rhythm"} <= sessions[0].client_capabilities
 
         # 2. Submit task through the Windows Floating Bar entry widget!
         win_client.entry.insert(0, "执行Windows全链路测试")
@@ -1205,6 +1205,28 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client._caption_expiry = time.monotonic() - 0.1
         win_client._ui_tick()
         assert len(tk_rec.created_items) == 0, f"Expired overlay items leaked: {tk_rec.created_items}"
+
+        # A song goes on for minutes: the brain must be able to stop it, and other messages must still get through
+        playing, stopped = threading.Event(), threading.Event()
+
+        def play(args, _point, let_go):
+            playing.set()
+            assert args["lanes"] == [["d", 400]] and let_go.wait(5.0)
+            stopped.set()
+
+        win_client.executor._play_rhythm = play
+        song = parse_action_line("rhythm 100 900 d=400")
+
+        async def play_and_cancel():
+            task = asyncio.create_task(sessions[0]._wire_executor.execute(song, None))
+            while not playing.is_set():
+                await asyncio.sleep(0.01)
+            assert await sessions[0]._capture_fresh_frame(0) is not None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(play_and_cancel(), server.servers[0].get_loop()).result(5.0)
+        assert stopped.wait(1.0)
 
         # 5. Test Settings Dialog (`⚙`) GET + Save & Apply POST round-trip against live server!
         win_client._open_settings_dialog()

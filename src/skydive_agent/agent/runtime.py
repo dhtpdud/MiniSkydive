@@ -59,7 +59,7 @@ _NOTE_VERBS = frozenset({"remember", "forget", "move_old"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
-_KEY_VERBS = frozenset({"press", "hotkey"})
+_KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",

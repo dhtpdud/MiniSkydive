@@ -1493,7 +1493,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold", "rhythm"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1642,10 +1642,51 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     self.ui_queue.put(("say", tr(resolve_language(self.ui_language_pref), "msg_mic_unavailable")))
                                 await asyncio.sleep(2.0)
 
+                    # Apart from the messages below, so that a song or a long `press` can still be cancelled
+                    commands: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue()
+                    cancelled: set[str] = set()
+
+                    async def command_loop() -> None:
+                        try:
+                            while True:
+                                results = []
+                                for item in await commands.get():
+                                    cid = item.get("cmd_id", "")
+                                    line = str(item.get("line", ""))
+                                    # Wire lines from SkydiveAppSession are translated into frame pixels
+                                    wire_norm = line.strip()
+                                    if wire_norm.startswith("double "):
+                                        wire_norm = "double_click " + wire_norm[7:]
+                                    elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
+                                        wire_norm = "right_click " + wire_norm[6:-6].strip()
+                                    parsed = parse_action_line(wire_norm) if cid not in cancelled else None
+                                    ok, err = True, None
+                                    t_exec0 = time.perf_counter()
+                                    if parsed is not None:
+                                        tgt = item.get("target")
+                                        f_ref = frames.latest
+                                        if tgt and f_ref and f_ref.width > 0:
+                                            rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
+                                            ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
+                                            self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
+                                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
+                                                self.ui_queue.put(("ripple", (rx, ry)))
+                                        res = await self.executor.execute(parsed, frames.latest)
+                                        ok, err = res.ok, res.error
+                                        if not ok and err and "Windows UIPI" in str(err):
+                                            self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
+                                    exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
+                                    results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
+                                await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
+                        except Exception:
+                            await ws.close()  # connect again, or the brain would wait for commands nobody runs
+                            raise
+
                     tasks = [
                         asyncio.create_task(sender_loop()),
                         asyncio.create_task(screen_loop()),
                         asyncio.create_task(mic_loop()),
+                        asyncio.create_task(command_loop()),
                     ]
                     try:
                         async for raw in ws:
@@ -1717,35 +1758,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         "data": {"request_id": req_id, "ok": False},
                                     }))
                             elif etype == "computer.commands":
-                                results = []
-                                for item in d.get("cmds") or []:
-                                    cid = item.get("cmd_id", "")
-                                    line = str(item.get("line", ""))
-                                    # Wire lines from SkydiveAppSession are translated into frame pixels
-                                    wire_norm = line.strip()
-                                    if wire_norm.startswith("double "):
-                                        wire_norm = "double_click " + wire_norm[7:]
-                                    elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
-                                        wire_norm = "right_click " + wire_norm[6:-6].strip()
-                                    parsed = parse_action_line(wire_norm)
-                                    ok, err = True, None
-                                    t_exec0 = time.perf_counter()
-                                    if parsed is not None:
-                                        tgt = item.get("target")
-                                        f_ref = frames.latest
-                                        if tgt and f_ref and f_ref.width > 0:
-                                            rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
-                                            ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
-                                            self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
-                                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
-                                                self.ui_queue.put(("ripple", (rx, ry)))
-                                        res = await self.executor.execute(parsed, frames.latest)
-                                        ok, err = res.ok, res.error
-                                        if not ok and err and "Windows UIPI" in str(err):
-                                            self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
-                                    exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
-                                    results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
-                                await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
+                                commands.put_nowait(d.get("cmds") or [])
+                            elif etype == "computer.commands.cancel":
+                                cancelled.add(d.get("cmd_id"))
+                                self.executor.let_go()
                     finally:
                         self.out_queue = None
                         for t in tasks:

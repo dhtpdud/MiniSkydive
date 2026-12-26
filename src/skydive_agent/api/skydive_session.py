@@ -11,6 +11,7 @@ Quartz/AX Executor + floating Buddy/HUD overlay) directly to `SkyDiveRuntime`:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import math
@@ -37,6 +38,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_resting, match_instant_clear, match_instant_partial_prep
+from ..actions.rhythm import MAX_PLAY_S
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
@@ -281,6 +283,10 @@ def translate_command_to_skydive(
             return None, None
         ms = hold_ms(args) if key_hold else 0
         return f"press {'+'.join(keys)}" + (f" {ms}" if ms else ""), None
+    if verb == "rhythm":
+        (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
+        lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])
+        return f"rhythm {start} {line} {lanes} offset={int(args.get('offset') or 0)}", None
     if verb == "wait":
         ms = max(0, min(10_000, int(args.get("ms", 200))))
         return f"wait {ms}", None
@@ -471,13 +477,19 @@ class _SkydiveWireExecutor:
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
         # execute touch/GUI/keyboard/wait actions directly via the resolved target executor.
         target_kind = self._session._resolved_target()
+        if verb == "rhythm" and not (
+            target_kind == "windows"
+            if self._session.latest_app_frame is None
+            else target_kind != "android" and "rhythm" in self._session.client_capabilities
+        ):
+            return ActionResult(command=cmd, ok=False, error="this device cannot play lanes by itself: use `press`")
         if (target_kind == "android" or self._session.latest_app_frame is None) and (
             verb == "done"
             or (
                 self._session.mode != "dry-run"
                 and verb in (
                     "move", "click", "double_click", "right_click", "drag", "scroll",
-                    "type", "press", "hotkey", "wait",
+                    "type", "press", "hotkey", "rhythm", "wait",
                 )
             )
         ):
@@ -547,7 +559,7 @@ class _SkydiveWireExecutor:
                 )
 
         t_dispatch = time.perf_counter()
-        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
+        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0 + (MAX_PLAY_S if verb == "rhythm" else 0.0))
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)
@@ -1054,6 +1066,10 @@ class SkydiveAppSession:
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
             return None
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):  # the connection may be what ended
+                await self.emit("computer.commands.cancel", cmd_id=cmd_id)  # or a long `press` or a song would play on
+            raise
         finally:
             self._pending.pop(cmd_id, None)
 

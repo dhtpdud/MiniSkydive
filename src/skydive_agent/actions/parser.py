@@ -113,6 +113,21 @@ def hold_ms(args: dict) -> int:
         return 0
 
 
+def _parse_rhythm(text: str, line: str) -> ActionCommand:
+    """`rhythm FROM_Y LINE_Y KEY=X ... [offset=MS]`"""
+    words = text.split()
+    offset, lanes = 0, []
+    for word in words[2:]:
+        key, _, value = word.rpartition("=")
+        if key.lower() == "offset":
+            offset = max(-500, min(500, int(float(value))))
+        else:
+            lanes.append([key.lower(), _clamp(value)])
+    if not lanes or not all(key for key, _ in lanes):
+        raise ValueError("rhythm needs KEY=X for every lane")
+    return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset}, raw=line)
+
+
 def _clamp(raw: str) -> int:
     cleaned = raw.strip().strip("(),[]")
     return max(0, min(10_000, int(round(float(cleaned)))))
@@ -349,6 +364,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         try:
             return _parse_overlay(overlay_verb, parts[1] if len(parts) == 2 else "", line, tool)
         except (ValueError, OverflowError):
+            return None
+    if first_verb == "rhythm":  # Not through shlex: a lane's key may be a quote or a semicolon
+        try:
+            return _parse_rhythm(parts[1] if len(parts) == 2 else "", line)
+        except (ValueError, IndexError, OverflowError):
             return None
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:
         try:
