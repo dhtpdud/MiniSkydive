@@ -329,6 +329,88 @@ class TaskLoopTest {
         assertTrue("the other file still works", notes.prompt().endsWith("\n- S1 아침: 크롬 열기"))
     }
 
+    @Test
+    fun aFullMemoryIsRelievedByTheModelAndLosesNothing() = runTest {
+        val notes = SavedNotes(folder.root, FakeCipher())
+        val texts = (0..12).map { "${it}번 사물함은 ${"가나다라마바사아자차"[it % 10]}동에 있음 " + "가".repeat(390) }
+        texts.forEach { notes.save(it) }
+        notes.save("규칙 " + "나".repeat((16 * 1024 - texts.sumOf { it.toByteArray().size }) / 3 - 5))
+        val car = "차 번호는 12가 3456"
+        acts = { n -> listOf("remember \"$car\"\ndone \"saved\"", "move_old M1, M2 M99\nremember \"$car\"\nsay \"따로 옮겼어요\"\ndone \"saved\"")[n - 1] }
+        plans = { verdict(next = true, plan = "move_old M1 M2, then remember it") }
+        brain().onUserUtterance("차 번호 12가 3456 기억해")
+        advanceUntilIdle()
+        assertTrue("(the memory is full. First `move_old M1 M2 ...`" in plannerCalls.single().second)
+        assertEquals(setOf("💾 $car", "따로 옮겼어요"), spoken.toSet())
+        assertTrue(notes.prompt().let { "- M15 $car" in it && "- M1 " !in it && "- M2 " !in it && "- M3 " in it && "Besides these, 2 older facts" in it })
+        assertEquals("word for word", listOf("M2 ${texts[1]}", "M1 ${texts[0]}"), notes.findOld("1번 사물함"))
+    }
+
+    @Test
+    fun olderFactsAreFoundCorrectedAndDeleted() = runTest {
+        val cipher = FakeCipher()
+        val notes = SavedNotes(folder.root, cipher)
+        val file = folder.root.resolve("saved_old_notes.dat")
+        notes.save("차 번호는 12가 3456")
+        notes.save("여권은 서랍에 있음")
+        val live = folder.root.resolve("saved_notes.dat").readText()
+        notes.moveOld(setOf("M1", "M2"))
+        assertFalse("encrypted", "3456" in file.readText())
+        assertTrue("known of even when nothing else is saved", "Besides these, 2 older facts" in notes.prompt() && "3456" !in notes.prompt())
+
+        acts = { n -> listOf("find_old \"자동차 번호\"\nsay \"몰라요\"\ndone \"x\"", "type \"12가 3456\"", "done \"넣었어요\"")[n - 1] }
+        brain().onUserUtterance("주차 등록해 줘")
+        advanceUntilIdle()
+        assertTrue("some may have nothing to do with it: M1 차 번호는 12가 3456 | M2 여권은 서랍에 있음)` -> ok" in actionCalls[1].second)
+        assertEquals(listOf("type \"12가 3456\""), executed)
+        assertEquals("nothing said before it was found, and the end is told", listOf("넣었어요"), spoken)
+
+        notes.save("차 번호는 34나 5678", "M1")
+        assertEquals("M1 차 번호는 34나 5678", notes.findOld("차 번호").first())
+        folder.root.resolve("saved_notes.dat").writeText(live) // moving was cut short: both files have them
+        assertEquals("the live one counts", emptyList<String>(), notes.findOld("차 번호"))
+        assertEquals("차 번호는 12가 3456", notes.forget("M1"))
+        assertFalse("M1" in notes.prompt())
+        notes.moveOld(setOf("M2"))
+        assertEquals("forgotten in both files", listOf("M2 여권은 서랍에 있음"), notes.findOld("차 번호"))
+
+        acts = { "forget ALL_OLDER\ndone \"saved\"" }
+        brain().onUserUtterance("다 잊어")
+        advanceUntilIdle()
+        assertEquals("🗑️ 여권은 서랍에 있음", spoken.last())
+        assertEquals("", notes.prompt())
+
+        notes.save("반말로 답하기")
+        file.writeText("not json")
+        assertThrows(java.io.IOException::class.java) { notes.moveOld(setOf("M3")) }
+        assertEquals("not json", file.readText())
+        assertEquals("a damaged file does not stop the other one", "반말로 답하기", notes.forget("M3"))
+    }
+
+    @Test
+    fun anOlderCopyOfAForgottenFactIsNotOverlooked() = runTest {
+        val notes = SavedNotes(folder.root, FakeCipher())
+        notes.save("차 번호는 12가 3456")
+        notes.save("여권은 서랍에 있음")
+        notes.moveOld(setOf("M1", "M2"))
+        notes.save("차 번호는 34나 5678")
+        acts = { n -> listOf("forget M3\ndone \"saved\"", "forget M1\nforget M3\ndone \"saved\"")[n - 1] }
+        plans = { verdict(next = true, plan = "forget M1 and M3") }
+        brain().onUserUtterance("내 차 번호 잊어")
+        advanceUntilIdle()
+        assertTrue("may be a copy of it: M1 차 번호는 12가 3456. " in plannerCalls.single().second)
+        assertEquals(listOf("🗑️ 차 번호는 12가 3456", "🗑️ 차 번호는 34나 5678"), spoken)
+        assertEquals(listOf("M2 여권은 서랍에 있음"), notes.findOld("차 번호"))
+
+        notes.save("반말로 답하기")
+        actionCalls.clear()
+        acts = { "forget M4\ndone \"saved\"" }
+        brain().onUserUtterance("반말로 하지 마")
+        advanceUntilIdle()
+        assertEquals("nothing like it among the older facts", "🗑️ 반말로 답하기", spoken.last())
+        assertEquals(1, plannerCalls.size)
+    }
+
     private fun manySkills(): SavedNotes = SavedNotes(folder.root, FakeCipher()).apply {
         save("아침 메일: 크롬 열기 > 받은편지함 보기", "S")
         for (i in 1..300) save("작업 $i: 설정 열기 > 메뉴 $i > " + "확인 > ".repeat(20) + "끝", "S")
@@ -404,7 +486,7 @@ class TaskLoopTest {
         routes.save("작업 21", "설정", emptyList(), 700)
         assertTrue(kept.first() in routes.all())
         assertFalse(routes.save("비밀번호12", "설정", listOf("비밀번호12"), 700))
-        assertEquals("작업 21", TaskRoutes.pick(routes.all(), "작업 21 해 줘", 10_000).first().task)
+        assertEquals("작업 21", TaskRoutes.pick(routes.all(), "작업 21 해 줘", 10_000) { it.line }.first().task)
         routes.drop(kept.first().id)
         assertFalse(kept.first() in routes.all())
     }

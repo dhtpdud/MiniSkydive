@@ -45,8 +45,9 @@ from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
-_NOTE_VERBS = frozenset({"remember", "forget"})
-_UNSEEN_VERBS = _NOTE_VERBS | {"open_skill", "standby"}  # Work, but show nothing on the screen
+_NOTE_VERBS = frozenset({"remember", "forget", "move_old"})
+_LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
+_UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate"}
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
@@ -725,7 +726,7 @@ class SkyDiveRuntime:
         learning.add_done_callback(self._route_tasks.discard)
 
     async def _change_notes(self, cmd: ActionCommand, step: int) -> ActionResult:
-        """Carry out `remember` or `forget`, and show the user what was really saved or deleted."""
+        """Carry out `remember`, `forget` or `move_old`, and show the user what was really saved or deleted."""
         note_id = str(cmd.args.get("id", ""))
         try:
             if not self._keeps_routes:
@@ -734,28 +735,38 @@ class SkyDiveRuntime:
                 if (old := saved_notes.skills().get(note_id)) and not self.memory.mentions(old):
                     raise ValueError(f"`open_skill {note_id}` first, or its other steps are lost")
                 shown = "💾 " + saved_notes.save(str(cmd.args.get("text", "")), note_id)
+            elif cmd.verb == "move_old":
+                shown = ""  # nothing is lost, and there may be a password among them
+                saved_notes.move_old(cmd.args.get("ids", []))
             elif note_id in self._routes_shown and (route := task_routes.lines(self._resolved_target()).get(note_id)):
                 task_routes.drop(int(note_id[1:]))
                 if note_id in task_routes.lines(self._resolved_target()):
                     raise ValueError(f"{note_id} could not be deleted")
                 shown = "🗑️ " + route
             else:
+                if (copy := saved_notes.copy_of(note_id)) and not self.memory.mentions(copy):
+                    raise ValueError(f"not deleted yet, because this older fact may be a copy of it: {copy}. `forget` that one too if it is, and this one again")
                 shown = "🗑️ " + saved_notes.forget(note_id)
         except (OSError, ValueError) as exc:
             error = str(exc) if isinstance(exc, ValueError) else f"the file could not be changed ({type(exc).__name__})"
             return ActionResult(command=cmd, ok=False, error=error)
         self.sync_target_prompt()
-        await self.executor.execute(ActionCommand(verb="say", args={"text": shown}, raw=cmd.raw), self._latest_frame)
-        await self._emit("assistant.reply", step=step, source="fast", text=shown)
+        if shown:
+            await self.executor.execute(ActionCommand(verb="say", args={"text": shown}, raw=cmd.raw), self._latest_frame)
+            await self._emit("assistant.reply", step=step, source="fast", text=shown)
         return ActionResult(command=cmd, ok=True)
 
-    def _open_skill(self, cmd: ActionCommand) -> ActionResult:
-        """The steps go into the text of the result, which the fast model and the planner both get to see."""
-        key = str(cmd.args.get("id", ""))
-        steps = saved_notes.skills().get(key) if self._keeps_routes else None
-        if steps is None:
-            return ActionResult(command=cmd, ok=False, error=f"there is no skill {key}")
-        return ActionResult(command=ActionCommand(verb=cmd.verb, args=cmd.args, raw=f"{cmd.raw} ({steps})"))
+    def _look_up(self, cmd: ActionCommand) -> ActionResult:
+        """What it finds goes into the text of the result, which the fast model and the planner both get to see."""
+        if cmd.verb == "find_old":
+            facts = saved_notes.find_old(str(cmd.args.get("text", ""))) if self._keeps_routes else []
+            found, error = "the closest first, a higher number is newer, some may have nothing to do with it: " + " | ".join(facts) if facts else None, "there are no older facts"
+        else:
+            key = str(cmd.args.get("id", ""))
+            found, error = saved_notes.skills().get(key) if self._keeps_routes else None, f"there is no skill {key}"
+        if found is None:
+            return ActionResult(command=cmd, ok=False, error=error)
+        return ActionResult(command=ActionCommand(verb=cmd.verb, args=cmd.args, raw=f"{cmd.raw} ({found})"))
 
     async def stop_current(self, reason: str = "user_stop") -> None:
         route = self._route_in_use  # cancelling the task clears it
@@ -1435,8 +1446,8 @@ class SkyDiveRuntime:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
-                        if self._cancel_event.is_set() or (step_results and step_results[-1].command.verb == "open_skill"):
-                            continue  # what follows `open_skill` was chosen without seeing the steps
+                        if self._cancel_event.is_set() or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
+                            continue  # what follows was chosen without seeing what it finds
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
                                 command=cmd,
@@ -1488,8 +1499,8 @@ class SkyDiveRuntime:
                             )
                         elif cmd.verb in _NOTE_VERBS:
                             res = await self._change_notes(cmd, step)
-                        elif cmd.verb == "open_skill":
-                            res = self._open_skill(cmd)
+                        elif cmd.verb in _LOOKUP_VERBS:
+                            res = self._look_up(cmd)
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
@@ -1672,12 +1683,12 @@ class SkyDiveRuntime:
                 # `standby` on its own announces the action that starts the sound, so go on and get that action.
                 # After a note on its own, the rest of the request may still be to do.
                 only_unseen = bool(step_results) and not proactive_watch and all(r.command.verb in _UNSEEN_VERBS for r in step_results)
-                opened_skill = bool(step_results) and step_results[-1].command.verb == "open_skill"  # its steps are still to do
+                looked_up = bool(step_results) and step_results[-1].command.verb in _LOOKUP_VERBS  # what it is for is still to do
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
                     or fast_escalated
-                    or (not had_gui_action and not only_unseen and not opened_skill)
+                    or (not had_gui_action and not only_unseen and not looked_up)
                     or repeated_same_action
                     # In deep mode the planner already sees every step
                     or (not deep and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))

@@ -231,12 +231,13 @@ class SkydiveMobileBrain(
             return
         }
         val openedSkills = mutableSetOf<String>()
+        val seenOld = mutableSetOf<String>()
         // In the system prompt and not in the conversation, because a long task drops its first turns.
         suspend fun instructions() = OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
             withContext(ioDispatcher) { notes?.prompt(request, openedSkills).orEmpty() }
         var instructions = instructions()
         val modeTag = if (deep) "[MODE: DEEP_ACTION]" else "[MODE: FAST_ACTION]"
-        val shownRoutes = withContext(ioDispatcher) { routes?.let { TaskRoutes.pick(it.all(), request, SHOWN_ROUTES_BYTES) }.orEmpty() }
+        val shownRoutes = withContext(ioDispatcher) { routes?.let { TaskRoutes.pick(it.all(), request, SHOWN_ROUTES_BYTES) { route -> route.line } }.orEmpty() }
         val standing = if (settings.keepRequests) withContext(ioDispatcher) { readRequests() } else emptyList()
 
         var goal = request // also carries what was heard since
@@ -314,9 +315,9 @@ class SkydiveMobileBrain(
             } else {
                 execute(commands, screen, settings)
             }
-            val noted = commands.filter { it.verb in NOTE_VERBS }.map { changeNotes(it, shownRoutes, instructions) }
-            val opened = noted.lastOrNull()?.takeIf { it.first.verb == "open_skill" }
-            if (opened?.second == true) openedSkills += opened.first.noteId
+            val noted = commands.filter { it.verb in NOTE_VERBS }.map { changeNotes(it, shownRoutes, instructions, seenOld) }
+            val lookedUp = noted.lastOrNull()?.takeIf { it.first.verb in LOOKUP_VERBS }
+            if (lookedUp?.second == true && lookedUp.first.verb == "open_skill") openedSkills += lookedUp.first.noteId
             if (noted.isNotEmpty()) instructions = instructions()
             sinceCheck += noted + results
             worked += results.filter { it.second }.map { it.first }
@@ -336,7 +337,7 @@ class SkydiveMobileBrain(
             val failed = sinceCheck.any { !it.second }
             // `standby` on its own announces the action that starts the sound, so go on and get that action.
             // After a note on its own, the rest of the request may still be to do.
-            val onlyUnseen = opened != null || (commands.isNotEmpty() && commands.all { it.verb == "standby" || it.verb in NOTE_VERBS })
+            val onlyUnseen = lookedUp != null || (commands.isNotEmpty() && commands.all { it.verb == "standby" || it.verb in NOTE_VERBS })
 
             val planning = repeated || escalated || done != null || (results.isEmpty() && !(onlyUnseen && burst < MAX_FAST_BURST)) ||
                 (!deep && (burst >= MAX_FAST_BURST || step - plannedAt >= 3 * MAX_FAST_BURST))
@@ -347,7 +348,7 @@ class SkydiveMobileBrain(
 
             val saidSomething = commands.any { it.isOverlay || it.verb == "say" }
             val answered = when {
-                escalated || repeated || opened != null -> false
+                escalated || repeated || lookedUp != null -> false
                 settled != null -> true
                 // It saw the result of its last action on this screen. After an action in the same reply it did not.
                 done != null -> results.isEmpty() && !failed
@@ -356,7 +357,7 @@ class SkydiveMobileBrain(
                 else -> voice && step == 1 && commands.isNotEmpty() && results.isEmpty()
             }
             if (answered) {
-                val noteShown = worked.isEmpty() && sinceCheck.any { (cmd, ok) -> ok && cmd.verb in NOTE_VERBS - "open_skill" }
+                val noteShown = worked.isEmpty() && sinceCheck.any { (cmd, ok) -> ok && cmd.verb in setOf("remember", "forget") }
                 val summary = done?.takeIf { !it.isResting && !noteShown }?.text?.trim().orEmpty()
                 // Never let an internal `done "..."` log summary overwrite a real `say "..."` reply!
                 if (spoken.isEmpty() && settled == null && summary.isNotEmpty()) bridge.onAssistantSay(summary)
@@ -440,8 +441,8 @@ class SkydiveMobileBrain(
         val commands = mutableListOf<ActionCommand>()
         fun take(ready: List<ActionCommand>) {
             for (cmd in ready) {
-                // What follows `open_skill` was chosen without seeing the steps.
-                if (!task.isActive || commands.lastOrNull()?.verb == "open_skill") return
+                // What follows a look-up was chosen without seeing what it finds.
+                if (!task.isActive || commands.lastOrNull()?.verb in LOOKUP_VERBS) return
                 commands.add(cmd)
                 if (cmd.isOverlay) {
                     bridge.onOverlayCommand(cmd, screen)
@@ -486,8 +487,9 @@ class SkydiveMobileBrain(
         return results
     }
 
-    /** Carries out `remember`, `forget` or `open_skill`, and shows the user what was really saved or deleted. */
-    private suspend fun changeNotes(cmd: ActionCommand, shownRoutes: List<Route>, seen: String): Pair<ActionCommand, Boolean> = try {
+    /** Carries out one of the [NOTE_VERBS], and shows the user what was really saved or deleted. */
+    private suspend fun changeNotes(cmd: ActionCommand, shownRoutes: List<Route>, seen: String, seenOld: MutableSet<String>): Pair<ActionCommand, Boolean> = try {
+        var found = ""
         val shown = withContext(ioDispatcher) {
             val store = requireNotNull(notes) { "nothing can be remembered here" }
             val route = shownRoutes.firstOrNull { "#${it.id}" == cmd.noteId }
@@ -496,17 +498,30 @@ class SkydiveMobileBrain(
                     require(store.hasSkill(cmd.noteId)) { "there is no skill ${cmd.noteId}" }
                     ""
                 }
+                cmd.verb == "find_old" -> {
+                    found = store.findOld(cmd.text).also { seenOld += it }.joinToString(" | ")
+                    require(found.isNotEmpty()) { "there are no older facts" }
+                    ""
+                }
+                cmd.verb == "move_old" -> {
+                    store.moveOld(cmd.noteId.split(Regex("[\\s,]+")).toSet())
+                    "" // nothing is lost, and there may be a password among them
+                }
                 cmd.verb == "remember" -> "💾 " + store.save(cmd.text, cmd.noteId, seen)
                 route != null -> {
                     routes?.drop(route.id)
                     require(routes?.all().orEmpty().none { it.id == route.id }) { "${cmd.noteId} could not be deleted" }
                     "🗑️ " + route.line
                 }
-                else -> "🗑️ " + store.forget(cmd.noteId)
+                else -> {
+                    val copy = store.copyOf(cmd.noteId)
+                    require(copy.isEmpty() || !seenOld.add(copy)) { "not deleted yet, because this older fact may be a copy of it: $copy. `forget` that one too if it is, and this one again" }
+                    "🗑️ " + store.forget(cmd.noteId)
+                }
             }
         }
         if (shown.isNotEmpty()) bridge.onAssistantSay(shown)
-        cmd to true
+        (if (found.isEmpty()) cmd else cmd.copy(raw = "${cmd.raw} (the closest first, a higher number is newer, some may have nothing to do with it: $found)")) to true
     } catch (e: IllegalArgumentException) {
         cmd.copy(raw = "${cmd.raw} (${e.message})") to false
     } catch (e: IOException) {
@@ -585,7 +600,8 @@ class SkydiveMobileBrain(
         /** Planner checks in a row without one action that worked. */
         const val MAX_TALK_ROUNDS = 3
         const val SHOWN_ROUTES_BYTES = 4096
-        val NOTE_VERBS = setOf("remember", "forget", "open_skill")
+        val LOOKUP_VERBS = setOf("open_skill", "find_old") // the model needs their result before it can go on
+        val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old")
         val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate")
         val ENTER_KEYS = setOf("enter", "return", "search")
         val SETTLE_MS = mapOf(

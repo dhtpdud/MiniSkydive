@@ -235,8 +235,8 @@ object ActionParser {
                     val text = extractRestPayload(quoted, "", tokenize(quoted))
                     if (text.isBlank()) null else ActionCommand(verb = verbRaw, raw = line, text = text, noteId = id.trim().uppercase().let { if (it == "SKILL") "S" else it })
                 }
-                "forget", "open_skill" -> if (pos.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, noteId = pos.joinToString(" ").uppercase())
-                "escalate" -> ActionCommand(verb = "escalate", raw = line, text = pos.joinToString(" "))
+                "forget", "open_skill", "move_old" -> if (pos.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, noteId = pos.joinToString(" ").uppercase())
+                "escalate", "find_old" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
                 "wait", "sleep" -> {
                     val ms = (pos.firstOrNull()?.toFloatOrNull()?.roundToInt() ?: 350).coerceIn(0, 5000)

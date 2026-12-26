@@ -10,10 +10,13 @@ import java.io.IOException
  * unlike the [TaskRoutes], nothing here goes by itself. The user may have a password remembered, so the files are encrypted.
  * There is one for the memories (`M3 text`) and one for the skills (`S3 NAME: STEP > STEP`). Every request carries the memories
  * and the skills' names, but the steps only of the skills it seems to need: people may collect hundreds.
+ * When the memories are full, the model moves the facts that matter least to a third file, word for word and with their
+ * numbers. That file may grow without limit, because the model only gets what it searches for there (`find_old`).
  */
 class SavedNotes(dir: File, private val cipher: SecretCipher) {
     private val memories = File(dir, "saved_notes.dat")
     private val skills = File(dir, "saved_skills.dat")
+    private val older = File(dir, "saved_old_notes.dat")
 
     private class Note(val id: String, val text: String) {
         val isSkill get() = id.startsWith("S")
@@ -38,7 +41,7 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         val limit = if (id.startsWith("S")) MAX_SKILL_CHARS else MAX_CHARS
         require(kept.isNotEmpty()) { "there is no text to remember" }
         require(kept.length <= limit) { "longer than $limit characters, shorten it" }
-        val file = fileOf(id)
+        val file = if (old().any { it.id == id }) older else fileOf(id)
         val saved = read(file)
         val old = if (id.isEmpty() || id == "S") null else saved.find(id)
         require(old == null || !old.isSkill || seen == null || old.text in seen) { "`open_skill $id` first, or its other steps are lost" }
@@ -53,21 +56,69 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         }
         saved.notes = if (old == null) saved.notes + note else saved.notes.map { if (it === old) note else it }
         val others = readable(if (file == skills) memories else skills)
-        require((saved.notes + others).sumOf { it.carried.toByteArray().size } <= MAX_BYTES) { "the memory is full, the user has to choose what to forget first" }
+        require(file == older || (saved.notes + others).sumOf { it.carried.toByteArray().size } <= MAX_BYTES) {
+            "the memory is full. First `move_old M1 M2 ...` the ${maxOf(1, readable(memories).size / 4)} or so facts that matter least, on one line: " +
+                "they are kept, and `find_old` finds them again. Never move a rule on how to behave or a preference, those must stay. " +
+                "Then `remember` this again, and `say` in a few words that older facts were set aside, not deleted. " +
+                "If there are no such facts, ask the user what to forget"
+        }
         write(file, saved)
         return kept
     }
 
-    /** Deletes a note and returns its text. Raises like [save]. */
+    /** Deletes a note, or with "ALL_OLDER" all older facts, and returns its text or the first one and how many more. Raises like [save]. */
     @Synchronized
     fun forget(id: String): String {
-        val file = fileOf(id)
-        val saved = read(file)
-        val old = saved.find(id)
-        saved.notes -= old
-        write(file, saved)
-        return old.text
+        if (id == "ALL_OLDER") {
+            val moved = old()
+            require(moved.isNotEmpty()) { "there are no older facts" }
+            write(older, read(older).apply { notes = emptyList() })
+            return moved.first().text + if (moved.size > 1) " … (+${moved.size - 1})" else ""
+        }
+        val files = if (id.startsWith("M")) listOf(older, memories) else listOf(skills)
+        val having = files.filter { file -> readable(file).any { it.id == id } } // both if moving it was cut short
+        if (having.isEmpty()) files.forEach { read(it) } // says so if it is there but unreadable
+        require(having.isNotEmpty()) { "there is no $id" }
+        return having.map { file ->
+            val saved = read(file)
+            val old = saved.find(id)
+            saved.notes -= old
+            write(file, saved)
+            old.text
+        }.last()
     }
+
+    /** Sets memories aside among the older facts. Raises like [save]. */
+    @Synchronized
+    fun moveOld(ids: Set<String>) {
+        val live = read(memories)
+        val aside = read(older)
+        val moved = live.notes.filter { it.id in ids }
+        require(moved.isNotEmpty()) { "none of these is a memory" }
+        aside.notes = aside.notes.filterNot { it.id in ids } + moved
+        live.notes -= moved.toSet()
+        write(older, aside) // first: if the other one fails, they are in both files and not in none
+        write(memories, live)
+    }
+
+    /** The older facts as `M3 text`, the most similar to `words` first, as many as fit: the model sees best what is meant. */
+    @Synchronized
+    fun findOld(words: String): List<String> = TaskRoutes.pick(old().map { "${it.id} ${it.text}" }, words, FOUND_BYTES) { it }
+
+    /** The older fact worded most like this memory, as `M3 text`, if it may be an outdated copy of it, else empty. */
+    @Synchronized
+    fun copyOf(id: String): String {
+        val text = readable(memories).firstOrNull { it.id == id }?.text ?: return ""
+        val closest = findOld(text).firstOrNull() ?: return ""
+        val ours = pairs(text)
+        val theirs = pairs(closest.substringAfter(' '))
+        return if (ours.count { it in theirs } >= 0.3 * minOf(ours.size, theirs.size)) closest else ""
+    }
+
+    private fun letters(text: String) = text.lowercase().filterNot { it.isWhitespace() }
+    private fun pairs(text: String) = letters(text).let { it.windowed(2).ifEmpty { listOf(it) }.toSet() }
+
+    private fun old(): List<Note> = readable(memories).map { it.id }.let { live -> readable(older).filterNot { it.id in live } }
 
     /**
      * The memories and the names of the skills, to go at the end of the system prompt, with the steps of the skills in
@@ -76,11 +127,10 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
      */
     @Synchronized
     fun prompt(request: String = "", opened: Set<String> = emptySet()): String {
-        fun letters(text: String) = text.lowercase().filterNot { it.isWhitespace() }
         val said = letters(request)
         val all = readable(skills)
         val share = all.associateWith { skill ->
-            val pairs = letters(skill.name).let { name -> name.windowed(2).ifEmpty { listOf(name) }.toSet() }
+            val pairs = pairs(skill.name)
             if (skill.id in opened) 2.0 else pairs.count { it in said }.toDouble() / pairs.size
         }
         var room = SHOWN_BYTES
@@ -92,7 +142,9 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         }
         val lines = (readable(memories) + (all - shown.toSet())).map { "- ${it.id} ${it.carried}" } +
             (if (shown.isEmpty()) emptyList() else listOf(OPEN)) + shown.map { "- ${it.id} ${it.text}" }
-        return if (lines.isEmpty()) "" else HEADER + lines.joinToString("\n")
+        val moved = old().size
+        val aside = if (moved == 0) "" else "\n\nBesides these, $moved $OLDER"
+        return if (lines.isEmpty() && moved == 0) "" else HEADER + lines.joinToString("\n") + aside
     }
 
     /** Whether there is a skill with this id. */
@@ -138,9 +190,15 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         const val MAX_NAME_CHARS = 80
         const val MAX_BYTES = 16 * 1024 // of what every request carries: the memories and the names of the skills
         const val SHOWN_BYTES = 10 * 1024
+        const val FOUND_BYTES = 4 * 1024 // of older facts for one search
         const val FEW = 5 // so many skills are cheaper to show than to open
         val NAME_END = Regex("\\s*：\\s*|\\s*:\\s+")
         const val OPEN = "\nSkills that are open already, as `S<number> name: steps`:"
+        const val OLDER = "older facts about the user are kept apart. Emit only `find_old \"WORDS\"`, and the closest ones come with your next turn: " +
+            "whenever a request needs or asks for a fact about them that is not listed above, and always before you save a changed fact or " +
+            "forget one, even one listed above, because an outdated copy may be left there. Do so before you ask the user for it or say that you do not know it or it is not saved. " +
+            "If none fits, try once more with other words. `remember M3` and `forget M3` work for them too. " +
+            "`forget ALL_OLDER` deletes them all: only if the user wants everything forgotten."
         const val HEADER = "\n\n## Saved notes\n" +
             "What the user asked you to remember, as `M<number> text`, and the skills they had you save, as `S<number> name`. " +
             "Keep to the rules in them and use the facts when they help. When a request calls for a skill, " +

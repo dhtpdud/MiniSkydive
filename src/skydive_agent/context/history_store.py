@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -494,6 +494,12 @@ class HistoryStore:
             print(f"[REQUESTS] Could not save: {type(exc).__name__}", flush=True)
 
     def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
+        # What a look-up found stays out: `forget` would leave the copy here, and it may be a password.
+        results = [
+            replace(r, command=replace(r.command, raw=" ".join([r.command.verb, *map(str, r.command.args.values())])))
+            if r.command.verb in ("open_skill", "find_old") else r
+            for r in results
+        ]
         ttft = f" ttft={ttft_ms:.1f}ms" if ttft_ms is not None else ""
         self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}]")
         for r in results:

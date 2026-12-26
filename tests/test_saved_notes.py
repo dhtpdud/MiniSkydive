@@ -15,7 +15,7 @@ from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, VADConfig
 from skydive_agent.context import saved_notes, task_routes
-from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.history_store import HistoryStore, read_lines
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ScreenFrame
 
@@ -85,6 +85,9 @@ def _many_skills(n=20):
     ('remember skill "메일: \\"받은함\\": 열기"', "remember", {"id": "S", "text": '메일: "받은함": 열기'}),
     ('remember "skill"', "remember", {"id": "", "text": "skill"}),
     ("open_skill S3", "open_skill", {"id": "S3"}),
+    ('find_old "차 번호"', "find_old", {"text": "차 번호"}),
+    ("move_old m3, M12 S1 M7", "move_old", {"ids": ["M3", "M12", "M7"]}),
+    ("forget all_older", "forget", {"id": "ALL_OLDER"}),
     ("forget M3", "forget", {"id": "M3"}),
     ('forget "#2"', "forget", {"id": "#2"}),
 ])
@@ -238,6 +241,153 @@ def test_a_full_memory_refuses_instead_of_dropping_something():
         for i in range(100):
             saved_notes.save(f"{i} " + "가" * 400)
     assert _kept()[0].startswith("M1 0 ")
+
+
+def _full_memory():
+    """Leaves room for less than CAR. Returns all that was kept."""
+    texts = [f"{i}번 사물함은 {'가나다라마바사아자차'[i % 10]}동에 있음 " + "가" * 390 for i in range(13)]
+    for text in texts:
+        saved_notes.save(text)
+    texts.append("규칙 " + "나" * ((saved_notes._MAX_BYTES - sum(len(t.encode()) for t in texts)) // 3 - 5))
+    saved_notes.save(texts[-1])
+    with pytest.raises(ValueError, match="full"):
+        saved_notes.save(CAR)
+    return texts
+
+
+def test_a_full_memory_is_relieved_by_the_model_and_loses_nothing(tmp_path):
+    async def run():
+        texts = _full_memory()
+        rt, llm, shown = _runtime(tmp_path, f'remember "{CAR}"\n', f'move_old M1 M2 M99\nremember "{CAR}"\nsay "오래된 기억은 따로 옮겼어요"\ndone "saved"\n')
+        await rt.submit_text("차 번호 12가 3456 기억해")
+        assert "the memory is full. First `move_old M1 M2 ...`" in llm.prompts[1]
+        assert shown == [f"💾 {CAR}", "오래된 기억은 따로 옮겼어요"]
+        await rt.submit_text("안녕")
+        assert CAR in llm.systems[-1] and "- M1 " not in llm.systems[-1] and "Besides these, 2 older facts" in llm.systems[-1]
+        assert saved_notes.old() == {"M1": texts[0], "M2": texts[1]}, "word for word"
+        assert sorted([*saved_notes.old().values(), *(line.split(" ", 1)[1] for line in _kept())]) == sorted([*texts, CAR])
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_moving_that_is_cut_short_or_impossible_loses_nothing(notes_file, monkeypatch):
+    saved_notes.save(CAR)
+    saved_notes.save("반말로 답하기")
+    write = saved_notes._write
+
+    def fail_on_the_second(kind, data):
+        if kind == "M":
+            raise OSError("disk full")
+        write(kind, data)
+
+    monkeypatch.setattr(saved_notes, "_write", fail_on_the_second)
+    with pytest.raises(OSError):
+        saved_notes.move_old(["M1"])
+    monkeypatch.setattr(saved_notes, "_write", write)
+    assert _kept() == [f"M1 {CAR}", "M2 반말로 답하기"] and saved_notes.old() == {}
+    saved_notes.forget("M1")
+    assert _kept() == ["M2 반말로 답하기"] and saved_notes.old() == {}, "forgotten in both files"
+
+    old_file = notes_file.with_name("saved_old_notes.dat")
+    old_file.write_text("not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be read"):
+        saved_notes.move_old(["M2"])
+    assert _kept() == ["M2 반말로 답하기"] and old_file.read_text(encoding="utf-8") == "not json"
+    saved_notes.save(CAR)
+    assert saved_notes.forget("M2") == "반말로 답하기", "a damaged file does not stop the other one"
+    with pytest.raises(ValueError, match="none of these"):
+        old_file.unlink()
+        saved_notes.move_old(["M7"])
+
+
+def test_older_facts_are_found_corrected_and_deleted(notes_file):
+    texts = [CAR, *(f"{i}번 사물함 열쇠는 서랍 {i}에 있음" for i in range(300))]
+    saved_notes._write("M", {"next_id": 302, "notes": {f"M{i}": text for i, text in enumerate(texts, 1)}})
+    assert saved_notes.move_old([f"M{i}" for i in range(1, 302)]) == 301 and _kept() == []
+    assert "301 older facts" in saved_notes.prompt() and "사물함" not in saved_notes.prompt(), "known of even when nothing else is saved"
+    found = saved_notes.find_old("자동차 번호")
+    assert found[0] == f"M1 {CAR}" and len("".join(found).encode()) <= 4096
+    if sys.platform == "win32":
+        assert b"3456" not in notes_file.with_name("saved_old_notes.dat").read_bytes()
+    saved_notes.save("차 번호는 34나 5678", "M1")
+    assert saved_notes.find_old("차 번호")[0] == "M1 차 번호는 34나 5678" and _kept() == []
+    assert saved_notes.forget("M1") == "차 번호는 34나 5678" and "M1" not in saved_notes.old()
+    saved_notes.save(CAR)
+    assert _kept() == [f"M302 {CAR}"], "a moved number is not used again either"
+    assert saved_notes.forget("ALL_OLDER") == "0번 사물함 열쇠는 서랍 0에 있음 … (+299)" and saved_notes.old() == {} and _kept() == [f"M302 {CAR}"]
+    with pytest.raises(ValueError, match="no older facts"):
+        saved_notes.forget("ALL_OLDER")
+
+
+def test_the_model_finds_an_older_fact_and_then_goes_on(tmp_path):
+    async def run():
+        saved_notes.save(CAR)
+        saved_notes.move_old(["M1"])
+        saved_notes.save(SKILL, "S")
+        rt, llm, shown = _runtime(tmp_path, 'find_old "차 번호"\nsay "몰라요"\ndone "x"\n', 'type "12가 3456"\n', 'done "ok"\n')
+        result = await rt.submit_text("주차 등록해 줘")
+        assert CAR not in llm.systems[0] + llm.prompts[0] and f"M1 {CAR}) -> OK" in llm.prompts[1]
+        assert [a["verb"] for s in result["steps"] for a in s["actions"]] == ["find_old", "type", "done"]
+        assert shown == [], "nothing said before it was found, and what was found is not shown by itself"
+        await rt.submit_text("안녕")
+        rt.llm.actions = ["open_skill S1\n"]
+        await rt.submit_text("편지 온 거 있나 봐 줘")
+        logged = "\n".join(read_lines(rt.history.history_path) + read_lines(rt.history.events_path))
+        assert "find_old 차 번호 -> OK" in logged and "open_skill S1 -> OK" in logged
+        assert CAR not in logged and STEPS not in logged, "or it would still be there after `forget`"
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_an_older_copy_of_a_forgotten_fact_is_not_overlooked(tmp_path):
+    async def run():
+        saved_notes.save(CAR)
+        saved_notes.save("여권은 서랍에 있음")
+        saved_notes.move_old(["M1", "M2"])
+        saved_notes.save("사용자의 차 번호는 34나 5678")
+        saved_notes.save("반말로 답하기")
+        rt, llm, shown = _runtime(tmp_path, 'forget M4\ndone "saved"\n', 'forget M3\ndone "saved"\n', 'forget M1\nforget M3\ndone "saved"\n')
+        await rt.submit_text("반말로 하지 마")
+        assert shown == ["🗑️ 반말로 답하기"] and not llm.checks, "nothing like it among the older facts"
+        await rt.submit_text("내 차 번호 잊어")
+        assert f"not deleted yet, because this older fact may be a copy of it: M1 {CAR}." in llm.checks[0] and len(shown) == 1
+        await rt.submit_text("응, 둘 다")
+        assert shown[1:] == [f"🗑️ {CAR}", "🗑️ 사용자의 차 번호는 34나 5678"] and _kept() == [] and list(saved_notes.old()) == ["M2"]
+
+        saved_notes.save(CAR)
+        saved_notes.move_old(["M5"])
+        saved_notes.save("사용자의 차 번호는 56다 7890")
+        llm.actions = ['find_old "차 번호"\n', 'forget M6\ndone "saved"\n']
+        await rt.submit_text("새 차 번호만 잊어")
+        assert _kept() == [] and "M5" in saved_notes.old(), "seen, and left on purpose"
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_older_facts_stay_with_the_desktop_and_a_watch_moves_nothing(tmp_path):
+    async def run():
+        saved_notes.save(CAR)
+        saved_notes.save("여권은 서랍에 있음")
+        saved_notes.move_old(["M2"])
+        buf = BytesIO()
+        Image.new("RGB", (64, 36)).save(buf, "JPEG")
+        rt, _, _ = _runtime(tmp_path, "move_old M1\n", "forget ALL_OLDER\n")
+        for seq in (1, 2):
+            frame = ScreenFrame(jpeg_bytes=buf.getvalue(), width=64, height=36, seq=seq)
+            await rt._run_goal("screen", source="screen_watch", proactive_watch=True, watch_frame=frame)
+        assert _kept() == [f"M1 {CAR}"] and len(saved_notes.old()) == 1
+        await rt.aclose()
+
+        rt, llm, _ = _runtime(tmp_path, 'find_old "여권"\n', "move_old M1\n", history=HistoryStore(str(tmp_path / "runs"), session_id="api"))
+        await rt.submit_text("여권 어디 있지?")
+        assert "there are no older facts" in llm.prompts[1] and not any("서랍" in str(t.text) for t in rt.memory._turns)
+        assert _kept() == [f"M1 {CAR}"]
+        await rt.aclose()
+
+    asyncio.run(run())
 
 
 def test_when_one_file_is_damaged_the_other_still_works(notes_file):

@@ -353,6 +353,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return ActionCommand(verb="remember", args={"id": "S" if note_id == "SKILL" else note_id, "text": _unquote(text)}, raw=line)
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
+    if first_verb == "find_old" and len(parts) == 2:
+        return ActionCommand(verb="find_old", args={"text": _unquote(parts[1])}, raw=line)
+    if first_verb == "move_old" and len(parts) == 2:
+        return ActionCommand(verb="move_old", args={"ids": re.findall(r"M\d+", parts[1].upper())}, raw=line)
     if first_verb in _STRING_VERBS and len(parts) == 2:
         text = _unquote(parts[1])
         if text:
@@ -475,7 +479,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "open_skill"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "open_skill", "find_old", "move_old"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"
