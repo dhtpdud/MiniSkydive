@@ -13,6 +13,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** Both functions raise an exception of any kind when they fail. */
 interface SecretCipher {
     fun encrypt(plain: String): String
     fun decrypt(stored: String): String

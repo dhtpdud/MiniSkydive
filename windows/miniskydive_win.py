@@ -45,13 +45,14 @@ from skydive_agent.actions.windows_executor import (
     show_overlays_to_recorders,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.dpapi import dpapi as _dpapi
 from skydive_agent.types import ScreenFrame
 
 if __package__:
     from . import ui_ink, ui_text
-    from .ui_components import RichWindowsUIMixin, acting_llm
+    from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import resolve_language, tr
+    from .ui_i18n import agent_window_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -59,9 +60,9 @@ else:
         sys.path.insert(0, _WIN_DIR)
     import ui_ink
     import ui_text
-    from ui_components import RichWindowsUIMixin, acting_llm
+    from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import resolve_language, tr
+    from ui_i18n import agent_window_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -120,23 +121,6 @@ def _win_settings_path() -> Path:
 
 # Written to disk only inside the encrypted "secrets" field.
 _SECRET_FIELDS = ("token", "asr_api_key", "api_keys")
-
-
-class _DataBlob(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_char))]
-
-
-def _dpapi(data: bytes, *, protect: bool) -> bytes:
-    """Encrypt or decrypt with the key Windows keeps for the signed-in user account."""
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    call = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
-    src, out = _DataBlob(len(data), ctypes.create_string_buffer(data, len(data))), _DataBlob()
-    if not call(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):  # 1: never open a dialog
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return ctypes.string_at(out.data, out.size)
-    finally:
-        ctypes.WinDLL("kernel32").LocalFree(out.data)
 
 
 def _load_saved_win_settings() -> dict[str, Any]:
@@ -430,6 +414,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.theme_pref = str(saved_init.get("theme") or "auto")
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
         self.show_in_recordings = bool(saved_init.get("show_in_recordings", True))
+        self.show_thoughts = bool(saved_init.get("show_thoughts", True))
+        self._caption_yields = False  # True while the caption or card shows only a thought or what was heard
         if not self.show_in_recordings and sys.platform == "win32":
             show_overlays_to_recorders(False)
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
@@ -1065,7 +1051,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._cursor_item_ids = ids
         self._ink_items.append((ids, self._cursor_expiry))
 
+    def _show_thought(self, text: str) -> None:
+        """A thought never takes the place of an answer or a subtitle that is still being read."""
+        shown = getattr(self, "_reply_win", None) is not None or time.monotonic() < self._caption_expiry
+        if self.show_thoughts and (self._caption_yields or not shown):
+            line = " ".join(text.split())
+            self._show_caption("💭 " + (line if len(line) <= 120 else line[:119] + "…"), 7000)
+
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
+        self._caption_yields = text.startswith(("🎙", "💭"))
         if getattr(self, "_rich_ui", False):
             self._show_rich_caption(text, ttl_ms)
             return
@@ -1305,6 +1299,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
                     self._show_caption(say_txt, 7000)
+            elif kind == "thought":
+                self._show_thought(str(payload))
             elif kind == "voice_enroll":
                 if getattr(self, "_rich_ui", False):  # only that UI can start an enrollment
                     self._on_enroll_state(payload)
@@ -1371,10 +1367,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
     def _hydrate_saved_settings_to_backend(self) -> None:
         saved = _load_saved_win_settings()
-        if not saved:
-            return
         http_base = self._http_base()
-        cfg_payload: dict[str, Any] = {}
+        cfg_payload: dict[str, Any] = {"show_thoughts": saved.get("show_thoughts", True) is True}  # the brain's default is off
         if saved.get("dialect"):
             cfg_payload["dialect"] = str(saved["dialect"])
         if saved.get("url"):
@@ -1385,10 +1379,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["effort"] = str(saved["effort"])
         if "token" in saved:  # "" means this server needs no key: also keep the environment's key away from it
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        # For when an agent needs the AI's own screen, which the brain then opens by itself
+        cfg_payload["agent_window"] = agent_window_texts(saved.get("ui_language"))
         if saved.get("profiles"):
-            acting = next((p for p in saved["profiles"] if p["id"] == saved.get("fast_profile")), None)
-            cfg_payload["fast_llm"] = acting_llm(acting, saved.get("api_keys") or {})
-            cfg_payload["agent_mode"] = saved.get("agent_mode", "normal")
+            modes = saved.get("modes") or first_modes(saved, resolve_language(saved.get("ui_language", "auto")))
+            cfg_payload.update(brain_modes({**saved, "modes": modes}))
             cfg_payload["web_search"] = saved.get("web_search") is True
             for key in ("instructions", "common_instructions"):
                 cfg_payload[key] = saved.get(key, "")
@@ -1688,8 +1683,12 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
                                 self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype == "thought":
+                                self.ui_queue.put(("thought", d.get("text", "")))
                             elif etype == "task.updated":
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
+                            elif etype == "mode.made":
+                                self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")

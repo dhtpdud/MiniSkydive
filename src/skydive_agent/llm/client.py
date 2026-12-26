@@ -10,7 +10,8 @@ Supports two execution modes, against the SAME deployed model & shared KV-cache 
 
 In deep mode `stream_deep_action(messages)` replaces the first: the same action lines, thought through by the planner.
 
-Payloads are built in chat-completions form; for api.anthropic.com they are rewritten to the native Messages API.
+Payloads are built in chat-completions form; for api.anthropic.com they are rewritten to the native Messages API,
+which `claude_code` also answers for the Claude Code on this PC.
 """
 from __future__ import annotations
 
@@ -23,11 +24,12 @@ import time
 import uuid
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from .claude_code import SCHEME, ClaudeCodeTransport, is_claude_code
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -48,6 +50,7 @@ def _ensure_loopback_no_proxy() -> None:
 _OPTIONAL_FIELDS = {
     "chat_template_kwargs": ("chat_template_kwargs",),
     "reasoning_effort": ("reasoning", "effort", "thinking"),
+    "thinking": ("thinking",),
     "response_format": ("response_format", "json"),
     "temperature": ("temperature",),
     "stream_options": ("stream_options",),
@@ -105,7 +108,7 @@ def _claude_body(payload: dict[str, Any]) -> dict[str, Any]:
             system += blocks
         elif blocks:
             messages.append({"role": msg["role"], "content": blocks})
-    body = {k: payload[k] for k in ("model", "max_tokens", "stream")}
+    body = {k: payload[k] for k in ("model", "max_tokens", "stream", "thinking") if k in payload}
     body |= {"messages": messages, "cache_control": {"type": "ephemeral"}}
     if system:
         body["system"] = system
@@ -160,6 +163,7 @@ class LLMCallResult:
 class DualModeLLM(Protocol):
     last_usage: dict[str, Any]
     last_ttft_ms: float | None
+    on_thought: Callable[[str], Awaitable[None]] | None  # gets each line that a streamed action was thought through with
 
     def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     def stream_deep_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
@@ -181,9 +185,11 @@ class UnifiedDualModeLLM:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            mounts={SCHEME: ClaudeCodeTransport()},
         )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
+        self.on_thought: Callable[[str], Awaitable[None]] | None = None
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
@@ -192,12 +198,13 @@ class UnifiedDualModeLLM:
         # (base_url, model) -> optional fields that server refused; shared with child sessions.
         self._refused: dict[tuple[str, str], set[str]] = {}
 
-    def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
-        """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
-        child = UnifiedDualModeLLM(self.cfg, http_client=self._client, session_id=session_id)
-        child._dedup_checked = self._dedup_checked
-        child._dedup_enabled = self._dedup_enabled
-        child._fallback_active = self._fallback_active
+    def for_session(self, session_id: str, cfg: LLMConfig | None = None) -> "UnifiedDualModeLLM":
+        """Create a lightweight session-isolated client sharing the underlying HTTP pool. `cfg`: for other models than these."""
+        child = UnifiedDualModeLLM(cfg or self.cfg, http_client=self._client, session_id=session_id)
+        if (child.cfg.base_url, child.cfg.model) == (self.cfg.base_url, self.cfg.model):  # what is known of the server
+            child._dedup_checked = self._dedup_checked
+            child._dedup_enabled = self._dedup_enabled
+            child._fallback_active = self._fallback_active
         child._refused = self._refused
         return child
 
@@ -293,12 +300,12 @@ class UnifiedDualModeLLM:
         return ("opencode.ai" in u) or key.startswith("oc_sk_")
 
     def _is_claude(self) -> bool:
-        return "api.anthropic.com" in (self.cfg.base_url or "").lower()
+        return "api.anthropic.com" in (self.cfg.base_url or "").lower() or is_claude_code(self.cfg.base_url)
 
     def _searches_web(self) -> bool:
-        return self.cfg.web_search and self._is_claude()
+        return self.cfg.web_search and self._is_claude() and not is_claude_code(self.cfg.base_url)
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, payload: dict[str, Any] | None = None) -> dict[str, str]:
         safe_sid = sanitize_ascii_field(self.session_id) or "default"
         headers = {
             "Content-Type": "application/json",
@@ -307,6 +314,8 @@ class UnifiedDualModeLLM:
         key = sanitize_api_token(self.cfg.api_key())
         if self._is_claude():
             headers["anthropic-version"] = "2026-10-21"
+            if payload and payload.get("thinking", {}).get("display") == "titles":
+                headers["anthropic-beta"] = "thinking-display-titles-2026-12-01"
             if key:
                 headers["x-api-key"] = key
         elif key:
@@ -354,6 +363,11 @@ class UnifiedDualModeLLM:
             # Gemini 3 and current Claude models cannot turn reasoning off.
             always_on = self._is_claude() or "generativelanguage.googleapis.com" in self.cfg.base_url
             payload["reasoning_effort"] = "low" if always_on and effort == "none" else effort
+            # Claude hides its thoughts unless asked. Titles come while it thinks, but only on a stream. Never ask for a
+            # summary: it is written after the thinking, so the answer would wait for it.
+            # Older models (claude-opus-4-8) would only start thinking because of this.
+            if self.on_thought and payload["stream"] and self._is_claude() and "-4-" not in self.cfg.model:
+                payload["thinking"] = {"type": "adaptive", "display": "titles"}
 
     def _instructed(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Both models share one history; only this one also gets its own instructions."""
@@ -415,6 +429,8 @@ class UnifiedDualModeLLM:
             for name, words in _OPTIONAL_FIELDS.items()
             if name in payload and any(w in text for w in words)
         }
+        if "thinking" in hit:
+            hit = {"thinking"}  # first try without showing the thoughts, before giving up the chosen effort
         self._refused.setdefault((self.cfg.base_url, self.cfg.model), set()).update(hit)
         return bool(hit)
 
@@ -425,7 +441,7 @@ class UnifiedDualModeLLM:
             payload = self._adapt(payload)
             resp = await self._client.post(
                 self._endpoint(),
-                headers=self._headers(),
+                headers=self._headers(payload),
                 json=self._body(payload),
                 timeout=httpx.Timeout(read_s, connect=10.0),
             )
@@ -434,6 +450,7 @@ class UnifiedDualModeLLM:
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         actor = self.clients()[-1]
+        actor.on_thought = self.on_thought
         effort = self.cfg.fast.reflect_reasoning_effort if self.cfg.fast else "none"
         try:
             async with aclosing(actor._stream_action(messages, effort)) as parts:
@@ -462,11 +479,11 @@ class UnifiedDualModeLLM:
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self._adapt(self.build_fast_action_payload(wire_msgs, effort))
             yielded_any = False
-            held = ""
+            held = thought = ""
             claude_usage: dict[str, Any] = {}
             try:
                 async with self._client.stream(
-                    "POST", self._endpoint(), headers=self._headers(), json=self._body(payload),
+                    "POST", self._endpoint(), headers=self._headers(payload), json=self._body(payload),
                     timeout=httpx.Timeout(read_s, connect=10.0),
                 ) as resp:
                     if resp.status_code == 409 and attempt == 0:
@@ -509,6 +526,7 @@ class UnifiedDualModeLLM:
                             continue
                         if ev.get("type") == "content_block_delta":
                             content = ev["delta"].get("text")  # Thinking deltas carry no "text".
+                            thought += ev["delta"].get("thinking") or ""
                         elif (ev.get("content_block") or {}).get("type") == "server_tool_use":
                             content = "\n"  # or a command after the search would be glued to what came before it
                         else:
@@ -517,7 +535,14 @@ class UnifiedDualModeLLM:
                             choices = ev.get("choices") or []
                             if not choices:
                                 continue
-                            content = (choices[0].get("delta") or {}).get("content")
+                            delta = choices[0].get("delta") or {}
+                            content = delta.get("content")
+                            thought += delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        # Some servers send a thought word by word: pass on whole lines, the last one when the answer starts.
+                        *lines, thought = f"{thought}\n".split("\n") if content else thought.split("\n")
+                        for thought_line in lines:
+                            if self.on_thought and thought_line.strip():
+                                await self.on_thought(thought_line.strip())
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0

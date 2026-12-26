@@ -8,20 +8,29 @@ Supports rich range recall (`recall_window`) returning BOTH:
   1. All operations/events recorded in `history.txt` within a time window OR turn/seq range
   2. Evenly sampled screenshots (`frames/seq_*.jpg`) captured within that exact interval
 so the Slow Planner/Verifier can inspect earlier actions AND earlier screens on demand.
+
+On Windows all of it is encrypted for the signed-in account: each record of the two text files is one line of base64, and
+a screenshot is encrypted as a whole. `read_lines` gives the text. Elsewhere only the user can open the folder.
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import shlex
+import sys
+import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from ..actions.parser import INK_TOOLS
+from ..dpapi import MAGIC, seal, unseal
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 _LINE_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
@@ -36,6 +45,78 @@ _REL_DUR_RE = re.compile(
     re.IGNORECASE,
 )
 _INT_RANGE_RE = re.compile(r"^(\d+)\s*(?:-|\.\.)\s*(\d+)$")
+_SEALED = base64.b64encode(MAGIC[:18])
+_MAX_RECORDS = 500  # in a file at the start, because decrypting one takes 0.3 ms however short it is
+
+
+def _seal_line(text: bytes) -> bytes:
+    return base64.b64encode(seal(text)) if sys.platform == "win32" else text
+
+
+@lru_cache(maxsize=None)
+def _unseal_line(line: bytes) -> bytes | None:
+    """None for what another Windows account wrote, or what was cut short."""
+    try:
+        return unseal(base64.b64decode(line))
+    except (OSError, ValueError):
+        return None
+
+
+def _records(raw: bytes) -> list[bytes | None]:
+    return [_unseal_line(line) if line.startswith(_SEALED) else line for line in raw.splitlines()]
+
+
+def read_lines(path: Path) -> list[str]:
+    """The text of `history.txt` or `events.jsonl`, also where an older version wrote it unencrypted."""
+    plain = b"\n".join(record for record in _records(path.read_bytes()) if record is not None)
+    return plain.decode("utf-8", errors="replace").splitlines()
+
+
+def _replace(path: Path, before: bytes, after: bytes) -> None:
+    """Swap the contents of a file at once, and only if nothing was added to it meanwhile."""
+    st = path.stat()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(after)
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))  # sessions are sorted by it
+    if st.st_size != len(before) or path.stat().st_size != len(before):
+        raise OSError("the file is in use")
+    tmp.replace(path)
+
+
+def _seal_file(path: Path) -> None:
+    raw = path.read_bytes()
+    if not raw.startswith(MAGIC):
+        sealed = seal(raw)
+        if unseal(sealed) != raw:
+            raise OSError("it cannot be read back")
+        _replace(path, raw, sealed)
+
+
+def _seal_text_file(path: Path) -> None:
+    """Encrypt what an older version wrote in plain text, and join many small records into one."""
+    raw = path.read_bytes()
+    lines = raw.splitlines()
+    if len(lines) <= _MAX_RECORDS and all(line.startswith((_SEALED, b"===")) for line in lines):
+        return
+    records = _records(raw)
+    if None in records:
+        return  # keep what cannot be read now
+    plain = b"\n".join(records)
+    sealed = _seal_line(plain)
+    if unseal(base64.b64decode(sealed)) != plain:
+        raise OSError("it cannot be read back")
+    _replace(path, raw, sealed + b"\n")
+
+
+def _seal_old_frames(folders: list[Path]) -> None:
+    for path in (p for folder in folders for p in folder.glob("seq_*") if p.suffix in (".jpg", ".png")):
+        try:
+            with path.open("rb") as fh:
+                if fh.read(len(MAGIC)) == MAGIC:
+                    continue
+            _seal_file(path)
+        except OSError as exc:  # it stays as it is, and the next start tries again
+            print(f"[HISTORY] A screenshot is not encrypted yet: {type(exc).__name__}", flush=True)
 
 
 @dataclass
@@ -62,7 +143,7 @@ class HistoryRecallResult:
         used = len(header) + 1
         for ln in self.lines:
             if used + len(ln) + 1 > max_chars:
-                body_lines.append("... (truncated; narrow the time/turn range or use run_bash on history.txt / events.jsonl)")
+                body_lines.append("... (truncated; narrow the time/turn range or add a keyword)")
                 break
             body_lines.append(ln)
             used += len(ln) + 1
@@ -263,6 +344,11 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
     return {**base_res, "keyword": " ".join(cleaned).strip()}
 
 
+def _not_the_user(head: str) -> bool:
+    """Half-heard speech, and the reports of helper agents: `[USER:...]` entries that are not a request of the user."""
+    return "[USER:voice_partial]" in head or "[USER:agents]" in head
+
+
 class HistoryStore:
     def __init__(
         self,
@@ -292,22 +378,22 @@ class HistoryStore:
         self._event_seq = 0
         self._event_writer_id = uuid.uuid4().hex
         self._entry_cache: dict[str, tuple[int, int, list[tuple[datetime, list[str], Path]]]] = {}
+        if sys.platform != "win32":
+            self.session_dir.chmod(0o700)
+        elif include_legacy_sessions:
+            self._seal_old_files()
         self.last_frame_seq: int = 0
         if not self.history_path.exists():
-            self._append_line(
-                f"=== SKYDIVE-AGENT SESSION {self.session_id} STARTED AT {format_ts()} ==="
-            )
+            self._append_header("STARTED")
         else:
             self.last_frame_seq = self._scan_max_frame_seq(self.history_path)
-            self._append_line(
-                f"=== SKYDIVE-AGENT SESSION {self.session_id} RESUMED AT {format_ts()} ==="
-            )
+            self._append_header("RESUMED")
 
     @staticmethod
     def _scan_max_frame_seq(path: Path) -> int:
         max_seq = 0
         try:
-            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for ln in read_lines(path):
                 m = _SCREENSHOT_RE.search(ln)
                 if m:
                     s = int(m.group(2))
@@ -317,9 +403,30 @@ class HistoryStore:
             pass
         return max_seq
 
+    def _seal_old_files(self) -> None:
+        """Encrypt the sessions of older versions: the texts now, the many screenshots in the background."""
+        folders = [path.parent for path in self.runs_root.glob("*/history.txt")]
+        kinds = (("history.txt", _seal_text_file), ("events.jsonl", _seal_text_file), ("standing_requests.json", _seal_file))
+        for path, encrypt in ((folder / name, encrypt) for folder in folders for name, encrypt in kinds):
+            try:
+                if path.is_file():
+                    encrypt(path)
+            except OSError as exc:  # it stays as it is, and the next start tries again
+                print(f"[HISTORY] {path.name} is not encrypted yet: {type(exc).__name__}", flush=True)
+        threading.Thread(target=_seal_old_frames, args=([folder / "frames" for folder in folders],), daemon=True).start()
+
+    def _append_header(self, event: str) -> None:
+        with self.history_path.open("a", encoding="utf-8") as fh:  # says nothing private, and shows that a session is empty
+            fh.write(f"=== SKYDIVE-AGENT SESSION {self.session_id} {event} AT {format_ts()} ===\n")
+
+    @staticmethod
+    def _append(path: Path, text: str) -> None:
+        sealed = _seal_line(text.encode())
+        with path.open("ab") as fh:
+            fh.write(sealed + b"\n")
+
     def _append_line(self, line: str) -> None:
-        with self.history_path.open("a", encoding="utf-8") as fh:
-            fh.write(line.rstrip("\n") + "\n")
+        self._append(self.history_path, line.rstrip("\n"))
 
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
         self._event_seq += 1
@@ -333,15 +440,14 @@ class HistoryStore:
             "kind": kind,
             **fields,
         }
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self._append(self.events_path, json.dumps(rec, ensure_ascii=False))
 
     def save_frame(self, frame: ScreenFrame, *, label: str = "frame") -> ScreenFrame:
         stamp = datetime.fromtimestamp(frame.ts).strftime("%Y%m%d_%H%M%S_%f")[:-3]
         ext = "png" if "png" in frame.mime_type.lower() else "jpg"
         fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
         fpath = self.frames_dir / fname
-        fpath.write_bytes(frame.jpeg_bytes)
+        fpath.write_bytes(seal(frame.jpeg_bytes))
         rel = f"frames/{fname}"
         self._append_line(
             f"[{frame.ts_str}] [SCREENSHOT:{label}] seq={frame.seq} size={frame.width}x{frame.height} file={rel}"
@@ -376,7 +482,7 @@ class HistoryStore:
     def load_standing_requests(self) -> list[str]:
         """The ongoing requests saved last. Empty if there are none or the file is damaged."""
         try:
-            data = json.loads(self._requests_path.read_text(encoding="utf-8"))
+            data = json.loads(unseal(self._requests_path.read_bytes()))
         except (OSError, ValueError):
             return []
         return [r for r in data if isinstance(r, str) and r.strip()] if isinstance(data, list) else []
@@ -387,12 +493,18 @@ class HistoryStore:
                 self._requests_path.unlink(missing_ok=True)
                 return
             tmp = self._requests_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(requests, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.write_bytes(seal(json.dumps(requests, ensure_ascii=False).encode()))
             tmp.replace(self._requests_path)
         except OSError as exc:  # a full disk must not take down the session
             print(f"[REQUESTS] Could not save: {type(exc).__name__}", flush=True)
 
     def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
+        # What a look-up found stays out: `forget` would leave the copy here, and it may be a password.
+        results = [
+            replace(r, command=replace(r.command, raw=" ".join([r.command.verb, *map(str, r.command.args.values())])))
+            if r.command.verb in ("open_skill", "find_old") else r
+            for r in results
+        ]
         ttft = f" ttft={ttft_ms:.1f}ms" if ttft_ms is not None else ""
         self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}]")
         for r in results:
@@ -480,8 +592,7 @@ class HistoryStore:
     def read_tail(self, max_lines: int = 40) -> str:
         if not self.history_path.exists():
             return ""
-        lines = self.history_path.read_text(encoding="utf-8").splitlines()
-        return "\n".join(lines[-max_lines:])
+        return "\n".join(read_lines(self.history_path)[-max_lines:])
 
     def _parse_entries_from_file(self, path: Path, owner_dir: Path) -> list[tuple[datetime, list[str], Path]]:
         """Group `history.txt` lines into timestamped blocks with mtime+size caching."""
@@ -500,7 +611,7 @@ class HistoryStore:
         current_dt: datetime | None = None
         current_lines: list[str] = []
         try:
-            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_lines = read_lines(path)
         except OSError:
             return []
         for ln in raw_lines:
@@ -572,7 +683,7 @@ class HistoryStore:
         for dt, blk, _owner in entries:
             head = blk[0]
             ts_short = dt.strftime("%Y-%m-%d %H:%M:%S")
-            if "[USER:voice_partial]" in head:
+            if _not_the_user(head):
                 continue
             if "[USER:" in head:
                 goal_txt = head.split("]", 2)[-1].strip()[:110]
@@ -608,7 +719,7 @@ class HistoryStore:
             f"Archived timeline: {start_s} .. {end_s} (entries={len(entries)}, screenshots={n_frames}, root={self.runs_root})\n"
             f"Recent interactions before this launch:"
         )
-        footer = "(Use `recall_history` with dates, time ranges, or keywords—or `run_bash`—to inspect full archived details and screenshots.)"
+        footer = "(Use `recall_history` with dates, time ranges, or keywords to inspect full archived details and screenshots.)"
         out = [header]
         used = len(header) + len(footer) + 2
         kept_tail: list[str] = []
@@ -641,13 +752,13 @@ class HistoryStore:
         n_frames = sum(1 for _dt, blk, _o in entries if "[SCREENSHOT:" in blk[0])
         user_items: list[str] = []
         for idx, (dt, blk, _o) in enumerate(entries, start=1):
-            if "[USER:" in blk[0] and "[USER:voice_partial]" not in blk[0]:
+            if "[USER:" in blk[0] and not _not_the_user(blk[0]):
                 # Keep concise timestamp + entry index + user text
                 snippet = blk[0].split("]", 2)[-1].strip()[:60]
                 user_items.append(f"#{idx}@{dt.strftime('%m-%d %H:%M:%S')}:{snippet}")
         tail_users = " ; ".join(user_items[-max_user_items:])
         summary = (
-            f"Archived memory (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`): "
+            "Archived memory (only `recall_history` can read it): "
             f"time={start_s}..{end_s}, entries=1..{len(entries)}, screenshots={n_frames}."
         )
         if tail_users:
@@ -676,7 +787,10 @@ class HistoryStore:
             return None
         if not fpath.is_file():
             return None
-        raw = fpath.read_bytes()
+        try:
+            raw = unseal(fpath.read_bytes())
+        except OSError:  # of another Windows account
+            return None
         mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
         return ScreenFrame(
             jpeg_bytes=raw,

@@ -90,16 +90,16 @@ class TaskRoutes(private val file: File) {
          * As many as fit: the most similar to the request first, then those that were useful last.
          * Similar = shares letter pairs that few other routes have. Works for Korean endings and languages without spaces.
          */
-        fun pick(routes: List<Route>, request: String, maxBytes: Int): List<Route> {
+        fun <T> pick(routes: List<T>, request: String, maxBytes: Int, line: (T) -> String): List<T> {
             // shortcut: a route worded with entirely different letters is found only while it is among the latest ones;
             // compare meanings (embeddings) if people collect more than fits
             fun letters(text: String) = text.lowercase().filterNot { it.isWhitespace() }
             val wanted = letters(request).windowed(2).toSet()
-            val shared = routes.reversed().associateWith { route -> letters(route.line).let { text -> wanted.filter { it in text } } }
+            val shared = routes.reversed().associateWith { route -> letters(line(route)).let { text -> wanted.filter { it in text } } }
             val weight = shared.values.flatten().groupingBy { it }.eachCount().mapValues { ln(routes.size.toDouble() / it.value) }
             var room = maxBytes
             return shared.keys.sortedByDescending { route -> shared.getValue(route).sumOf { weight.getValue(it) } }.takeWhile {
-                room -= it.line.toByteArray().size
+                room -= line(it).toByteArray().size
                 room >= 0
             }
         }

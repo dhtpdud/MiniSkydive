@@ -80,7 +80,6 @@ class PostActionReflector:
         action_results: list[ActionResult],
         memory: SharedKVCacheMemory32K,
         post_action_frame: ScreenFrame | None,
-        history_path: str,
         loop_note: str = "",
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
@@ -94,9 +93,9 @@ class PostActionReflector:
         frame_note = (
             f"Post-action screenshot seq={post_action_frame.seq} ({post_action_frame.width}x{post_action_frame.height} px; "
             f"use pixel coordinates X in 0..{post_action_frame.width}, Y in 0..{post_action_frame.height}) "
-            f"captured at {post_action_frame.ts_str} (saved in {history_path})."
+            f"captured at {post_action_frame.ts_str}."
             if post_action_frame is not None
-            else f"No newer screenshot: the latest one in the conversation above is current (full history archived in {history_path})."
+            else "No newer screenshot: the latest one in the conversation above is current."
         )
         if frame_warning:
             frame_note = f"{frame_note}\n{frame_warning.strip()}"
@@ -144,7 +143,6 @@ class PostActionReflector:
         step: int,
         memory: SharedKVCacheMemory32K,
         recalled: HistoryRecallResult,
-        history_path: str,
         recall_index: int = 1,
     ) -> ReflectionReport:
         """Feed recalled past actions AND screenshots from a requested interval back to the slow model."""
@@ -152,7 +150,7 @@ class PostActionReflector:
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
             f"Goal: {goal}\n"
-            f"[RECALLED HISTORY FROM {history_path}]\n"
+            "[RECALLED HISTORY]\n"
             f"{recalled.format_text()}\n"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
@@ -194,6 +192,21 @@ class PostActionReflector:
             frame=None,
             extra_frames=None,
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
+        )
+
+    async def evaluate_with_note(
+        self, *, goal: str, step: int, memory: SharedKVCacheMemory32K, note: str, tool_index: int
+    ) -> ReflectionReport:
+        """Let the planner go on from `note`, the answer to its last directive."""
+        return await self._run_reflect_turn(
+            prompt=(
+                f"[MODE: LOW_THINK_REFLECT]\nTimestamp: {format_ts()}\nGoal: {goal}\n{note}\n"
+                "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            ),
+            memory=memory,
+            frame=None,
+            extra_frames=None,
+            tag_prefix=f"reflect_note_{tool_index}_step_{step}",
         )
 
     async def cleanup_proactive_state(

@@ -708,7 +708,7 @@ def test_slow_think_records_live_frames_and_attaches_freshest_frame_after_reflec
         assert "Live screen updated while planning" in txt
 
         # Intermediate frames during thinking MUST be archived in history.txt for `recall_history`
-        hist = rt.history.history_path.read_text(encoding="utf-8")
+        hist = rt.history.read_tail(10_000)
         assert "during_think" in hist
         await rt.aclose()
 

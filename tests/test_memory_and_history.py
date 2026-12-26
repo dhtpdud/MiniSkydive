@@ -88,7 +88,7 @@ def test_fast_and_slow_calls_achieve_100_percent_kv_cache_prefix_match_and_persi
     assert rt.memory.stats()["initial_frame_pinned"] is True
 
     # Verify history.txt and timestamped frame files were persisted on disk
-    hist_text = history.history_path.read_text(encoding="utf-8")
+    hist_text = history.read_tail(10_000)
     assert "[SCREENSHOT:initial]" in hist_text
     assert "[SCREENSHOT:after_step_1]" in hist_text
     assert "[FAST_ACTION step=1" in hist_text
@@ -477,7 +477,7 @@ from skydive_agent.actions.bash_tool import parse_bash_directive, run_safe_bash
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig
-from skydive_agent.context.history_store import HistoryStore, parse_recall_directive
+from skydive_agent.context.history_store import HistoryStore, parse_recall_directive, read_lines
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
@@ -537,7 +537,7 @@ def test_history_store_events_jsonl_and_time_or_index_range_recall(tmp_path: Pat
 
     # Structured events.jsonl written alongside history.txt
     assert store.events_path.is_file()
-    jsonl_rows = [json.loads(ln) for ln in store.events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    jsonl_rows = [json.loads(ln) for ln in read_lines(store.events_path)]
     assert any(r["kind"] == "user_input" and "arxiv" in r["text"] for r in jsonl_rows)
     assert any(r["kind"] == "screenshot" and r["seq"] == 3 for r in jsonl_rows)
 
@@ -909,11 +909,11 @@ def test_unified_desktop_memory_recalls_legacy_sessions_and_dates(tmp_path: Path
 # === test_history_event_identity.py ===
 import json
 
-from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.history_store import HistoryStore, read_lines
 
 
 def _events(store):
-    return [json.loads(line) for line in store.events_path.read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in read_lines(store.events_path)]
 
 
 def test_appended_events_have_stable_unique_ids_across_reopened_store(tmp_path):

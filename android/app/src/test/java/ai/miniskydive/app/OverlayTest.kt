@@ -52,7 +52,7 @@ class OverlayTest {
     @Test
     fun everyCommandInThePromptIsUnderstood() {
         val carriedOut = setOf(
-            "say", "done", "noop", "standby", "escalate", "wait", // SkydiveMobileBrain
+            "say", "done", "noop", "standby", "escalate", "wait", "remember", "forget", "open_skill", // SkydiveMobileBrain
             "click", "double_click", "right_click", "drag", "stroke", "scroll", "type", "press", "open_app", "open_url", // accessibility service
             "pen", "marker", "label", "caption", "clear", // InkOverlayView
         )

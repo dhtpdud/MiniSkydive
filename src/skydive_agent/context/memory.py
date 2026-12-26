@@ -3,7 +3,7 @@
 Three-tier KV-cache-friendly memory architecture:
 1. Permanent Immutable Prefix (NEVER evicted):
    - Message 0 (`role="system"`): `SHARED_SYSTEM_PROMPT` containing both Fast & Slow role definitions,
-     command grammar, reflection JSON schema, and `history.txt` rules.
+     command grammar, reflection JSON schema, and `recall_history` rules.
    - Early Pinned Prefix Zone (`pin_prefix_tokens`, default 4096 tokens): initial screenshot + opening
      task/preference turns stay locked permanently at the front of the conversation so their KV cache
      is NEVER invalidated even across 7x24 sessions.
@@ -13,7 +13,7 @@ Three-tier KV-cache-friendly memory architecture:
 3. Long Window (> 90% of 32K input budget -> hysteresis block compaction back to 65%):
    - Evicts only oldest unpinned middle `(user, assistant)` pairs AFTER the pinned prefix zone.
    - Compacts those evicted middle turns into ONE concise timestamped summary pair placed right after
-     the pinned prefix zone (referencing `history.txt` for full details), so neither Fast nor Slow
+     the pinned prefix zone (referencing `recall_history` for full details), so neither Fast nor Slow
      loses earlier context while keeping subsequent turns 100% prefix-cache hit!
 """
 from __future__ import annotations
@@ -233,6 +233,9 @@ class SharedKVCacheMemory32K:
         """Texts of the turns with this tag that are still in the window, oldest first."""
         return [t.text for t in self._turns if t.tag == tag]
 
+    def mentions(self, text: str) -> bool:
+        return any(text in t.text for t in self._turns)
+
     def _build_compaction_pair(self) -> list[MemoryTurn]:
         max_chars = max(400, self.cfg.max_summary_chars)
         kept_lines: list[str] = []
@@ -246,7 +249,7 @@ class SharedKVCacheMemory32K:
         kept_lines.reverse()
         summary_text = (
             "[ARCHIVED MEMORY SUMMARY — older middle turns compacted to preserve KV-cache window budget; "
-            "full verbatim log & screenshot paths are persisted in history.txt]\n"
+            "the full log & screenshots are kept for `recall_history`]\n"
             + "\n".join(kept_lines)
         )
         now = time.time()
@@ -254,7 +257,7 @@ class SharedKVCacheMemory32K:
             MemoryTurn(role="user", text=summary_text, frame=None, ts=now, tag="compaction_summary_user"),
             MemoryTurn(
                 role="assistant",
-                text="Acknowledged archived summary. Continuing with full awareness of earlier context and history.txt.",
+                text="Acknowledged archived summary. Continuing with full awareness of earlier context.",
                 frame=None,
                 ts=now,
                 tag="compaction_summary_assistant",
@@ -345,7 +348,7 @@ class SharedKVCacheMemory32K:
             turn.frame = None
             turn.extra_frames.clear()
             if f"[archived img seq={seqs}]" not in turn.text:
-                turn.text = f"{turn.text}\n[archived img seq={seqs} in history.txt]"
+                turn.text = f"{turn.text}\n[archived img seq={seqs}]"
             pruned += len(turn_frames)
         if pruned:
             self._prefix_epoch += 1

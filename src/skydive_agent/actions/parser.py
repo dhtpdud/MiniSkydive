@@ -11,8 +11,9 @@ from PIL import ImageColor
 
 from ..types import ActionCommand
 
-_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+_STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "background"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
+_QUOTED_NAME_RE = re.compile(r"""^(["'])([^"']*)\1\s*[:：]\s*(["']?)(.*)\3$""")  # `"NAME": STEPS`, as models like to write a skill
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
 
@@ -344,6 +345,18 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 return sampled
         except (ValueError, OverflowError):
             return None
+    if first_verb == "remember" and len(parts) == 2:  # `remember "text"`, `remember skill "text"`, or `remember M3 "text"` to replace M3
+        m = re.fullmatch(r"(?:(skill|[MS]\d+)\s+)?(.*)", parts[1], re.IGNORECASE)
+        note_id, text = (m[1] or "").upper(), m[2]
+        if note_id.startswith("S"):
+            text = _QUOTED_NAME_RE.sub(r"\2: \4", text)
+        return ActionCommand(verb="remember", args={"id": "S" if note_id == "SKILL" else note_id, "text": _unquote(text)}, raw=line)
+    if first_verb in ("forget", "open_skill") and len(parts) == 2:
+        return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
+    if first_verb == "find_old" and len(parts) == 2:
+        return ActionCommand(verb="find_old", args={"text": _unquote(parts[1])}, raw=line)
+    if first_verb == "move_old" and len(parts) == 2:
+        return ActionCommand(verb="move_old", args={"ids": re.findall(r"M\d+", parts[1].upper())}, raw=line)
     if first_verb in _STRING_VERBS and len(parts) == 2:
         text = _unquote(parts[1])
         if text:
@@ -452,6 +465,17 @@ _DSML_PARAM_RE = re.compile(
 )
 
 
+def parse_agents_directive(plan: str) -> list[str] | None:
+    """The jobs of a planner's `run_agents`, one per line; [] for `stop_agents`. None = neither."""
+    m = re.match(r"\s*`*(run_agents|stop_agents)\b[`:]*(.*)", plan or "", re.IGNORECASE | re.DOTALL)
+    if m is None:
+        return None
+    if m[1].lower() == "stop_agents":
+        return []
+    lines = (re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line).strip() for line in m[2].splitlines())
+    return [line for line in lines if line] or None
+
+
 def is_resting(cmd: ActionCommand) -> bool:
     """`done "resting"`: the prompts ask for these words when the user told the assistant to stop or rest."""
     return cmd.verb == "done" and str(cmd.args.get("text", "")).strip().lower().startswith("resting")
@@ -466,7 +490,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "open_skill", "find_old", "move_old", "background"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"
