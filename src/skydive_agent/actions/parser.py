@@ -114,18 +114,28 @@ def hold_ms(args: dict) -> int:
 
 
 def _parse_rhythm(text: str, line: str) -> ActionCommand:
-    """`rhythm FROM_Y LINE_Y KEY=X ... [offset=MS]`"""
+    """`rhythm FROM_Y LINE_Y KEY=X ... [offset=MS]` or `rhythm osu "TITLE [DIFFICULTY]" [offset=MS]`"""
     words = text.split()
+    if words[0].lower() == "osu":
+        late = re.search(r"\s+offset=(\S+)$", text)
+        name = text[: late.start() if late else None].strip()[3:].strip(" \"'")
+        if not name:
+            raise ValueError("rhythm osu needs the name of the map")
+        return ActionCommand(verb="rhythm", args={"map": name, "offset": _offset(late[1]) if late else 0}, raw=line)
     offset, lanes = 0, []
     for word in words[2:]:
         key, _, value = word.rpartition("=")
         if key.lower() == "offset":
-            offset = max(-500, min(500, int(float(value))))
+            offset = _offset(value)
         else:
             lanes.append([key.lower(), _clamp(value)])
     if not lanes or not all(key for key, _ in lanes):
         raise ValueError("rhythm needs KEY=X for every lane")
     return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset}, raw=line)
+
+
+def _offset(raw: str) -> int:
+    return max(-500, min(500, int(float(raw))))
 
 
 def _clamp(raw: str) -> int:

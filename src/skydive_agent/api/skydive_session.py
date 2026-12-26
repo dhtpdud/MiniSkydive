@@ -283,6 +283,8 @@ def translate_command_to_skydive(
             return None, None
         ms = hold_ms(args) if key_hold else 0
         return f"press {'+'.join(keys)}" + (f" {ms}" if ms else ""), None
+    if verb == "rhythm" and "map" in args:
+        return f'rhythm osu "{args["map"]}" offset={int(args.get("offset") or 0)}', None
     if verb == "rhythm":
         (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
         lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])

@@ -115,7 +115,7 @@ def test_a_hard_song_is_played_from_the_pixels_alone(lanes, per_s, speeds, scree
 
 
 def test_playing_ends_with_every_key_up(monkeypatch):
-    song = Song([(0, 1.9, 9.0), (1, 1.9, 9.0)], 2, [(0, 1600)])
+    song = Song([(0, 2.6, 9.0), (1, 2.6, 9.0)], 2, [(0, 1600)])
     start, keys = time.perf_counter(), []
     stop = threading.Event()
 
@@ -127,7 +127,7 @@ def test_playing_ends_with_every_key_up(monkeypatch):
     def play(**kw):
         play_lanes(2, ROWS, lambda: song.draw(time.perf_counter() - start), send, lambda: not stop.is_set(), lead_s=0.0, **kw)
 
-    threading.Timer(2.4, stop.set).start()
+    threading.Timer(3.2, stop.set).start()
     interval = sys.getswitchinterval()
     play()
     assert sorted(keys[:2]) == [(0, True), (1, True)] and sorted(keys[2:]) == [(0, False), (1, False)]
@@ -208,6 +208,9 @@ def test_rhythm_line_reaches_the_player_in_screen_pixels(monkeypatch):
     assert isinstance(asyncio.run(stopped_by(lambda task: task.cancel())), asyncio.CancelledError)
     Player.said = "stopped playing: another window came to the front\n"
     assert "another window" in asyncio.run(stopped_by(lambda _task: closed.set())).error
+    Player.said, line = "done\n", 'rhythm osu "Song [Hard]" offset=5'
+    assert asyncio.run(stopped_by(lambda _task: closed.set())).ok
+    assert songs[-1] == {"map": "Song [Hard]", "offset": 5, "game": 77}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 only")

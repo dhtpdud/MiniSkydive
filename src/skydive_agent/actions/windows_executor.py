@@ -1180,17 +1180,22 @@ class WindowsExecutor:
 
     def _play_rhythm(self, args: dict[str, Any], point: Callable[[Any, Any], tuple[int, int]], let_go: threading.Event) -> None:
         """Play a song in a process of its own: next to the app's drawing and listening the keys would come too late."""
-        vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
-        if None in vks:
-            raise RuntimeError(f"unknown key {args['lanes'][vks.index(None)][0]!r}")
-        song = {
-            "xs": [point(x, args["from"])[0] for _, x in args["lanes"]],
-            "from": point(0, args["from"])[1],
-            "line": point(0, args["line"])[1],
-            "vks": vks,
+        song: dict[str, Any] = {
             "offset": float(args.get("offset") or 0),
             "game": ctypes.windll.user32.GetForegroundWindow(),  # type: ignore[attr-defined]
         }
+        if "map" in args:
+            song["map"] = args["map"]
+        else:
+            vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
+            if None in vks:
+                raise RuntimeError(f"unknown key {args['lanes'][vks.index(None)][0]!r}")
+            song |= {
+                "xs": [point(x, args["from"])[0] for _, x in args["lanes"]],
+                "from": point(0, args["from"])[1],
+                "line": point(0, args["line"])[1],
+                "vks": vks,
+            }
         if getattr(sys, "frozen", False):  # A one-file build has no Python to start
             from .windows_rhythm import play
 
