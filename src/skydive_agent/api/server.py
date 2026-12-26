@@ -18,7 +18,7 @@ import os
 import re
 import signal
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any
 
 from starlette.applications import Starlette
@@ -31,7 +31,9 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig, LLMConfig, sanitize_ascii_field
+from ..agent_screen import AgentScreen
+from ..agent_screen.browser import HiddenBrowser
+from ..config import AIProfile, AppConfig, LLMConfig, ModeProfile, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
 from ..llm.realtime_bridge import resolve_realtime_provider
@@ -168,6 +170,13 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
 
+    def agent_screen_changed() -> None:
+        for session in sessions._app_sessions.values():
+            session.runtime.sync_target_prompt()  # helpers at work find out by themselves and say so in their report
+
+    agent_screen = AgentScreen(rt.cfg.server.port, agent_screen_changed)
+    hidden_browser = HiddenBrowser()
+
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         if hasattr(rt.asr, "prewarm"):
@@ -175,7 +184,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         try:
             yield
         finally:
+            agent_screen.stop()
             await sessions.aclose_all()
+            await hidden_browser.aclose()
 
     async def _safe_prewarm(asr_obj: Any) -> None:
         try:
@@ -199,6 +210,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "agent_mode": rt.cfg.agent.mode,
                 "common_instructions": rt.cfg.agent.common_instructions,
+                "own_screen": rt.cfg.agent.own_screen,
+                "max_agents": rt.cfg.agent.max_agents,
+                "modes": [m.name for m in rt.cfg.agent.modes],
                 "keep_requests": bool(rt.cfg.context.keep_requests),
                 "route_min_actions": rt.cfg.context.route_min_actions,
                 "route_max_mb": rt.cfg.context.route_max_mb,
@@ -301,6 +315,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         wake_words = [w.strip() for w in (words_in if isinstance(words_in, list) else [])
                       if isinstance(w, str) and re.search(r"\w", w)]
 
+        if isinstance(body.get("agent_window"), dict):
+            agent_screen.texts = {str(k): str(v) for k, v in body["agent_window"].items()}
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):
@@ -309,7 +325,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.agent.mode = body["agent_mode"]
             if isinstance(body.get("common_instructions"), str):
                 r.cfg.agent.common_instructions = body["common_instructions"].strip()
-                r.sync_target_prompt()
+            if type(body.get("max_agents")) is int:
+                r.cfg.agent.max_agents = max(0, min(99, body["max_agents"]))
+            if isinstance(body.get("own_screen"), bool):
+                r.cfg.agent.own_screen = body["own_screen"]  # helpers at work there find out by themselves
             if isinstance(body.get("keep_requests"), bool):
                 r.cfg.context.keep_requests = body["keep_requests"]
             for key, most in (("route_min_actions", 20), ("route_max_mb", 20)):
@@ -361,6 +380,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.llm.api_key_cleared = val == ""
             if "fast_llm" in body:  # null = the planner acts itself
                 r.cfg.llm.fast = _with_fields(r.cfg.llm, body["fast_llm"]) if isinstance(body["fast_llm"], dict) else None
+            if isinstance(body.get("profiles"), list) and isinstance(body.get("modes"), list):
+                # Without a model or address of its own, an AI would get the live ones, and its key would go to that server.
+                r.cfg.agent.profiles = [
+                    AIProfile(str(p["id"]), str(p["name"]), _with_fields(r.cfg.llm, p)) for p in body["profiles"]
+                    if all(_clean_ascii_field(str(p.get(k) or "")) for k in ("url", "model"))]
+                names = {f.name for f in fields(ModeProfile)}
+                r.cfg.agent.modes = [ModeProfile(**{k: v for k, v in m.items() if k in names}) for m in body["modes"]]
+            r.sync_target_prompt()
             if llm_in or "fast_llm" in body:
                 r._server_len_checked = False
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
@@ -585,7 +612,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             target.unsubscribe(q)
 
     async def skydive_session_ws(ws: WebSocket) -> None:
-        session = SkydiveAppSession(ws, rt)
+        session = SkydiveAppSession(ws, rt, agent_screen, hidden_browser)
         sessions.register_app_session(session)
         try:
             await session.run()
@@ -726,6 +753,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/control/stop", control_stop, methods=["POST"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
+            WebSocketRoute("/v1/agent-screen/worker", agent_screen.serve),
         ],
         lifespan=lifespan,
         # Must wrap every route (HTTP and WebSocket): rejects cross-site browser requests and
@@ -740,4 +768,5 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     )
     app.state.runtime = rt
     app.state.sessions = sessions
+    app.state.agent_screen = agent_screen
     return app

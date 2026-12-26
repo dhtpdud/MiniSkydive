@@ -20,11 +20,11 @@ from PIL import Image
 
 if __package__:
     from . import ui_glass, ui_theme as theme
-    from .ui_i18n import resolve_language, status_label_text, tr
+    from .ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 else:
     import ui_glass
     import ui_theme as theme
-    from ui_i18n import resolve_language, status_label_text, tr
+    from ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
@@ -86,6 +86,10 @@ _COMMAS = re.compile("[,，、]")
 
 _PROFILE = ("name", "dialect", "url", "model", "effort", "web_search", "instructions")  # saved in the open; the key is kept apart
 
+# To the user this is an agent. In the code and in saved files it is a "mode", as it was called in earlier versions.
+_MODE = ("mode_name", "agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")
+_MANY_AGENTS = 4  # From here on the settings warn of what they cost
+
 
 def profile_llm(profile, keys):
     """What the brain needs to call a profile's model. A key was saved for one server and never goes to another."""
@@ -99,6 +103,40 @@ def acting_llm(profile, keys):
     if profile and profile["url"] and profile["dialect"] not in REALTIME:
         return profile_llm(profile, keys)
     return None
+
+
+def first_modes(saved, lang):
+    """The modes of someone who had none yet. They do what the two fixed ones did: in the second, the planner acted."""
+    acting, planner = saved.get("fast_profile", ""), saved.get("planner_profile", "")
+    alone = talks({"fast_profile": acting}, saved.get("profiles") or [])
+    same = {"use_for": "", "common_instructions": saved.get("common_instructions", "").strip()}
+    return [{"id": m, "mode_name": tr(lang, "agent_mode_" + m), "agent_mode": m, "fast_profile": first, "planner_profile": second, **same}
+            for m, first, second in (("normal", acting, planner), ("deep", acting if alone else planner or acting, ""))]
+
+
+def talks(mode, profiles):
+    """Whether a mode uses a realtime model, which does everything by itself."""
+    return any(p["id"] == mode["fast_profile"] and p["dialect"] in REALTIME for p in profiles)
+
+
+def brain_modes(saved):
+    """The chosen mode as the brain takes it, and every other one with its AIs: a sub-agent may work in any of them.
+
+    An AI without an address or model is left out. The brain would fill the gap with its live one, and send the key there.
+    """
+    keys, profiles, modes = saved.get("api_keys") or {}, saved["profiles"], saved["modes"]
+    acting = next((p for p in profiles if p["id"] == saved.get("fast_profile")), None)
+    ais = [p for p in profiles if p["model"] and acting_llm(p, keys)]
+    ids, chosen = {p["id"] for p in ais}, saved.get("mode") or saved.get("agent_mode", "normal")
+    return {
+        "agent_mode": saved.get("agent_mode", "normal"),
+        "fast_llm": None if saved.get("agent_mode") == "deep" else acting_llm(acting, keys),  # solo: one model alone
+        **({"own_screen": saved["own_screen"] == "1", "max_agents": int(saved["max_agents"])} if "max_agents" in saved else {}),
+        "profiles": [{"id": p["id"], "name": p["name"], **profile_llm(p, keys)} for p in ais],
+        "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen,
+                   **{k: m[k] for k in ("agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")}}
+                  for m in modes if {m["fast_profile"], m["planner_profile"] or m["fast_profile"]} <= ids],
+    }
 
 
 def _host(url):
@@ -119,8 +157,13 @@ def _voice_fields(voice):
 # What an exported settings file holds, each with a pattern for its text or a type. Anyone may have written the file.
 _FILE_PROFILE = {"id": r"\w+", "name": ".*", "dialect": r"\w*", "url": ".*", "model": ".*", "effort": r"\w*",
                  "web_search": "[01]", "instructions": ".*"}
+_FILE_MODE = {"id": r"\w+", "mode_name": ".*", "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*",
+              "use_for": ".*", "common_instructions": ".*"}
 _FILE_FORM = {
-    "fast_profile": r"\w*", "planner_profile": r"\w*", "agent_mode": "normal|deep", "common_instructions": ".*",
+    "mode": r"\w*",
+    # Of the chosen mode. The phone app and older versions know only these.
+    "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*", "common_instructions": ".*",
+    "own_screen": "[01]", "max_agents": "[0-9]{0,2}",
     "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
     "device_target": r"\w+", "wake_enabled": "[01]", "wake_words": ".*", "wake_idle": r"\d{1,4}(\.\d+)?",
     "wake_standby": "[01]",
@@ -135,7 +178,7 @@ _BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "route_min_actions", "route_m
 
 
 def read_settings_file(text):
-    """The settings and profiles in an exported file. ValueError when anything in it does not fit."""
+    """The settings, model profiles and modes in an exported file. ValueError when anything in it does not fit."""
     def fits(value, kind):
         if isinstance(kind, str):
             return isinstance(value, str) and re.fullmatch(kind, value, re.S)
@@ -144,22 +187,25 @@ def read_settings_file(text):
     data = json.loads(text)
     if not isinstance(data, dict) or data.get("app") != "MiniSkydive":
         raise ValueError("not a MiniSkydive settings file")
-    settings, profiles = data.get("settings"), data.get("profiles")
-    if not isinstance(settings, dict) or not isinstance(profiles, list) or not all(isinstance(p, dict) for p in profiles):
+    settings, profiles, modes = data.get("settings"), data.get("profiles"), data.get("modes", [])
+    if not isinstance(settings, dict) or not all(isinstance(x, list) and all(isinstance(p, dict) for p in x) for x in (profiles, modes)):
         raise ValueError("no settings or profiles")
     checks = {**_FILE_FORM, **_FILE_GENERAL, "asr_api_key": ".*"}
     settings = {k: v for k, v in settings.items() if k in checks}
     profiles = [{"token": "", **{k: v for k, v in p.items() if k in _FILE_PROFILE or k == "token"}} for p in profiles]
     bad = [k for k, v in settings.items() if not fits(v, checks[k])]
     bad += [k for p in profiles for k, kind in {**_FILE_PROFILE, "token": ".*"}.items() if not fits(p.get(k), kind)]
-    if bad or not profiles or len({p["id"] for p in profiles}) < len(profiles):
+    modes = [{k: m.get(k) for k in _FILE_MODE} for m in modes]
+    bad += [k for m in modes for k, kind in _FILE_MODE.items() if not fits(m[k], kind)]
+    if bad or not profiles or any(len({x["id"] for x in some}) < len(some) for some in (profiles, modes)):
         raise ValueError(f"bad values: {bad or 'profiles'}")
-    return settings, profiles
+    return settings, profiles, modes
 
 
 class RichWindowsUIMixin:
     wake_word = ""  # shown in hints; empty when the brain needs no wake word
     voice_enrolled = False
+    _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _export_keys = False  # ticked anew each time
 
     def _palette(self) -> dict[str, str]:
@@ -1255,13 +1301,13 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "agent_mode": "normal", "common_instructions": "", "planner_profile": "", "fast_profile": "", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
         f = self._form = {k: self.tk.StringVar(master=self.root, value=saved.get(k, v)
                           if k != "asr_api_key" else "") for k, v in values.items()}
-        f.update({k: self.tk.StringVar(master=self.root) for k in (*_PROFILE, "token")})  # the profile being edited
+        f.update({k: self.tk.StringVar(master=self.root) for k in (*_PROFILE, "token", *_MODE)})  # the profile and mode being edited
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
         # Keys are kept per profile and server; the ones an older version saved have only the server.
         self._key_origin = url_origin(saved.get("url") or "")
@@ -1269,11 +1315,12 @@ class RichWindowsUIMixin:
         self._keys = dict(saved.get("api_keys") or {})
         if saved.get("token"):
             self._keys[self._key_origin] = saved["token"]
-        self._open, self._show_open_profile = "", False
+        self._open, self._open_mode, self._show_open = "", "", ""
         self._profiles = [{"web_search": "0", "instructions": "", **p, "token": ""} for p in saved.get("profiles") or []]
         if not self._profiles:
             self._add_profile(saved.get("dialect") or "deepseek", saved.get("url") or "", saved.get("model") or "",
                               saved.get("effort") or "low")
+        self._modes = [dict(m) for m in saved.get("modes") or first_modes(saved, self._lang())]
         self._settle_roles()
         self._export_keys = False
         initial = {k: var.get() for k, var in f.items()}
@@ -1316,6 +1363,8 @@ class RichWindowsUIMixin:
                     return
                 if "common_instructions" not in saved:
                     live["common_instructions"] = cfg.get("common_instructions")
+                    for m in self._modes:  # so far every mode had the same ones
+                        m["common_instructions"] = cfg.get("common_instructions") or ""
                 if not saved.get("url") and not saved.get("profiles"):  # nothing saved here yet: show what the brain uses
                     live.update(name=self._profile_name(url), dialect=llm.get("dialect"), url=url,
                                 model=llm.get("model", cfg.get("model")), effort=llm.get("effort"),
@@ -1329,13 +1378,20 @@ class RichWindowsUIMixin:
 
         threading.Thread(target=sync, daemon=True).start()
 
+    def _settle_modes(self):
+        """No mode may name an AI that is gone."""
+        ids = [p["id"] for p in self._profiles]
+        for m in (*self._modes, *self._made_modes):
+            if m["fast_profile"] not in ids:
+                m["fast_profile"] = ids[0]
+            if m["planner_profile"] not in ids:
+                m["planner_profile"] = ""  # the same as the acting one
+        self._form["mode"].set(self._mode()["id"])
+        self._load_mode()
+
     def _settle_roles(self):
-        f, ids = self._form, [p["id"] for p in self._profiles]
-        if f["fast_profile"].get() not in ids:
-            f["fast_profile"].set(ids[0])
-        if f["planner_profile"].get() not in ids:
-            f["planner_profile"].set("")  # the same as the acting one
-        self._edit_profile(ids[0] if len(ids) == 1 else "")
+        self._settle_modes()
+        self._edit_profile(self._profiles[0]["id"] if len(self._profiles) == 1 else "")
 
     def _refresh_form(self):
         if self._settings_win:
@@ -1369,9 +1425,10 @@ class RichWindowsUIMixin:
         name = preset or _host(url) or self._t("preset_custom")
         return self._free_name(name)
 
-    def _free_name(self, name):
+    def _free_name(self, name, taken=None):
         """The drop-downs show only names, so two profiles must not share one."""
-        taken = {p["name"] for p in self._profiles if p["id"] != self._open}
+        if taken is None:
+            taken = {p["name"] for p in self._profiles if p["id"] != self._open}
         numbered = (f"{name} {i}" for i in itertools.count(2))
         return next(n for n in itertools.chain([name], numbered) if n not in taken)
 
@@ -1420,15 +1477,96 @@ class RichWindowsUIMixin:
 
     def _delete_profile(self, profile):
         self._store_profile()
+        self._store_mode()
         if self._open == profile["id"]:
             self._open = ""
         self._profiles.remove(profile)
         origin = url_origin(profile["url"])
         unused = origin if all(url_origin(p["url"]) != origin for p in self._profiles) else None
         self._keys = {k: v for k, v in self._keys.items() if k != unused and not k.startswith(profile["id"] + "@")}
-        for role, other in (("fast_profile", self._profiles[0]["id"]), ("planner_profile", "")):
-            if self._form[role].get() == profile["id"]:
-                self._form[role].set(other)
+        self._settle_modes()
+
+    # Modes: which AIs work, how they do it together, and what they may do.
+    def _mode(self):
+        """The one the user talks to, whichever is being edited."""
+        return next((m for m in self._modes if m["id"] == self._form["mode"].get()), self._modes[0])
+
+    def _edit_mode(self, ident):
+        """Unfold this mode; the others show only their name and models."""
+        self._store_mode()
+        self._open_mode = ident
+        self._load_mode()
+
+    def _load_mode(self):
+        for m in self._modes:
+            if m["id"] == self._open_mode:
+                for k in _MODE:
+                    self._form[k].set(m[k])
+
+    def _store_mode(self):
+        f = self._form
+        for m in self._modes:
+            if m["id"] == self._open_mode:
+                name = " ".join(f["mode_name"].get().split()) or self._t("agent_mode_" + f["agent_mode"].get())
+                taken = {other["mode_name"] for other in self._modes if other is not m}
+                m.update({k: f[k].get() for k in ("agent_mode", "fast_profile", "planner_profile")},
+                         use_for=" ".join(f["use_for"].get().split()), common_instructions=self._typed("common_instructions"),
+                         mode_name=self._free_name(name, taken))
+                if m["agent_mode"] == "deep":  # one model alone, whatever was chosen before that field went away
+                    m["planner_profile"] = ""
+
+    def _add_mode(self, like, **values):
+        """A new mode, the same as `like` except for `values`."""
+        self._store_mode()
+        mode = {**like, **values, "id": uuid.uuid4().hex[:8]}
+        mode["mode_name"] = self._free_name(re.sub(r" \d+$", "", mode["mode_name"]), {m["mode_name"] for m in self._modes})
+        self._modes.append(mode)
+        return mode["id"]
+
+    def _delete_mode(self, mode):
+        self._store_mode()
+        if self._open_mode == mode["id"]:
+            self._open_mode = ""
+        self._modes.remove(mode)
+        self._form["mode"].set(self._mode()["id"])
+
+    def _live(self, mode):
+        """The mode as typed so far, if it is the one being edited."""
+        return {k: self._form[k].get() for k in _MODE} if self._open_mode and mode.get("id") == self._open_mode else mode
+
+    def _used(self):
+        """All that older versions and the phone app know: the one mode in use, without its name."""
+        mode = self._mode()
+        return {k: mode[k] for k in ("agent_mode", "fast_profile", "planner_profile", "common_instructions")}
+
+    def _mode_summary(self, mode):
+        """"Duo · Qwen + Claude"."""
+        names = {p["id"]: self._form["name"].get() if p["id"] == self._open else p["name"] for p in self._profiles}
+        mode = self._live(mode)
+        acting = names.get(mode["fast_profile"], "")
+        planner = names.get(mode["planner_profile"], "") if mode["agent_mode"] == "normal" else ""
+        if talks(mode, self._profiles):
+            return acting
+        return f"{self._t('method_' + mode['agent_mode'])} · {' + '.join(filter(None, (acting, planner)))}"
+
+    def _mode_made(self, **mode):
+        """The AI made a mode for its sub-agents. Only the user can keep it."""
+        self._start_form()
+        self._made_modes = [*(m for m in self._made_modes if m["mode_name"] != mode["mode_name"]), mode]
+        self._refresh_form()
+
+    def _keep_mode(self, made, keep):
+        self._made_modes = [m for m in self._made_modes if m is not made]
+        if keep:
+            mode = {**made, "id": uuid.uuid4().hex[:8],
+                    "mode_name": self._free_name(made["mode_name"], {m["mode_name"] for m in self._modes})}
+            self._modes.append(mode)
+            # Straight into the file, without whatever else is changed in the form but not saved
+            saved = self._load_settings_fn()
+            saved = {**saved, "modes": [*(saved.get("modes") or first_modes(saved, self._lang())), dict(mode)]}
+            self._save_settings_fn({"modes": saved["modes"]})
+            self._post_config(brain_modes(saved))
+        self._refresh_form()
 
     def _role(self, role):
         return next((p for p in self._profiles if p["id"] == self._form[role].get()), None)
@@ -1513,7 +1651,10 @@ class RichWindowsUIMixin:
             return
         f = self._form
         self._store_profile()
-        acting, planner = self._role("fast_profile"), self._role("planner_profile")
+        self._store_mode()
+        self._load_mode()  # with its name and number as they are kept
+        chosen, by_id = self._mode(), {p["id"]: p for p in self._profiles}
+        acting, planner = by_id[chosen["fast_profile"]], by_id.get(chosen["planner_profile"])
         if not planner or any(p["dialect"] in REALTIME for p in (acting, planner)):  # a realtime model does both jobs
             planner = acting
         # On a fresh install the speech settings can be saved alone.
@@ -1521,7 +1662,9 @@ class RichWindowsUIMixin:
         if not (unset and planner is acting) and self._incomplete(acting, planner):
             return
         record = {k: self._typed(k) for k, v in f.items()
-                  if not k.startswith("wake_") and k not in (*_PROFILE, "token") and (k != "asr_api_key" or v.get().strip())}
+                  if not k.startswith("wake_") and k not in (*_PROFILE, "token", *_MODE) and (k != "asr_api_key" or v.get().strip())}
+        record["max_agents"] = record["max_agents"] or "0"
+        record.update(self._used())
         if not quick:
             words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
             if f["wake_enabled"].get() == "1" and not words:
@@ -1563,6 +1706,7 @@ class RichWindowsUIMixin:
         if self._keys != saved_keys:
             record["api_keys"] = self._keys
         record["profiles"] = [{k: p[k] for k in ("id", *_PROFILE)} for p in self._profiles]
+        record["modes"] = [dict(m) for m in self._modes]
         # The planner's own fields are what older versions read.
         record.update(profile_llm(planner, self._keys))
         origin = url_origin(record["url"])
@@ -1572,8 +1716,8 @@ class RichWindowsUIMixin:
             self._key_origin = origin
             self._has_secret["token"] = bool(record["token"])
         payload = {k: record[k] for k in ("url", "model", "dialect", "effort", "web_search", "instructions", "token",
-                                             "agent_mode", "common_instructions", "voice") if k in record}
-        payload["fast_llm"] = acting_llm(acting, self._keys)
+                                             "common_instructions", "voice") if k in record}
+        payload.update(brain_modes({**record, "api_keys": self._keys}))
         payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k in ("asr_mode", "asr_api_key"))}
         payload.update(also or {})
         if not quick:
@@ -1602,15 +1746,17 @@ class RichWindowsUIMixin:
     def _settings_file(self, *, with_keys):
         """The form as it is now, saved or not."""
         self._store_profile()
+        self._store_mode()
         f = self._form
         settings = {k: f[k].get() for k in _FILE_FORM if f["wake_enabled"].get() or not k.startswith("wake_")}
+        settings.update(self._used())
         settings.update({k: getattr(self, _GENERAL_ATTR.get(k, k)) for k in _FILE_GENERAL})
         profiles = [{k: p[k] for k in _FILE_PROFILE} for p in self._profiles]
         if with_keys:
             settings["asr_api_key"] = f["asr_api_key"].get().strip() or self._load_settings_fn().get("asr_api_key") or ""
             for exported, p in zip(profiles, self._profiles):
                 exported["token"] = profile_llm(p, self._keys)["token"]
-        return {"app": "MiniSkydive", "settings": settings, "profiles": profiles}
+        return {"app": "MiniSkydive", "settings": settings, "profiles": profiles, "modes": self._modes}
 
     def _export_settings(self):
         from tkinter import filedialog, messagebox
@@ -1633,22 +1779,34 @@ class RichWindowsUIMixin:
         if not path:
             return
         try:
-            settings, profiles = read_settings_file(Path(path).read_text(encoding="utf-8-sig"))
+            settings, profiles, modes = read_settings_file(Path(path).read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             messagebox.showerror(t("lbl_import"), t("import_failed"), parent=win)
             return
         if messagebox.askokcancel(t("lbl_import"), t("import_confirm"), parent=win) and self._form is f and not self._saving:
-            self._use_settings_file(settings, profiles)
+            self._use_settings_file(settings, profiles, modes)
 
-    def _use_settings_file(self, settings, profiles):
+    def _use_settings_file(self, settings, profiles, modes):
         f = self._form
-        self._open = ""  # what was typed into the open profile goes away with it
+        self._store_mode()
+        if modes:
+            self._modes = modes
+        else:  # from the phone app or an older version: what it holds becomes one more mode, unless there is one like it
+            method, ids = settings.get("agent_mode", self._mode()["agent_mode"]), [p["id"] for p in profiles]
+            mode = next(m for m in first_modes({**settings, "profiles": profiles}, self._lang()) if m["id"] == method)
+            wanted = {"agent_mode": method, "fast_profile": mode["fast_profile"] if mode["fast_profile"] in ids else ids[0],
+                      "planner_profile": mode["planner_profile"] if mode["planner_profile"] in ids else ""}
+            if "common_instructions" in settings:
+                wanted["common_instructions"] = mode["common_instructions"]
+            same = next((m for m in (self._mode(), *self._modes) if wanted.items() <= m.items()), None)
+            settings["mode"] = same["id"] if same else self._add_mode(self._mode(), **wanted, mode_name=mode["mode_name"])
+        self._open = self._open_mode = ""  # what was typed into the open profile goes away with it
         f["token"].set("")
         self._profiles = []
         for p in profiles:
             self._profiles.append({**p, "name": self._free_name(p["name"]) if p["name"] else self._profile_name(p["url"])})
         for key in _FILE_FORM:
-            if key in settings:
+            if key in settings and key not in _MODE:
                 f[key].set(settings[key])
         f["asr_api_key"].set(settings.get("asr_api_key", ""))
         self._settle_roles()
@@ -1694,6 +1852,7 @@ class RichWindowsUIMixin:
     def set_ui_language(self, pref):
         self.ui_language_pref = pref
         self._save_settings_fn({"ui_language": pref})
+        self._post_config({"agent_window": agent_window_texts(pref)})
         self._change_appearance()
 
     def set_theme(self, pref):
@@ -1857,18 +2016,17 @@ class RichWindowsUIMixin:
             self._label(parent, t(key, **kw), 12, color="secondary", wraplength=sp(330 if quick else 420),
                         justify="left").pack(anchor="w", pady=(0, sp(7)))
 
-        roles = parent if quick else self._group(parent, "grp_roles")
-        self._profile_combo(titled(roles, "lbl_acting"), "fast_profile", pick("fast_profile"))
-        if self._role("fast_profile")["dialect"] not in REALTIME:
-            self._profile_combo(titled(roles, "lbl_planning"), "planner_profile", pick("planner_profile"))
-            if not quick:
-                describe(roles, "desc_roles")
-            mode = f["agent_mode"].get()
-            self._segmented(titled(roles, "lbl_agent_mode"), [(m, t("agent_mode_" + m)) for m in ("normal", "deep")],
-                            mode, pick("agent_mode"))
-            describe(roles, "desc_agent_mode_" + mode)
-        if not quick:
-            self._text_box(self._group(parent, "grp_common_instructions"), "common_instructions", t("ph_common_instructions"))
+        if quick:
+            self._mode_combo(titled(parent, "grp_default_mode"))
+            self._label(parent, self._mode_summary(self._mode()), 12, color="secondary", wraplength=sp(330),
+                        justify="left").pack(anchor="w", pady=(0, sp(7)))
+        else:
+            default = self._group(parent, "grp_default_mode")
+            self._mode_combo(titled(default, "lbl_mode"))
+            describe(default, "desc_default_mode")
+            if not talks(self._live(self._mode()), self._profiles):
+                self._own_screen_fields(default, pick, describe)
+            self._mode_list(self._group(parent, "grp_modes"), titled, pick, describe)
             self._profile_list(self._group(parent, "grp_profiles"), titled, pick)
 
         asr = parent if quick else self._group(parent, "grp_asr")
@@ -1913,6 +2071,106 @@ class RichWindowsUIMixin:
             self._label(part, unit, 12, color="secondary").pack(side="right", padx=(sp(5), sp(4)))
             self._entry(part, key, width=63)
 
+    def _mode_combo(self, row):
+        def choose(index):
+            self._form["mode"].set(self._modes[index]["id"])
+            self._notice = "unsaved"
+            self._refresh_form()
+
+        self._names_combo(row, "mode_name", lambda: [(m["mode_name"], m["id"] == self._open_mode) for m in self._modes],
+                          lambda: self._modes.index(self._mode()), choose)
+
+    def _mode_list(self, group, titled, pick, describe):
+        """Every mode as one line; the open one unfolds into its fields. None of this changes which one is used."""
+        sp, t = self._sp, self._t
+
+        def change(action, *args, **values):
+            self._edit_mode(action(*args, **values) or self._open_mode)
+            self._notice, self._show_open = "unsaved", "mode_name"
+            self._refresh_form()
+
+        def fold(ident):
+            self._edit_mode("" if ident == self._open_mode else ident)
+            self._show_open = "mode_name"
+            self._refresh_form()
+
+        for m in self._modes:
+            opened = m["id"] == self._open_mode
+            buttons = [("btn_delete", "danger", lambda m=m: change(self._delete_mode, m))] if len(self._modes) > 1 else []
+            buttons.append(("btn_duplicate", "link", lambda m=m: change(self._add_mode, m)))
+            self._fold_row(group, "mode_name", m["mode_name"], self._mode_summary(m), opened, lambda i=m["id"]: fold(i), buttons,
+                           mark=t("mark_default") if m is self._mode() else "")
+            if opened:
+                self._mode_fields(group, titled, pick, describe)
+        for made in self._made_modes:
+            row = self._row(group, height=43)
+            for keep, label, kind in ((False, "btn_discard", "danger"), (True, "btn_keep", "link")):
+                self._button(row, t(label), lambda m=made, k=keep: self._keep_mode(m, k), kind=kind).pack(side="right")
+            self._label(row, t("lbl_made_mode", name=made["mode_name"]), 13, bold=True).pack(side="left")
+            for text in filter(None, (self._mode_summary(made), made["use_for"], made["common_instructions"])):
+                self._label(group, text, 12, color="secondary", wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
+        new = {"mode_name": t("mode_new"), "agent_mode": "normal", "use_for": "", "common_instructions": ""}
+        self._button(self._row(group, height=43), t("btn_add_mode"), lambda: change(self._add_mode, self._mode(), **new),
+                     kind="link").pack(side="left")
+
+    def _mode_fields(self, group, titled, pick, describe):
+        sp, t, f = self._sp, self._t, self._form
+        self._entry(titled(group, "lbl_profile_name"), "mode_name")
+        realtime = self._role("fast_profile")["dialect"] in REALTIME
+        if not realtime:
+            self._entry(titled(group, "lbl_use_for"), "use_for", placeholder=t("ph_use_for"))
+            describe(group, "desc_use_for")
+            self._segmented(titled(group, "lbl_method"), [(m, t("method_" + m)) for m in ("normal", "deep")],
+                            f["agent_mode"].get(), pick("agent_mode"))
+            describe(group, "desc_agent_mode_" + f["agent_mode"].get())
+        self._profile_combo(titled(group, "lbl_acting"), "fast_profile", pick("fast_profile"))
+        if not realtime and f["agent_mode"].get() == "normal":
+            self._profile_combo(titled(group, "lbl_planning"), "planner_profile", pick("planner_profile"))
+            if not self._role("planner_profile"):
+                describe(group, "desc_roles")
+        self._rule(group)
+        self._label(group, t("lbl_common_instructions"), 12, color="secondary").pack(anchor="w", pady=(sp(8), 0))
+        self._text_box(group, "common_instructions", t("ph_common_instructions"))
+
+    def _own_screen_fields(self, group, pick, describe):
+        """Only the mode in use hands out jobs, so these are not part of a mode."""
+        sp, t, var, allowed = self._sp, self._t, self._form["max_agents"], self._form["own_screen"].get()
+        entry = self._entry(self._row(group, "lbl_max_agents", 41), "max_agents", width=63)
+        entry.configure(validate="key", validatecommand=(self.root.register(
+            lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
+        describe(group, "desc_max_agents")
+        holder = self._frame(group)
+        holder.pack(fill="x")
+        warning = self._label(holder, t("warn_max_agents"), 12, color="amber", wraplength=sp(420), justify="left")
+
+        def warn(*_):
+            if int(var.get() or 0) >= _MANY_AGENTS:
+                warning.pack(anchor="w", pady=(0, sp(7)))
+            else:
+                warning.pack_forget()
+                holder.configure(height=1)  # an emptied frame keeps its size
+
+        warn()
+        trace = var.trace_add("write", warn)
+        entry.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
+        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
+                        allowed, pick("own_screen"))
+        describe(group, "desc_own_screen")
+
+    def _names_combo(self, row, typed, options, chosen, on_pick):
+        """A drop-down of names. `options()`: (name, whether it is being changed in the field `typed` right now)."""
+        var = self._form[typed]
+
+        def fill(*_):
+            names = [var.get() if editing else name for name, editing in options()]
+            box.configure(values=names)
+            box.set(names[chosen()])
+
+        box = self._combo(row, [], on_pick=on_pick)
+        fill()
+        trace = var.trace_add("write", fill)
+        box.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
+
     def _profile_combo(self, row, role, on_pick):
         f = self._form
 
@@ -1920,58 +2178,62 @@ class RichWindowsUIMixin:
             same = [{"id": "", "name": self._t("opt_same_as_acting")}] if role == "planner_profile" else []
             return same + [p for p in self._profiles if not (same and p["dialect"] in REALTIME)]
 
-        def fill(*_):  # also while the open profile is being renamed
-            names = [f["name"].get() if p["id"] and p["id"] == self._open else p["name"] for p in options()]
-            box.configure(values=names)
-            box.set(next((n for n, p in zip(names, options()) if p["id"] == f[role].get()), names[0]))
+        self._names_combo(row, "name", lambda: [(p["name"], bool(p["id"]) and p["id"] == self._open) for p in options()],
+                          lambda: next((i for i, p in enumerate(options()) if p["id"] == f[role].get()), 0),
+                          lambda i: on_pick(options()[i]["id"]))
 
-        box = self._combo(row, [], on_pick=lambda i: on_pick(options()[i]["id"]))
-        fill()
-        trace = f["name"].trace_add("write", fill)
-        box.bind("<Destroy>", lambda _e: f["name"].trace_remove("write", trace))
+    def _fold_row(self, group, key, name, detail, opened, toggle, buttons, mark=""):
+        """One line of a list. Opened, its name follows the form's `key` and its fields are to be drawn below it."""
+        sp = self._sp
+        head = self._row(group, height=46)
+        for label, kind, action in buttons:
+            self._button(head, self._t(label), action, kind=kind).pack(side="right")
+        title = self._frame(head)
+        title.pack(side="left", fill="both", expand=True)
+        arrow = self._label(title, "▾" if opened else "▸", 13, color="secondary")
+        arrow.pack(side="left", padx=(0, sp(8)))
+        names = self._frame(title)
+        names.pack(side="left", fill="x", expand=True)
+        line = self._frame(names)
+        line.pack(fill="x")
+        label = self._label(line, anchor="w", **({"textvariable": self._form[key]} if opened else {}))
+        label.configure(font=self._font(13, bold=True), **({} if opened else {"text": name}))
+        label.pack(side="left")
+        marked = self._label(line, mark, 11, color="secondary")  # beside the name, or it would look like one of the buttons
+        marked.pack(side="left", padx=sp(8))
+        below = self._label(names, detail, 11, color="secondary", anchor="w")
+        if not opened:  # its fields show this
+            below.pack(fill="x")
+        _bind_click(title, toggle)
+        for seq, color in (("<FocusIn>", "action"), ("<FocusOut>", "fg")):
+            title.bind(seq, lambda _e, fg=self.p[color]: label.configure(fg=fg))
+        for part in (arrow, names, line, label, marked, below):
+            part.configure(cursor="hand2")
+            part.bind("<ButtonRelease-1>", lambda _e: toggle())
+        if opened and self._show_open == key:
+            self._open_head = head
 
     def _profile_list(self, group, titled, pick):
         """Every saved API as one line; the open one unfolds into its fields."""
-        sp, t, f = self._sp, self._t, self._form
+        t = self._t
 
         def change(action, *args):
             self._edit_profile(action(*args) or self._open)
-            self._notice = "unsaved"
-            self._show_open_profile = True
+            self._notice, self._show_open = "unsaved", "name"
             self._refresh_form()
 
         def fold(ident):
             self._edit_profile("" if ident == self._open else ident)
-            self._show_open_profile = True
+            self._show_open = "name"
             self._refresh_form()
 
         for p in self._profiles:
             opened = p["id"] == self._open
-            head = self._row(group, height=46)
-            if len(self._profiles) > 1:
-                self._button(head, t("btn_delete"), lambda p=p: change(self._delete_profile, p), kind="danger").pack(side="right")
-            self._button(head, t("btn_duplicate"), lambda p=p: change(self._copy_profile, p), kind="link").pack(side="right")
-            title = self._frame(head)
-            title.pack(side="left", fill="both", expand=True)
-            arrow = self._label(title, "▾" if opened else "▸", 13, color="secondary")
-            arrow.pack(side="left", padx=(0, sp(8)))
-            names = self._frame(title)
-            names.pack(side="left", fill="x", expand=True)
-            name = self._label(names, anchor="w", **({"textvariable": f["name"]} if opened else {}))
-            name.configure(font=self._font(13, bold=True), **({} if opened else {"text": p["name"]}))
-            name.pack(fill="x")
-            detail = self._label(names, " · ".join(filter(None, (p["model"], _host(p["url"])))), 11,
-                                 color="secondary", anchor="w")
-            if not opened:  # its fields show this
-                detail.pack(fill="x")
-            _bind_click(title, lambda i=p["id"]: fold(i))
-            for seq, color in (("<FocusIn>", "action"), ("<FocusOut>", "fg")):
-                title.bind(seq, lambda _e, label=name, fg=self.p[color]: label.configure(fg=fg))
-            for part in (arrow, names, name, detail):
-                part.configure(cursor="hand2")
-                part.bind("<ButtonRelease-1>", lambda _e, i=p["id"]: fold(i))
+            buttons = [("btn_delete", "danger", lambda p=p: change(self._delete_profile, p))] if len(self._profiles) > 1 else []
+            buttons.append(("btn_duplicate", "link", lambda p=p: change(self._copy_profile, p)))
+            self._fold_row(group, "name", p["name"], " · ".join(filter(None, (p["model"], _host(p["url"])))), opened,
+                           lambda i=p["id"]: fold(i), buttons)
             if opened:
-                self._open_head = head
                 self._profile_fields(group, titled, pick)
         self._combo(self._row(group, height=43), [x.label for x in PRESETS] + [t("preset_custom")], current=t("btn_add_profile"),
                     on_pick=lambda i: change(self._add_profile, *(PRESETS[i][1:4] if i < len(PRESETS) else ("openai", "", ""))))
@@ -2172,12 +2434,13 @@ class RichWindowsUIMixin:
         if tab == "api":
             # The fields follow their variables by themselves, apart from the hint in a blank one and the text boxes.
             return ([f[k].get() for k in ("url", "dialect", "effort", "web_search", "asr_mode", "wake_enabled", "wake_idle",
-                                          "wake_standby",
+                                          "wake_standby", "mode", "own_screen",
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
+                    self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
                     dict(self._has_secret), self._token_saved(), self._asr_key_fits(), self._models,
-                    self._probe_message(), self._notice, self._saving, self.voice_enrolled)
+                    self._probe_message(), self._notice, self._saving, self.voice_enrolled, self._made_modes)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings,
@@ -2212,10 +2475,10 @@ class RichWindowsUIMixin:
         self._draw_detail(page, tab)
         win.update_idletasks()
         top = old.body.master.canvasy(0) if old else 0
-        if tab == "api" and self._show_open_profile:
-            self._show_open_profile = False
-            if self._open:
+        if tab == "api" and self._show_open:
+            if self._open if self._show_open == "name" else self._open_mode:
                 top = self._open_head.winfo_rooty() - page.body.winfo_rooty()
+            self._show_open = ""
         if top:  # redrawn after a click further down: stay there
             canvas, height = page.body.master, page.body.winfo_reqheight()
             canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), height))

@@ -35,6 +35,9 @@ skydive-agent-mcp = "skydive_agent.mcp_server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"skydive_agent.agent_screen" = ["*.ps1"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

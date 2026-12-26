@@ -12,11 +12,11 @@ import io
 import math
 import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 
-from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -29,7 +29,13 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.parser import (
+    LineActionParser,
+    match_instant_clear,
+    match_instant_partial_prep,
+    parse_action_line,
+    parse_agents_directive,
+)
 from ..actions.windows_executor import capture_windows_thumbnail
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
@@ -40,15 +46,18 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
-from .prompts import build_system_prompt
+from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector
+
+if TYPE_CHECKING:
+    from .team import AgentTeam
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _NOTE_VERBS = frozenset({"remember", "forget", "move_old"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
-_NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate"}
+_NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -78,6 +87,7 @@ _DEEP_OUTPUT = (
     "(never output `noop` to a direct user request). No prose."
 )
 _SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
+_BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = _UNSEEN_VERBS | {"say", "label", "caption", "done", "noop", "escalate"}
 _MAX_TALK_ROUNDS = 3  # Planner rounds in a row that only talked, with nothing done on screen or with a tool
 _MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
@@ -126,6 +136,7 @@ class SkyDiveRuntime:
         self.speaker = SpeakerVerifier(self.cfg.voice)
         # Not for API sessions, which are kept apart from the desktop's memory
         self._keeps_routes: bool = getattr(self.history, "include_legacy_sessions", False)  # and the saved notes
+        self.agents: AgentTeam | None = None  # Set by the app session; only its planner can hand out jobs
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
@@ -354,8 +365,11 @@ class SkyDiveRuntime:
         return normalize_device_target(self.cfg.agent.device_target)
 
     def _system_prompt(self) -> str:
-        return (build_system_prompt(self._resolved_target()) + user_instructions(self.cfg.agent.common_instructions)
-                + (saved_notes.prompt() if self._keeps_routes else ""))
+        team = self.agents if self.agents is not None and self.agents.ready else None
+        prompt = build_system_prompt(
+            self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
+            apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent))
+        return prompt + user_instructions(self.cfg.agent.common_instructions) + (saved_notes.prompt() if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
         """Keep Message 0 aligned with the active resolved device target, the user's instructions and the saved notes."""
@@ -529,6 +543,12 @@ class SkyDiveRuntime:
                     await asyncio.sleep(max_s)  # Ended by the timeout
         except TimeoutError:
             pass
+
+    async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
+        return self._capture_if_enabled(label)
+
+    async def _run_bash(self, command: str) -> BashExecResult:
+        return await run_safe_bash(command, cwd=self.history.session_dir, timeout_s=self.cfg.agent.slow_bash_timeout_s)
 
     async def _capture_post_action_frame(
         self,
@@ -1179,6 +1199,7 @@ class SkyDiveRuntime:
         all_steps: list[dict[str, Any]] = []
         burst_action_results: list[ActionResult] = []
         any_gui_executed_in_task = False
+        ordered = False  # a job for the background, by the acting model itself
         any_overlay_executed_in_task = False
         active_plan = ""
         recalled_history = ""
@@ -1227,11 +1248,21 @@ class SkyDiveRuntime:
                 #     `fast_burst_max_steps`!
                 # ============================================================
                 # Guesses at half a sentence and at every screen change must stay quick and cheap.
-                deep = self.cfg.agent.mode == "deep" and not proactive_watch and not early_partial
+                # Weighing the reports of several agents takes thought, and nobody waits for it.
+                deep = (self.cfg.agent.mode == "deep" or source == "agents") and not proactive_watch and not early_partial
                 mode_tag = "[MODE: DEEP_ACTION]" if deep else "[MODE: FAST_ACTION]"
                 output_rule = _DEEP_OUTPUT if deep else _FAST_OUTPUT
                 if step == 1 and keeps_routes and saved_notes.skills():
                     output_rule += _SKILL_RULE
+                if deep and self.cfg.llm.reflect_reasoning_effort == "none":  # it would think aloud, between the commands
+                    output_rule = output_rule.replace("Think first, then emit", "Emit")
+                # Once per request, and only for the user: a report or a moving screen could start jobs for ever, unwatched.
+                may_order = (
+                    self.agents is not None and self.agents.ready and not ordered
+                    and not early_partial and source not in ("agents", "screen_watch")
+                )
+                if may_order:
+                    output_rule += _BACKGROUND_OUTPUT
                 attach_frame: ScreenFrame | None = None
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
@@ -1304,6 +1335,8 @@ class SkyDiveRuntime:
                         if continued
                         else "New user request"
                     )
+                    if continued and self.agents is not None and await self.agents.take_back(goal):
+                        intro += " (what you had begun in the background for it was stopped: start it again for the whole request)"
                     fast_user_text = (
                         f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
@@ -1440,14 +1473,21 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                refused = False
 
                 async def executor_worker() -> None:
+                    nonlocal ordered, refused
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
-                        if self._cancel_event.is_set() or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
-                            continue  # what follows was chosen without seeing what it finds
+                        if self._cancel_event.is_set() or refused or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
+                            continue  # what follows a look-up was chosen without seeing what it finds
+                        if cmd.verb == "background" and (ordered or not may_order):
+                            refused = True  # so the `say` after it must not tell the user that it is being done
+                            step_results.append(ActionResult(
+                                command=cmd, ok=False, error="not started: one job per request of the user"))
+                            continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
                                 command=cmd,
@@ -1501,6 +1541,11 @@ class SkyDiveRuntime:
                             res = await self._change_notes(cmd, step)
                         elif cmd.verb in _LOOKUP_VERBS:
                             res = self._look_up(cmd)
+                        elif cmd.verb == "background":
+                            assert self.agents is not None
+                            await self.agents.order(request, [str(cmd.args["text"])])
+                            ordered = True
+                            res = ActionResult(command=cmd, ok=True)
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
@@ -1551,6 +1596,8 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if refused:
+                    raw_action_text += "\n# background was NOT started, and the lines after it were left out"
                 m = _ROUTE_USED_RE.search(raw_action_text) if keeps_routes else None
                 if m and f"#{int(m[1])}" in self._routes_shown:
                     self._route_in_use = int(m[1])
@@ -1638,7 +1685,7 @@ class SkyDiveRuntime:
                 post_frame_fresh = True
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
-                        post_frame = self._capture_if_enabled(f"after_step_{step}")
+                        post_frame = await self._capture_after_wait(f"after_step_{step}")
                     else:
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
                             f"after_step_{step}",
@@ -1684,11 +1731,13 @@ class SkyDiveRuntime:
                 # After a note on its own, the rest of the request may still be to do.
                 only_unseen = bool(step_results) and not proactive_watch and all(r.command.verb in _UNSEEN_VERBS for r in step_results)
                 looked_up = bool(step_results) and step_results[-1].command.verb in _LOOKUP_VERBS  # what it is for is still to do
+                # A job handed out without `done`: the user has not been told yet, or the rest of the request comes next
+                goes_on = not refused and any(r.command.verb == "background" for r in step_results)
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
                     or fast_escalated
-                    or (not had_gui_action and not only_unseen and not looked_up)
+                    or (not had_gui_action and not only_unseen and not looked_up and not goes_on)
                     or repeated_same_action
                     # In deep mode the planner already sees every step
                     or (not deep and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
@@ -1739,7 +1788,7 @@ class SkyDiveRuntime:
                 # Going on standby because the user said so shows nothing on screen either, nor does a saved note.
                 unseen = fast_emitted_done and any(r.command.verb in _UNSEEN_VERBS for r in step_results)
                 if (
-                    (any_overlay_executed_in_task or unseen)
+                    (any_overlay_executed_in_task or unseen or ordered)
                     and not any_gui_executed_in_task
                     and not had_error
                     and not fast_escalated
@@ -1909,6 +1958,7 @@ class SkyDiveRuntime:
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
+                    # `run_agents` only hands the jobs out: the helpers work on after this task has ended.
                     tool_rounds = 0
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
@@ -1918,7 +1968,12 @@ class SkyDiveRuntime:
                             if (recall_req is None and self.cfg.agent.allow_slow_bash)
                             else None
                         )
-                        if recall_req is None and bash_cmd is None:
+                        jobs = (
+                            parse_agents_directive(decision.next_action_plan)
+                            if self.agents is not None and self.agents.ready
+                            else None
+                        )
+                        if recall_req is None and bash_cmd is None and jobs is None:
                             break
                         tool_rounds += 1
                         if recall_req is not None:
@@ -1948,14 +2003,19 @@ class SkyDiveRuntime:
                                 recalled=recalled,
                                 recall_index=tool_rounds,
                             )
+                        elif jobs is not None:
+                            assert self.agents is not None
+                            if jobs and source == "agents":  # or a job that keeps failing would go round for ever, unwatched
+                                note = "Not started: these are reports. Tell the user what is missing and offer to try again."
+                            else:
+                                note = await self.agents.order(request, jobs)
+                            report = await self.reflector.evaluate_with_note(
+                                goal=goal, step=step, memory=self.memory, note=f"[BACKGROUND WORK]\n{note}", tool_index=tool_rounds
+                            )
                         else:
                             assert bash_cmd is not None
                             await self._emit("bash.started", step=step, command=bash_cmd)
-                            bash_res = await run_safe_bash(
-                                bash_cmd,
-                                cwd=self.history.session_dir,
-                                timeout_s=self.cfg.agent.slow_bash_timeout_s,
-                            )
+                            bash_res = await self._run_bash(bash_cmd)
                             self.history.log_bash(
                                 bash_res.command,
                                 exit_code=bash_res.exit_code,

@@ -83,6 +83,8 @@ speaker_threshold = 0.5
 max_steps_per_task = inf  # no limit: a task goes on while the planner says work is left, or until Esc; a number stops it there
 mode = "normal"  # "normal" (the action model acts, the planning model plans and checks) | "deep" (the planning model thinks about and picks every action)
 common_instructions = ""  # your own words for every model, such as "ask before deleting files"
+own_screen = true  # Windows: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours. You close it, with its window
+max_agents = 3  # Windows: the most sub-agents at work at once (web pages, files, and apps on that screen), 0 = none, the AI does it alone, one job after another. More use more tokens, and more VRAM with a local model
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
