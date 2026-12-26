@@ -31,6 +31,7 @@ PRESETS = (
     Preset("OpenAI", "openai", "https://api.openai.com/v1", "gpt-6-luna", "https://platform.openai.com/api-keys"),
     Preset("Google Gemini", "openai", _GEMINI_HTTP, "gemini-3.8-flash", "https://aistudio.google.com/apikey"),
     Preset("Anthropic Claude", "openai", "https://api.anthropic.com/v1", "claude-opus-5-6", "https://platform.claude.com/settings/keys"),
+    Preset("Claude Code (this PC)", "openai", "claude-code://local", "sonnet"),  # signed in by itself, so no key
     Preset("OpenRouter", "openai", "https://openrouter.ai/api/v1", "", "https://openrouter.ai/keys"),
     Preset("Groq", "openai", "https://api.groq.com/openai/v1", "", "https://console.groq.com/keys"),
     Preset("DeepSeek", "openai", "https://api.deepseek.com/v1", "", "https://platform.deepseek.com/api_keys"),

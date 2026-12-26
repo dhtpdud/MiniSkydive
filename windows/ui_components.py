@@ -31,6 +31,7 @@ from skydive_agent.actions.windows_executor import (
     relaunch_windows_as_admin,
     show_overlays_to_recorders,
 )
+from skydive_agent.llm.claude_code import is_claude_code
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
 
 KEY_COLOR = "#010203"
@@ -2008,7 +2009,7 @@ class RichWindowsUIMixin:
         self._combo(row, self._models, variable=f["model"])
         if not realtime:
             # Claude and Gemini cannot turn thinking off.
-            always = "api.anthropic.com" in url or "generativelanguage.googleapis.com" in url
+            always = is_claude_code(url) or "api.anthropic.com" in url or "generativelanguage.googleapis.com" in url
             effort = "low" if always and f["effort"].get() == "none" else f["effort"].get()
             self._segmented(titled(group, "lbl_effort"), [(e, t("effort_" + e)) for e in EFFORTS[always:]], effort, pick("effort"))
         if "api.anthropic.com" in url:  # searches on its own servers

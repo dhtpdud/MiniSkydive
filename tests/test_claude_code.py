@@ -1,0 +1,240 @@
+"""Claude through the PC's own Claude Code, against a stand-in for the `claude` program."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import time
+from contextlib import aclosing
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.api.server import create_app
+from skydive_agent.audio.asr import MockASR
+from skydive_agent.config import AppConfig, LLMConfig, VADConfig
+from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.llm import claude_code
+from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.llm.providers import check_connection, list_models
+
+# Does what the last text of the message says. Its events are the ones that Claude Code 2.1.317 printed.
+FAKE_CLI = r'''
+import json, os, sys, time
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+line = sys.stdin.readline()
+if not line:
+    sys.exit()
+content = json.loads(line)["message"]["content"]
+ask = [block["text"] for block in content if block["type"] == "text"][-1]
+def out(**item):
+    print(json.dumps(item), flush=True)
+def stream(**event):
+    out(type="stream_event", event=event)
+def say(text):
+    stream(type="message_start", message={"usage": {"input_tokens": 2, "cache_read_input_tokens": 7}})
+    stream(type="content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "hm"})
+    stream(type="content_block_delta", index=0, delta={"type": "text_delta", "text": text})
+def result(text, **more):
+    out(**{"type": "result", "is_error": False, "result": text, "stop_reason": "end_turn", "usage": {"input_tokens": 2}, **more})
+out(type="system", subtype="init")
+if ask == "report":
+    env = [k for k in os.environ if k.upper().startswith(("ANTHROPIC", "CLAUDE"))]
+    result(json.dumps({"args": args, "env": env, "system": open(args["--system-prompt-file"], encoding="utf-8").read(), "content": content}))
+elif ask == "signed out":
+    result("Not logged in \u00b7 Please run /login", is_error=True)
+elif ask == "retry unheard":
+    stream(type="message_start", message={})
+    out(type="system", subtype="api_retry")
+    say("click 5 5\n")
+    result("click 5 5\n")
+elif ask == "silent":
+    time.sleep(60)
+else:
+    say("click 5 5\n")
+    if ask == "retry":
+        out(type="system", subtype="api_retry")
+        say("click 5 5\n")
+    elif ask == "error":
+        result("API Error: overloaded", is_error=True)
+    elif ask == "hang":
+        time.sleep(60)
+    if ask != "stop":
+        result("click 5 5\n")
+'''
+
+
+@pytest.fixture
+def started(tmp_path, monkeypatch):
+    """Every process that was started, in order."""
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_CLI, encoding="utf-8")
+    monkeypatch.setattr(claude_code.shutil, "which", lambda *_a, **_k: sys.executable)
+    monkeypatch.setattr(claude_code, "_FLAGS", (str(script),))
+    procs, start = [], asyncio.create_subprocess_exec
+
+    async def record(*args, **kwargs):
+        procs.append(await start(*args, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(claude_code.asyncio, "create_subprocess_exec", record)
+    return procs
+
+
+def _llm(**cfg):
+    return UnifiedDualModeLLM(LLMConfig(**{"dialect": "openai", "base_url": "claude-code://local", "model": "sonnet", **cfg}))
+
+
+def _ask(text, *history, system="SYSTEM"):
+    return [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
+
+
+async def _act(llm, messages, heard=None):
+    heard = [] if heard is None else heard
+    async with aclosing(llm.stream_fast_action(messages)) as parts:
+        async for part in parts:
+            heard.append(part)
+    return heard
+
+
+def test_a_live_switch_to_claude_code_streams_actions_and_returns_plans(started, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-would-be-billed")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://elsewhere.example")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "where-the-login-is")
+
+    async def run():
+        llm = _llm(base_url="https://api.anthropic.com/v1", api_key_value="sk-secret", instructions="Be brief.")
+        llm.cfg.base_url = "claude-code://local"  # what saving another profile does
+        assert await _act(llm, _ask("go")) == ["click 5 5\n"]
+        assert llm.last_usage["prompt_tokens"] == 9 and llm.last_ttft_ms
+        report = json.loads((await llm.reflect_low_thinking(_ask("report"))).content)
+        await llm.aclose()
+        return report
+
+    report = asyncio.run(run())
+    assert report["args"]["--model"] == "sonnet" and report["args"]["--effort"] == "low"
+    assert report["system"].startswith("SYSTEM") and "Be brief." in report["system"]
+    assert sorted(report["env"]) == ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CONFIG_DIR"]
+    assert "sk-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("ask", ["retry", "error", "stop"])
+def test_a_broken_reply_raises_and_never_repeats_an_action(started, ask):
+    heard = []
+
+    async def run():
+        llm = _llm()
+        with pytest.raises(httpx.RemoteProtocolError):
+            await _act(llm, _ask(ask), heard)
+        await llm.aclose()
+
+    asyncio.run(run())
+    assert heard == ["click 5 5\n"]
+
+
+def test_a_retry_before_any_text_is_not_an_error(started):
+    async def run():
+        llm = _llm()
+        heard = await _act(llm, _ask("retry unheard"))
+        await llm.aclose()
+        return heard
+
+    assert asyncio.run(run()) == ["click 5 5\n"]
+
+
+def test_what_is_wrong_with_the_setup_reaches_the_user(started, monkeypatch):
+    async def run():
+        llm = _llm()
+        for call in (_act(llm, _ask("signed out")), llm.reflect_low_thinking(_ask("signed out"))):
+            with pytest.raises(RuntimeError, match="Not logged in .* run `claude auth login`"):
+                await call
+        llm.cfg.model = "--dangerously-skip-permissions"
+        with pytest.raises(RuntimeError, match="Not a model name"):
+            await _act(llm, _ask("go"))
+        await llm.aclose()
+        monkeypatch.setattr(claude_code.shutil, "which", lambda *_a, **_k: None)
+        return await list_models(llm.cfg), await check_connection(LLMConfig(base_url="claude-code://local", model="sonnet"))
+
+    models, check = asyncio.run(run())
+    assert models["ok"] and "sonnet" in models["models"]
+    assert not check["ok"] and "not installed" in check["error"]
+
+
+def test_an_unwanted_or_overdue_reply_ends_its_process(started, monkeypatch, tmp_path):
+    async def run():
+        llm = _llm()
+        async with aclosing(llm.stream_fast_action(_ask("hang"))) as parts:
+            assert await anext(parts) == "click 5 5\n"
+        await asyncio.wait_for(started[0].wait(), 5)
+
+        waiting = asyncio.create_task(_act(llm, _ask("silent")))
+        await asyncio.sleep(1.0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        llm.cfg.timeout_s = 1.0
+        with pytest.raises(httpx.ReadTimeout):
+            await _act(llm, _ask("silent"))
+        t0 = time.perf_counter()
+        await llm.aclose()
+        assert time.perf_counter() - t0 < 5
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    asyncio.run(run())
+    assert all(p.returncode is not None for p in started)
+    assert not list(tmp_path.glob("miniskydive-claude-*"))  # a running process would keep its folder
+
+
+def test_the_next_request_finds_a_process_waiting(started, monkeypatch):
+    async def run():
+        llm = _llm()
+        await _act(llm, _ask("go"))
+        while len(started) < 2:
+            await asyncio.sleep(0.05)
+        spare = started[1]
+        assert spare.returncode is None
+        await _act(llm, _ask("go"))
+        await asyncio.wait_for(spare.wait(), 5)  # it answered, and is done
+
+        for system in ("OTHER", "THIRD", "FOURTH"):  # the prompt is fixed when a process starts
+            report = (await llm.reflect_low_thinking(_ask("report", system=system))).content
+            assert json.loads(report)["system"] == system
+        async with asyncio.timeout(10):
+            while len(started) < 8 or sum(p.returncode is None for p in started) > claude_code._SPARES:
+                await asyncio.sleep(0.05)
+        await llm.aclose()
+
+    asyncio.run(run())
+    assert all(p.returncode is not None for p in started)
+
+
+def test_a_longer_history_starts_with_the_shorter_one():
+    """Otherwise every step would pay for the whole conversation again."""
+    turns = [{"role": role, "content": [{"type": "text", "text": f"{role} {i}"}]}
+             for i in range(3) for role in ("user", "assistant")]
+    packed = [json.loads(claude_code._pack(turns[:n]))["message"]["content"] for n in (1, 3, 5)]
+    for shorter, longer in zip(packed, packed[1:]):
+        assert longer[:len(shorter)] == shorter and len(longer) == len(shorter) + 2
+    assert "assistant 0" in packed[1][1]["text"] and packed[1][1]["text"] != "assistant 0"
+
+
+def test_the_settings_screen_can_try_save_and_leave_it(started, tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.llm = LLMConfig(dialect="openai", base_url="https://api.anthropic.com/v1", model="opus", api_key_value="sk-secret")
+    rt = SkyDiveRuntime(cfg, asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
+    profile = {"dialect": "openai", "url": "claude-code://local", "model": "sonnet", "effort": "low", "token": ""}
+    with TestClient(create_app(runtime=rt), base_url="http://127.0.0.1:8790") as c:
+        assert "sonnet" in c.post("/v1/config/models", json=profile).json()["models"]
+        assert c.post("/v1/config/test", json=profile).json()["ok"] is True
+        assert started and rt.cfg.llm.model == "opus"
+        for saved in (profile, {**profile, "url": "https://api.anthropic.com/v1", "model": "opus", "token": "sk-secret"}):
+            live = c.post("/v1/config", json={**saved, "fast_llm": saved}).json()
+            assert [live[k]["base_url"] for k in ("llm", "fast_llm")] == [saved["url"]] * 2
+            assert live["llm"]["has_api_key"] is bool(saved["token"])
+    assert all(p.returncode is not None for p in started)
