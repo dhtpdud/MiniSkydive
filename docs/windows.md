@@ -34,8 +34,9 @@ windows\start_windows.bat
 
 A model profile is a brain: a server, a key and a model. An agent is who works with it: it says which models it uses, how they work together and what it may do. **Settings → API & Model** has two separate parts for them:
 
-- **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, two more settings are here, and they stay when you pick another agent:
-  - **Maximum sub-agents**: the most sub-agents it may have at work at the same time, also while it works on your screen itself, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
+- **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, three more settings are here, and they stay when you pick another agent:
+  - **Maximum tasks at once**: how many of your requests are worked on at the same time, see below; 8 unless you change it. With 1, a new request stops what the AI is doing on your screen and takes its place.
+  - **Maximum sub-agents**: the most sub-agents that may be at work at the same time, for all your tasks together, also while your screen is being worked on, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
   - **AI's own screen**: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours, see below. The AI opens it when it needs it, and you close it.
 - **Agent profiles** lists them all. *Normal* and *Deep* are there to start with, and you can add, copy and delete agents, or click one to change it. That does not change the default.
 
@@ -51,6 +52,25 @@ Each agent has:
 When the default agent has jobs done in the background, it can call one of your agents for each, going by **Use it for**: one with a light model for a lookup, one with a heavy model for hard work. That agent then works as a sub-agent, with its own method, models and instructions. If it names none, the job is done with the settings of the default agent. Agents with a realtime model are not offered.
 
 If none of your agents fits, the AI can make one for that request from the model profiles you already have. It cannot add servers or keys, and the instructions of your default agent stay in force. Such an agent is gone once MiniSkydive is closed, unless you click **Keep** next to it in the agent profiles.
+
+## Several tasks at once
+
+While MiniSkydive works on one request you can give it another, and it does not drop the first:
+
+1. The first request is a **task**, and the default agent is its **lead**. A lead can call sub-agents if it finds that this helps, and use and change your memory and skills.
+2. If you ask for something while a task is running, the default agent puts a **task manager** in charge. That is an agent like itself, or the one of your agent profiles that suits the job better.
+3. The task manager opens and arranges windows, and starts a new task for what is new. Each task gets a lead of its own, chosen among your agents or made for it. What only changes or adds to a running task goes to its lead, which carries on with it.
+4. Everything you say is heard by the task manager from then on. Once no task is running, the default agent takes your requests again.
+5. Each lead tells you its result itself. With several tasks, `[task]` stands before it.
+
+So this works: "plan a trip to Greece", then "meanwhile play Gomoku on the left and Snake on the right", then "make room at the bottom for Word, and write the trip there when it is ready".
+
+- The leads take turns with your one mouse and keyboard, a fraction of a second each, and each works only in its own window. They think at the same time. Games that do not wait, like Snake, are as hard for them as before: the model needs a second or so for each look.
+- Web pages open in a new window of your usual browser, so that no task covers another.
+- While you type to MiniSkydive, they wait. Windows you had open before are left alone, unless a task is about them.
+- `Esc` stops what happens on your screen, and sub-agents go on in the background. **Stop**, `Esc` × 2 or "stop" ends all tasks. "Stop the Snake game", or **Stop** next to it in the task list, ends that one.
+- **Maximum tasks at once** in the settings of the default agent says how many run at the same time. Each uses tokens of its own, and what you say meanwhile costs one more model call.
+- It needs sub-agents to be possible (see below) and does not work with a realtime model.
 
 ## Sub-agents
 

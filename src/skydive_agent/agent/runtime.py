@@ -67,6 +67,7 @@ _HEARD_NOTE = (
     "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this "
     "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
 )
+_ADDED_NOTE = "The user has added this since. It is part of the request, and counts where it differs from what is above:"
 _NO_GUI_OUTPUT = (
     "or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` (or `label X Y "..."` when the text belongs at a place on the screen) + `done`, '
@@ -136,7 +137,10 @@ class SkyDiveRuntime:
         self.speaker = SpeakerVerifier(self.cfg.voice)
         # Not for API sessions, which are kept apart from the desktop's memory
         self._keeps_routes: bool = getattr(self.history, "include_legacy_sessions", False)  # and the saved notes
-        self.agents: AgentTeam | None = None  # Set by the app session; only its planner can hand out jobs
+        # Set by the app session, for whoever leads a task
+        self.agents: AgentTeam | None = None  # only its planner can hand out jobs
+        self.rules = ""  # what else its system prompt says
+        self.shares_screen: Callable[[], bool] = lambda: False  # whether other tasks move things on it at the same time
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
@@ -181,6 +185,7 @@ class SkyDiveRuntime:
         self._live_speech_event = asyncio.Event()
         # Said during the user's task and not read by it yet; None = no such task is running
         self._heard_speech: list[str] | None = None
+        self._added: list[str] = []  # by the user to the running task, and not read by it yet
 
     @property
     def session_id(self) -> str:
@@ -373,7 +378,7 @@ class SkyDiveRuntime:
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent))
-        return prompt + user_instructions(self.cfg.agent.common_instructions) + (saved_notes.prompt() if self._keeps_routes else "")
+        return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (saved_notes.prompt() if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
         """Keep Message 0 aligned with the active resolved device target, the user's instructions and the saved notes."""
@@ -661,6 +666,15 @@ class SkyDiveRuntime:
         self._live_stream_event.set()
         return True
 
+    def add(self, text: str) -> bool:
+        """Make `text` part of the user's running task, from its next step on. False = no such task runs."""
+        if self._heard_speech is None:
+            return False
+        self._added.append(text)
+        self._live_speech_event.set()
+        self._live_stream_event.set()
+        return True
+
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
         self._pending_partial_text = None
@@ -847,6 +861,7 @@ class SkyDiveRuntime:
         self._live_stream_frames.clear()
         self._live_stream_event.clear()
         self._heard_speech = []
+        self._added.clear()
         self._current_goal = goal
         self._state = "running"
         self.history.log_user_input(goal, source=source)
@@ -1237,9 +1252,14 @@ class SkyDiveRuntime:
                 if step > 1:
                     self._prune_images(_MAX_TASK_IMAGES)
                 self._live_speech_event.clear()
+                if self._added:
+                    request += f"\n{_ADDED_NOTE}\n" + "\n".join(self._added)
+                    self._added.clear()
+                    goal, settled = request, ""
                 if self._heard_speech:
                     heard = (heard + self._heard_speech)[-8:]
                     self._heard_speech.clear()
+                if heard:
                     goal = f"{request}\n{_HEARD_NOTE}\n" + "\n".join(f'- "{said}"' for said in heard)
 
                 # ============================================================
@@ -1683,7 +1703,7 @@ class SkyDiveRuntime:
                     # On a screen that was already moving (video), a change does not show that the click worked.
                     # One streamed frame may be the previous click's result, so moving means two or more.
                     screen_moving = len(self._live_stream_frames) >= 2
-                    if gui_verbs == {"click"} and not screen_moving and self._resolved_target() == "windows":
+                    if gui_verbs == {"click"} and not screen_moving and not self.shares_screen() and self._resolved_target() == "windows":
                         await self._wait_for_click_result()
                     else:
                         await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
@@ -1852,7 +1872,7 @@ class SkyDiveRuntime:
                         "actions": [r.to_dict() for r in step_results],
                         "reflection": None,
                     })
-                    if self._heard_speech and step < self.cfg.agent.max_steps_per_task:
+                    if (self._heard_speech or self._added) and step < self.cfg.agent.max_steps_per_task:
                         settled = settled or "completed"
                         pending_fast_frame = post_frame
                         pending_fast_summary = "; ".join(r.command.raw for r in step_results)
@@ -2129,9 +2149,10 @@ class SkyDiveRuntime:
                 talk_rounds = 0 if acted or tool_rounds else talk_rounds + 1
                 if decision.task_completed or not decision.should_continue or talk_rounds >= _MAX_TALK_ROUNDS:
                     final_status = "completed" if decision.task_completed else "paused"
-                    if self._heard_speech and step < self.cfg.agent.max_steps_per_task:
+                    if (self._heard_speech or self._added) and step < self.cfg.agent.max_steps_per_task:
+                        active_plan = ("the request as it was is done; now do what the user has added to it" if self._added else
+                                       "nothing is left to do for the request itself; emit `done` unless what was heard since asks you for more")
                         settled, final_status = final_status, "max_steps"
-                        active_plan = "nothing is left to do for the request itself; emit `done` unless what was heard since asks you for more"
                         continue
                     break
                 active_plan = decision.next_action_plan

@@ -172,7 +172,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     def agent_screen_changed() -> None:
         for session in sessions._app_sessions.values():
-            session.runtime.sync_target_prompt()  # helpers at work find out by themselves and say so in their report
+            session.crew.notes_changed()  # helpers at work find out by themselves and say so in their report
 
     agent_screen = AgentScreen(rt.cfg.server.port, agent_screen_changed)
     hidden_browser = HiddenBrowser()
@@ -211,6 +211,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "agent_mode": rt.cfg.agent.mode,
                 "common_instructions": rt.cfg.agent.common_instructions,
                 "own_screen": rt.cfg.agent.own_screen,
+                "max_tasks": rt.cfg.agent.max_tasks,
                 "max_agents": rt.cfg.agent.max_agents,
                 "modes": [m.name for m in rt.cfg.agent.modes],
                 "keep_requests": bool(rt.cfg.context.keep_requests),
@@ -327,6 +328,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.agent.mode = body["agent_mode"]
             if isinstance(body.get("common_instructions"), str):
                 r.cfg.agent.common_instructions = body["common_instructions"].strip()
+            if type(body.get("max_tasks")) is int:
+                r.cfg.agent.max_tasks = max(1, min(99, body["max_tasks"]))
             if type(body.get("max_agents")) is int:
                 r.cfg.agent.max_agents = max(0, min(99, body["max_agents"]))
             if isinstance(body.get("own_screen"), bool):

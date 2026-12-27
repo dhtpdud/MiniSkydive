@@ -13,6 +13,7 @@ import io
 import re
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from PIL import Image
 from ..actions.bash_tool import BashExecResult
 from ..agent_screen import AgentScreen, ScreenGone
 from ..agent_screen.browser import SIZE, BrowserError, HiddenBrowser, SiteRefused
-from ..config import ModeProfile
+from ..config import AppConfig, ModeProfile
 from ..context.history_store import HistoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .runtime import _OVERLAY_VERBS, SkyDiveRuntime
@@ -141,19 +142,26 @@ class _Hands:
         return ActionResult(command=cmd, ok=error is None, error=error, elapsed_ms=(time.perf_counter() - began) * 1000.0)
 
 
+def config_of(owner: SkyDiveRuntime, mode: ModeProfile | None) -> AppConfig:
+    """The settings for another agent beside `owner`: like it, or as `mode` says."""
+    cfg = copy.deepcopy(owner.cfg)  # its own, so that it ends the job with the models it began with
+    if mode is not None and (llm_cfg := cfg.agent.llm_of(mode)) is not None:
+        cfg.llm, cfg.agent.mode, cfg.agent.common_instructions = llm_cfg, mode.agent_mode, mode.common_instructions
+        cfg.agent.modes = [replace(m, chosen=m.name == mode.name) for m in cfg.agent.modes]
+    cfg.agent.auto_capture_screen = False
+    cfg.vad.backend = "energy"  # It hears nothing, so do not load the voice model
+    cfg.context.restore_recent_memory = False
+    return cfg
+
+
 class _Helper(SkyDiveRuntime):
     """The usual brain, but with its eyes and hands out of the user's sight."""
 
     def __init__(self, owner: SkyDiveRuntime, team: AgentTeam, name: str, mode: ModeProfile | None) -> None:
-        cfg = copy.deepcopy(owner.cfg)  # its own, so that it ends the job with the models it began with
-        if mode is not None and (llm_cfg := cfg.agent.llm_of(mode)) is not None:
-            cfg.llm, cfg.agent.mode, cfg.agent.common_instructions = llm_cfg, mode.agent_mode, mode.common_instructions
+        cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
-        cfg.agent.auto_capture_screen = False
         cfg.agent.max_steps_per_task = _MAX_STEPS
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
-        cfg.vad.backend = "energy"  # It hears nothing, so do not load the voice model
-        cfg.context.restore_recent_memory = False
         self._team = team
         # One level down, where the desktop's memory does not look for earlier sessions
         history = HistoryStore(Path(cfg.context.runs_dir) / "agents", session_id=name)
@@ -198,19 +206,39 @@ class _Helper(SkyDiveRuntime):
         return BashExecResult(**done["result"])
 
 
+class _Floor:
+    """What the helpers of all tasks share: the most that may work at once, and what the AI's own screen shows of them."""
+
+    def __init__(self) -> None:
+        self.teams: list[AgentTeam] = []
+        self.places = asyncio.Semaphore(1)
+        self.board: dict[str, str] = {}
+        self.made: dict[str, ModeProfile] = {}  # modes of the planners' own, for this session
+
+
 class AgentTeam:
-    """The helper agents of one app session. They work on after the task that called them, until told to stop."""
+    """The helper agents of one task's lead. They work on after the run that called them, until told to stop."""
 
     def __init__(
-        self, screen: AgentScreen, browser: HiddenBrowser, owner: SkyDiveRuntime, report: Callable[[str, str], Awaitable[None]]
+        self, screen: AgentScreen, browser: HiddenBrowser, owner: SkyDiveRuntime, report: Callable[[str, str], Awaitable[None]],
+        beside: AgentTeam | None = None,
     ) -> None:
+        """`beside`: the team of another task in the same app session."""
         self.screen, self.browser, self._owner, self._report = screen, browser, owner, report
         self._orders: dict[asyncio.Task[None], bool] = {}  # True = the helpers are done and the user is being told
         self._leaving: set[asyncio.Task[None]] = set()
-        self._places = asyncio.Semaphore(1)
-        self._board: dict[str, str] = {}
-        self._made: dict[str, ModeProfile] = {}  # modes of the planner's own, for this session
+        self._floor = beside._floor if beside is not None else _Floor()
+        self._floor.teams.append(self)
+        self._made = self._floor.made
         self._tried: list[str] = []  # those the user has not been told of yet
+
+    @property
+    def busy(self) -> bool:
+        """Whether there is work that has not been reported to the lead yet."""
+        return bool(self._orders)
+
+    def disband(self) -> None:
+        self._floor.teams.remove(self)
 
     @property
     def apps(self) -> bool:
@@ -235,15 +263,15 @@ class AgentTeam:
             return "All work in the background has been stopped." if working else "Nothing was being done in the background."
         made = [line for line in jobs if re.match(r"\+.*\|", line)]
         jobs = [job for job in jobs if job not in made]
-        if problem := next(filter(None, map(self._make_mode, made)), None) or ("" if jobs else "There is no job"):
+        if problem := next(filter(None, map(self.make_mode, made)), None) or ("" if jobs else "There is no job"):
             return f"Nothing was started. {problem}."
         at_once = max(1, self._owner.cfg.agent.max_agents)  # 0 = no sub-agents: the AI itself does one job after another
         most = max(_MAX_JOBS, at_once)
         left_out = jobs[most:]
         jobs = jobs[:most]
-        if all(self._orders.values()):  # none at work, so that a changed limit can apply
-            self._board.clear()
-            self._places = asyncio.Semaphore(at_once)
+        if all(done for team in self._floor.teams for done in team._orders.values()):  # none at work, so that a changed limit can apply
+            self._floor.board.clear()
+            self._floor.places = asyncio.Semaphore(at_once)
             self.screen.closed = False  # a no was for the request before
         task = asyncio.create_task(self._run(request, jobs), name=request)  # `take_back` goes by the name
         self._orders[task] = False
@@ -257,13 +285,13 @@ class AgentTeam:
         )
         if made:
             note += "\nThe agent you made can be used again for later jobs like these."
-        if self._owner.cfg.agent.modes and (unknown := [job[:80] for job in jobs if job.startswith("[") and self._mode_of(job)[0] is None]):
+        if self._owner.cfg.agent.modes and (unknown := [job[:80] for job in jobs if job.startswith("[") and self.mode_of(job)[0] is None]):
             note += "\nThere is no agent of that name, so one like you does this:\n" + "\n".join(f"- {job}" for job in unknown)
         if left_out:
             note += "\nNOT taken, since that is the most at once:\n" + "\n".join(f"- {job}" for job in left_out)
         return note
 
-    def _make_mode(self, line: str) -> str:
+    def make_mode(self, line: str) -> str:
         """Make a mode from the planner's `+ NAME | ACTING | PLANNING | FOR | INSTRUCTIONS`. Returns what is wrong with it."""
         parts = [part.strip(" `") for part in line[1:].split("|", 4)]
         name, acting, planning, use_for, extra = ("" if part == "-" else part for part in parts + [""] * (5 - len(parts)))
@@ -280,13 +308,16 @@ class AgentTeam:
             use_for, "\n".join(filter(None, (agent.common_instructions, extra))))
         return ""
 
-    def _mode_of(self, job: str) -> tuple[ModeProfile | None, str]:
+    def mode_of(self, job: str) -> tuple[ModeProfile | None, str]:
         """The mode a job's line begins with, and the rest of the line. None = that of the AI itself."""
         for mode in (*self._owner.cfg.agent.modes, *self._made.values()):
             for mark in (f"[{mode.name}]", f"[`{mode.name}`]"):
                 if job.startswith(mark) and (rest := job[len(mark):].strip()):
                     return mode, rest
         return None, job
+
+    def tried(self, mode: ModeProfile) -> None:
+        self._tried.append(mode.name)
 
     def tried_modes(self) -> list[ModeProfile]:
         """The planner's own modes that have done a job since the last time this was asked."""
@@ -327,13 +358,13 @@ class AgentTeam:
         self._mark(name, "\u00b7", job)
         outcome = "stopped"
         try:
-            async with self._places:
+            async with self._floor.places:
                 self._mark(name, "\u25b6", job)
                 helper: _Helper | None = None
                 try:
-                    mode, task = self._mode_of(job)
+                    mode, task = self.mode_of(job)
                     if mode is not None and self._made.get(mode.name) is mode:
-                        self._tried.append(mode.name)
+                        self.tried(mode)
                     helper = _Helper(self._owner, self, name, mode)
                     helper.on_event(listen)
                     async with asyncio.timeout(_JOB_S):
@@ -366,5 +397,5 @@ class AgentTeam:
                 await self.screen.call("leave", agent=name)
 
     def _mark(self, name: str, mark: str, job: str) -> None:
-        self._board[name] = f"{mark} {' '.join(job.split())[:100]}"
-        self.screen.show(sorted(self._board.values(), key=lambda line: line[0] != "\u25b6"))  # those at work first
+        self._floor.board[name] = f"{mark} {' '.join(job.split())[:100]}"
+        self.screen.show(sorted(self._floor.board.values(), key=lambda line: line[0] != "\u25b6"))  # those at work first

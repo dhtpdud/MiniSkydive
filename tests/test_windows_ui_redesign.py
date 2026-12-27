@@ -639,13 +639,13 @@ def test_modes_can_be_made_chosen_and_deleted_and_the_brain_gets_the_chosen_one(
         ("Normal", "normal", "물어봐."), ("Deep", "deep", "물어봐.")]
     assert client._mode()["id"] == "deep"
     payload = _save(client)
-    assert (payload["agent_mode"], payload["own_screen"], payload["max_agents"]) == ("deep", True, 3)
+    assert (payload["agent_mode"], payload["own_screen"], payload["max_agents"], payload["max_tasks"]) == ("deep", True, 3, 8)
 
     _use(client, client._add_mode(client._mode(), mode_name="Deep", agent_mode="normal", common_instructions=""))
-    for key, value in {"mode_name": "  게임   전용 ", "own_screen": "0", "max_agents": "", "common_instructions": "짧게."}.items():
+    for key, value in {"mode_name": "  게임   전용 ", "own_screen": "0", "max_agents": "", "max_tasks": "", "common_instructions": "짧게."}.items():
         client._form[key].set(value)
     payload = _save(client)
-    assert (payload["agent_mode"], payload["common_instructions"], payload["own_screen"], payload["max_agents"]) == ("normal", "짧게.", False, 0)
+    assert (payload["agent_mode"], payload["common_instructions"], payload["own_screen"], payload["max_agents"], payload["max_tasks"]) == ("normal", "짧게.", False, 0, 1)
     assert [m["mode_name"] for m in saved["modes"]] == ["Normal", "Deep", "게임 전용"]
     assert (saved["agent_mode"], saved["common_instructions"]) == ("normal", "짧게.")  # all that older versions read
 
@@ -719,6 +719,7 @@ def test_modes_travel_with_an_export_and_what_the_phone_app_wrote_becomes_one(mo
     old = _backup_client(monkeypatch, path, _two_profiles())
     _use(old, old._add_mode(old._mode(), mode_name="조사", agent_mode="normal", common_instructions="자세히."))
     old._form["max_agents"].set("7")
+    old._form["max_tasks"].set("4")
     old._edit_mode("normal")  # the file is about the one in use, not the one being edited
     old._export_settings()
     assert json.loads(path.read_text(encoding="utf-8"))["settings"]["common_instructions"] == "자세히."
@@ -726,7 +727,7 @@ def test_modes_travel_with_an_export_and_what_the_phone_app_wrote_becomes_one(mo
     new = _backup_client(monkeypatch, path, saved)
     new._import_settings()
     assert saved["modes"] == old._modes and new._mode()["mode_name"] == "조사"
-    assert new._post_config.call_args.args[0]["max_agents"] == 7
+    assert new._post_config.call_args.args[0]["max_agents"] == 7 and new._post_config.call_args.args[0]["max_tasks"] == 4
 
     data = json.loads(path.read_text(encoding="utf-8"))
     del data["modes"], data["settings"]["mode"]
@@ -1374,3 +1375,35 @@ def test_glass_text_shadow_is_local_and_does_not_wrap():
     assert alpha.getpixel((25, 17)) == 255
     assert alpha.getpixel((25, 32)) > alpha.getpixel((25, 9)) > 0
     assert alpha.getpixel((18, 17)) == 0
+
+
+def test_one_task_does_not_wipe_away_what_another_has_just_reported():
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._reply_win, client._task_replies = None, {}
+
+    def show(text):
+        shown = client._with_other_tasks(text)
+        client._reply_win = object()
+        return shown
+
+    assert not client._joins_card("Opening Word") and client._joins_card("[Trip] Ten days")
+    assert show("[Trip] Ten days") == "[Trip] Ten days" and client._joins_card("Opening Word")
+    assert show("[Gomoku] I won") == "[Gomoku] I won\n\n[Trip] Ten days"
+    assert show("[Gomoku] Another one?") == show("[Gomoku] Another one?") == "[Gomoku] Another one?\n\n[Trip] Ten days"
+    assert show("Word is open") == "Word is open\n\n[Gomoku] Another one?\n\n[Trip] Ten days"
+    client._reply_win = None  # closed by the user
+    assert show("Hello") == "Hello" and not client._joins_card("Hello")
+    assert show("[Gomoku] I won") == "[Gomoku] I won"
+
+
+def test_stop_in_the_task_list_ends_only_that_task_while_others_run():
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._post_net, client._on_stop_clicked = Mock(), Mock()
+    client.tasks_history = [{"task_id": "s_1/2", "state": "active"}, {"task_id": "s_1/1", "state": "active"}]
+    client._stop_task(client.tasks_history[0])
+    client._post_net.assert_called_once_with("json", {"type": "task.dismiss", "data": {"task_id": "2"}})
+    client.tasks_history[0]["state"] = "stopped"
+    client._stop_task(client.tasks_history[1])
+    client._on_stop_clicked.assert_called_once()
