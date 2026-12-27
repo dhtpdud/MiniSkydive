@@ -170,6 +170,7 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "calculator": "calc.exe",
     "calc": "calc.exe",
     "计算器": "calc.exe",
+    "계산기": "calc.exe",
     "paint": "mspaint.exe",
     "mspaint": "mspaint.exe",
     "画图": "mspaint.exe",
@@ -713,6 +714,23 @@ def check_windows_permissions() -> dict[str, Any]:
     except Exception as exc:
         info["win32_error"] = str(exc)
     return info
+
+
+def calculator_in_front() -> bool:
+    """Whether what is typed now goes to the Calculator of Windows."""
+    user32 = _get_uipi_dlls()[2]
+    front = user32.GetForegroundWindow() if user32 is not None and hasattr(user32, "GetForegroundWindow") else None
+    if not front:
+        return False
+    # A packaged app is in the frame of another process
+    user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.FindWindowExW.restype = ctypes.c_void_p
+    for hwnd in (front, user32.FindWindowExW(front, None, "Windows.UI.Core.CoreWindow", None)):
+        pid = ctypes.c_uint32(0)
+        if hwnd and user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+            if get_process_integrity_info(pid.value)[3].lower() in ("calculatorapp.exe", "calculator.exe", "win32calc.exe"):
+                return True
+    return False
 
 
 def recent_synthetic_esc(window_s: float = 0.20) -> bool:
@@ -1322,6 +1340,17 @@ class WindowsExecutor:
                 for vk in reversed(pressed):
                     self._send_inputs([self._vk_input(vk, up=True)])
             return
+
+    @staticmethod
+    def calculator_in_front() -> bool:
+        return calculator_in_front()
+
+    def type_in_calculator(self, text: str, *, clear: bool) -> None:
+        if not self.calculator_in_front():
+            raise RuntimeError("the calculator is no longer in front")
+        if clear:
+            self._exec_win32_sync(ActionCommand(verb="press", args={"keys": ["esc"]}, raw="press esc"), None)
+        self._exec_win32_sync(ActionCommand(verb="type", args={"text": text}, raw=f'type "{text}"'), None)
 
     async def _open_app(self, raw_name: str) -> None:
         cleaned = raw_name.strip().strip('"').strip("'")

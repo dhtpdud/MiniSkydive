@@ -45,6 +45,7 @@ from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+from .calculator import CalculatorDictation
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -61,6 +62,8 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
 _CONTINUE_S = 2.0
 # ... but no sentence takes longer than this: what still follows then is talk going on around the task
 _SENTENCE_S = 12.0
+# ... except a calculation: "더하기 3" after a long look at the next figure can mean nothing else
+_CALCULATION_S = 30.0
 # After the wake word on its own, the command is awaited this long
 _CALL_S = 5.0
 # shortcut: while asleep, only this much of an utterance is checked for the wake word before it ends, or a television
@@ -414,6 +417,8 @@ class _SkydiveWireExecutor:
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
+        if verb not in ("wait", "done"):
+            self._session._calculator.typed = ""  # this may change what the calculator holds
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)
@@ -715,6 +720,7 @@ class SkydiveAppSession:
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
         self._called_now: bool = False  # the utterance being spoken calls us so far; only its final text wakes us
         self._speech_started_at: float = 0.0
+        self._calculator = CalculatorDictation(self)
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
         self._awake: bool = not cfg.voice.wake_enabled
@@ -1253,10 +1259,13 @@ class SkydiveAppSession:
         """`text` after the voice command it continues, or just `text` if it stands on its own."""
         if (
             not self._voice_goal
-            or started_at - self._voice_ended_at > _CONTINUE_S
-            or started_at - self._voice_began_at > _SENTENCE_S
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
+        ):
+            return text
+        silence = started_at - self._voice_ended_at
+        if (silence > _CONTINUE_S or started_at - self._voice_began_at > _SENTENCE_S) and not (
+            silence <= _CALCULATION_S and self._calculator.goes_on(self._voice_goal, text)
         ):
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
@@ -1285,10 +1294,11 @@ class SkydiveAppSession:
             await self.runtime.agents.stop()
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
-        # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
+        # If an early-action preparatory step from THIS utterance is already acting, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
             self.runtime._state == "early_acting"
+            and self.runtime._early_on_screen
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
         ):
@@ -1345,6 +1355,23 @@ class SkydiveAppSession:
         await self.runtime.submit_text(goal, source=source, wait=False, continued=continues is not None)
         return tid
 
+    async def _dictate(self, text: str, *, started_at: float, continues: bool, ended: bool = False) -> bool:
+        """Type arithmetic into the calculator as it is dictated. True: nothing in `text` is left for the model."""
+        async def follow() -> bool:
+            try:
+                return await self._calculator.follow(text, started_at=started_at, continues=continues, ended=ended)
+            except Exception as exc:
+                print(f"[CALCULATOR] {exc}", flush=True)
+                return False
+
+        task = asyncio.create_task(follow())
+        self._early_dispatch_tasks.add(task)
+        task.add_done_callback(self._early_dispatch_tasks.discard)
+        done = await asyncio.shield(task)  # the end of the utterance cancels the partial, but must not cut off its keys
+        if done:
+            await self._settle_label()
+        return done
+
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
         if t is not None and not t.done():
@@ -1389,6 +1416,10 @@ class SkydiveAppSession:
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {len(partial)} characters", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
+                whole = partial if command is not None else self._with_previous(partial, self._speech_started_at)
+                if await self._dictate(whole, started_at=self._speech_started_at, continues=whole != partial):
+                    return
+
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
@@ -1412,7 +1443,6 @@ class SkydiveAppSession:
                         try:
                             if cancel_gen != self._speech_cancel_gen:
                                 return
-                            whole = p_text if command is not None else self._with_previous(p_text, self._speech_started_at)
                             res = await self.runtime.submit_partial_speech(
                                 whole, wait=False, allow_instant_match=whole == p_text
                             )
@@ -1501,6 +1531,9 @@ class SkydiveAppSession:
                         # Nothing continues "stop": what follows it is a new command
                         self._voice_goal = "" if _STOP_PHRASE_RE.fullmatch(goal) else goal
                         self._voice_ended_at = ended_at
+                        if live and await self._dictate(goal, started_at=started_at, continues=goal != transcript, ended=True):
+                            self._voice_began_at = started_at  # a calculation may take longer than a sentence
+                            return
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
                 else:
                     if transcript:
@@ -1980,7 +2013,8 @@ class SkydiveAppSession:
             print(f"[ASR] Background prewarm warning: {exc}", flush=True)
 
     def _on_global_esc(self, is_double: bool) -> None:
-        """Called on the asyncio loop when the user presses physical Esc on macOS."""
+        """Called on the asyncio loop when the user presses physical Esc."""
+        self._calculator.typed = ""  # in the calculator that clears everything
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
         if not busy and not is_double:
             return

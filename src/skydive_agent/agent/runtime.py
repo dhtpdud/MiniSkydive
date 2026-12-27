@@ -174,6 +174,7 @@ class SkyDiveRuntime:
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
+        self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
         self._live_stream_frames: list[ScreenFrame] = []
@@ -888,23 +889,7 @@ class SkyDiveRuntime:
             self._pending_partial_text = None
             if self._active_task is not None and not self._active_task.done() and self._state == "early_acting":
                 await self.stop_current(reason="superseded_by_instant_partial")
-            self.history.log_user_input(text, source="voice_partial")
-            await self._emit("action.emit", step=1, raw=instant_cmd.raw, verb=instant_cmd.verb, args=instant_cmd.args)
-            res = await self.executor.execute(instant_cmd, self._latest_frame)
-            await self._emit("action.result", step=1, **res.to_dict())
-            self.history.log_actions(1, instant_cmd.raw, [res])
-            evicted = self.memory.append_user(
-                f"[MODE: FAST_ACTION]\nTrigger: partial_speech (instant action)\n"
-                f"Partial user speech: {text}",
-                frame=None,
-                tag="fast_partial_instant",
-            )
-            if evicted:
-                st = self.memory.stats()
-                self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-            self.memory.append_assistant(instant_cmd.raw, tag="fast_partial_instant_reply")
-            self.last_action_finished_at = time.monotonic()
-            print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {instant_cmd.verb}", flush=True)
+            res = await self.act_instantly(text, instant_cmd)
             return {"status": "early_acted", "partial": text, "instant": True, "actions": [res.to_dict()]}
 
         # 2. If an earlier LLM partial is still in-flight, queue the newest partial so it fires right after
@@ -923,6 +908,7 @@ class SkyDiveRuntime:
         self._pending_partial_text = None
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
+        self._early_on_screen = False
         self.history.log_user_input(text, source="voice_partial")
         self._active_task = asyncio.create_task(
             self._run_goal(text, source="voice_partial", early_partial=True)
@@ -930,6 +916,32 @@ class SkyDiveRuntime:
         if wait:
             return await self._active_task
         return {"status": "early_started", "partial": text}
+
+    async def act_instantly(
+        self,
+        speech: str,
+        cmd: ActionCommand,
+        execute: Callable[[ActionCommand, ScreenFrame | None], Awaitable[ActionResult]] | None = None,
+    ) -> ActionResult:
+        """Do what half a sentence plainly asks for without the model, which finds it in its memory as its own action."""
+        self.history.log_user_input(speech, source="voice_partial")
+        await self._emit("action.emit", step=1, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+        res = await (execute or self.executor.execute)(cmd, self._latest_frame)
+        await self._emit("action.result", step=1, **res.to_dict())
+        self.history.log_actions(1, cmd.raw, [res])
+        evicted = self.memory.append_user(
+            f"[MODE: FAST_ACTION]\nTrigger: partial_speech (instant action)\n"
+            f"Partial user speech: {speech}",
+            frame=None,
+            tag="fast_partial_instant",
+        )
+        if evicted:
+            st = self.memory.stats()
+            self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+        self.memory.append_assistant(cmd.raw, tag="fast_partial_instant_reply")
+        self.last_action_finished_at = time.monotonic()
+        print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {cmd.verb}", flush=True)
+        return res
 
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
@@ -1507,6 +1519,7 @@ class SkyDiveRuntime:
                             continue
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
+                        self._early_on_screen = self._early_on_screen or early_partial
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
