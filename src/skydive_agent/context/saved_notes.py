@@ -7,6 +7,7 @@ When the memories are full, the model moves the facts that matter least to a thi
 That file may grow without limit, because the model only gets what it searches for there (`find_old`).
 The user may have a password remembered, so the files are protected like the API keys: encrypted on Windows, readable only
 by the user elsewhere.
+A fourth file has the names by which the user calls apps and sites, and what each opens (`quick_opens`).
 """
 from __future__ import annotations
 
@@ -20,12 +21,13 @@ from ..config import _default_user_data_dir
 from ..dpapi import seal, unseal
 from .task_routes import pick
 
-_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat"}  # O: older facts, still as `M3 text`
+_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat", "Q": "quick_opens.dat"}  # O: older facts, still as `M3 text`
 _MAX_CHARS = {"M": 500, "S": 2000, "O": 500}
 _MAX_NAME_CHARS = 80
 _MAX_BYTES = 16 * 1024  # of what every request carries: the memories and the names of the skills
 _FEW = 5  # so many skills are cheaper to show than to open
 _FOUND_BYTES = 4 * 1024  # of older facts for one search
+_MAX_OPENS = 200  # every request carries them all
 
 
 def _path(kind: str) -> Path:
@@ -161,6 +163,52 @@ def _pairs(text: str) -> set[str]:
     return {letters[i : i + 2] for i in range(max(1, len(letters) - 1))}
 
 
+def quick_opens() -> dict[str, str]:
+    """What each name opens on this PC, in the order they were saved: a program, a shortcut, `shell:AppsFolder\\...` or a web address."""
+    return _readable("Q")
+
+
+def _same(name: str) -> str:
+    return "".join(name.split()).casefold()
+
+
+def quick_open(name: str) -> str:
+    """What the user calls `name` is this. Empty = nothing is."""
+    return next((target for kept, target in quick_opens().items() if _same(kept) == _same(name)), "")
+
+
+def save_quick_opens(names: list[str], target: str) -> None:
+    """From now on each of `names` opens `target`, whatever it opened before. Raises like `save`."""
+    names = [" ".join(name.split()) for name in names]
+    if not all(re.search(r"\w", name) and len(name) <= 40 and '"' not in name for name in names) or not names:
+        raise ValueError("a name is the few words the user calls it by")
+    data = _read("Q")
+    same = {_same(name) for name in names}
+    data["notes"] = {kept: old for kept, old in data["notes"].items() if _same(kept) not in same} | dict.fromkeys(names, target)
+    if len(data["notes"]) > _MAX_OPENS:
+        raise ValueError(f"there are {_MAX_OPENS} names already: ask the user which to forget")
+    _write("Q", data)
+
+
+def forget_quick_open(name: str) -> str:
+    """Delete the name, and return it with what it opened. Raises like `save`."""
+    data = _read("Q")
+    if (kept := next((kept for kept in data["notes"] if _same(kept) == _same(name)), None)) is None:
+        raise ValueError(f'there is no "{name}"')
+    target = data["notes"].pop(kept)
+    _write("Q", data)
+    return f"{kept} → {shown_target(target)}"
+
+
+def shown_target(target: str) -> str:
+    """A target of `quick_opens` as the user and the model get to see it: "KakaoTalk" for its path."""
+    if "://" in target:
+        return target
+    if target.startswith("shell:"):  # shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App
+        return target.rpartition("\\")[2].partition("_")[0]
+    return re.sub(r"\.(?:exe|lnk)$", "", target.rpartition("\\")[2], flags=re.IGNORECASE)
+
+
 def _carried(notes: dict[str, dict[str, str]]) -> dict[str, str]:
     return notes["M"] | {key: _name(text) for key, text in notes["S"].items()}
 
@@ -202,12 +250,14 @@ def skills_for(request: str, max_bytes: int) -> dict[str, str]:
 HEADER = "\n\n## Saved notes\n"
 
 
-def prompt() -> str:
-    """The memories and the names of the skills, to go at the end of the system prompt."""
+def prompt(*, opens: bool = False) -> str:
+    """The memories, the names of the skills, and with `opens` those of the apps and sites, to go at the end of the system prompt."""
     notes = _carried({"M": _readable("M"), "S": skills()})
     moved = len(old())
-    return "" if not notes and not moved else (
-        HEADER +
+    names: dict[str, list[str]] = {}
+    for name, target in quick_opens().items() if opens else ():
+        names.setdefault(target, []).append(name)
+    said = "" if not notes and not moved else (
         "What the user asked you to remember, as `M<number> text`, and the skills they had you save, as `S<number> name`. "
         "Keep to the rules in them and use the facts when they help. When a request calls for a skill, even in other words, do its "
         "steps, adapted to the current screen. Never guess them from the name, the user's own way may differ: unless the "
@@ -222,3 +272,8 @@ def prompt() -> str:
            "If none fits, try once more with other words. `remember M3` and `forget M3` work for them too. "
            "`forget ALL_OLDER` deletes them all: only if the user wants everything forgotten." if moved else "")
     )
+    listed = "" if not names else (
+        "Quick opens, as `names -> what they open on this PC`:\n"
+        + "\n".join(f"- {', '.join(same)} -> {shown_target(target)}" for target, same in names.items())
+    )
+    return HEADER + "\n\n".join(filter(None, (said, listed))) if said or listed else ""

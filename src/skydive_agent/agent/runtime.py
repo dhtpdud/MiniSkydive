@@ -38,10 +38,11 @@ from ..actions.parser import (
     known_app,
     match_instant_clear,
     match_instant_partial_prep,
+    match_quick_open,
     parse_action_line,
     parse_agents_directive,
 )
-from ..actions.windows_executor import capture_windows_thumbnail
+from ..actions.windows_executor import capture_windows_thumbnail, quick_open_target
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..audio.wake import SpeakerVerifier
@@ -59,7 +60,7 @@ if TYPE_CHECKING:
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
-_NOTE_VERBS = frozenset({"remember", "forget", "move_old"})
+_NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
@@ -407,7 +408,8 @@ class SkyDiveRuntime:
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
             app_control=self.app_control and self.cfg.agent.allow_slow_bash)
-        return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (saved_notes.prompt() if self._keeps_routes else "")
+        return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (
+            saved_notes.prompt(opens=self._resolved_target() == "windows") if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
         """Keep Message 0 aligned with the active resolved device target, the user's instructions and the saved notes."""
@@ -798,7 +800,7 @@ class SkyDiveRuntime:
         learning.add_done_callback(self._route_tasks.discard)
 
     async def _change_notes(self, cmd: ActionCommand, step: int) -> ActionResult:
-        """Carry out `remember`, `forget` or `move_old`, and show the user what was really saved or deleted."""
+        """Carry out `remember`, `forget`, `move_old` or `quick_open`, and show the user what was really saved or deleted."""
         note_id = str(cmd.args.get("id", ""))
         try:
             if not self._keeps_routes:
@@ -807,6 +809,13 @@ class SkyDiveRuntime:
                 if (old := saved_notes.skills().get(note_id)) and not self.memory.mentions(old):
                     raise ValueError(f"`open_skill {note_id}` first, or its other steps are lost")
                 shown = "💾 " + saved_notes.save(str(cmd.args.get("text", "")), note_id)
+            elif cmd.verb == "quick_open":
+                if self._resolved_target() != "windows":
+                    raise ValueError("only for the apps of a Windows PC")
+                target = await asyncio.to_thread(quick_open_target, cmd.args, self._latest_frame, self.cfg.agent.coord_space)
+                saved_notes.save_quick_opens(cmd.args["names"], target)
+                shown = f"⚡ {', '.join(cmd.args['names'])} → {saved_notes.shown_target(target)}"
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # the model may have pointed at the wrong window
             elif cmd.verb == "move_old":
                 shown = ""  # nothing is lost, and there may be a password among them
                 saved_notes.move_old(cmd.args.get("ids", []))
@@ -815,6 +824,8 @@ class SkyDiveRuntime:
                 if note_id in task_routes.lines(self._resolved_target()):
                     raise ValueError(f"{note_id} could not be deleted")
                 shown = "🗑️ " + route
+            elif saved_notes.quick_open(note_id):
+                shown = "🗑️ " + saved_notes.forget_quick_open(note_id)
             else:
                 if (copy := saved_notes.copy_of(note_id)) and not self.memory.mentions(copy):
                     raise ValueError(f"not deleted yet, because this older fact may be a copy of it: {copy}. `forget` that one too if it is, and this one again")
@@ -1223,9 +1234,11 @@ class SkyDiveRuntime:
         continued: bool = False,
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
-        # Use the same clear grammar without needing a frame or model request.
-        instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
-        if not instant_clear and not self._server_len_checked:
+        # Use the same clear grammar without needing a frame or model request, and open what the user has named.
+        instant = None if proactive_watch or early_partial else (
+            match_instant_clear(goal)
+            or (match_quick_open(goal, target=self._resolved_target(), whole=True) if self._keeps_routes else None))
+        if not instant and not self._server_len_checked:
             self._server_len_checked = True
             if hasattr(self.llm, "detect_max_model_len"):
                 srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
@@ -1241,13 +1254,13 @@ class SkyDiveRuntime:
             self._tasks_processed += 1
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
-        keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant_clear)
+        keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant)
         if keeps_routes:
             self._show_routes(goal)
             self._show_skills(goal)
 
         # Capture/prepare initial screenshot for this turn
-        if instant_clear:
+        if instant:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
             compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
@@ -1387,7 +1400,7 @@ class SkyDiveRuntime:
                         return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
                     return "Coordinates: normalized 0..1000.\n"
 
-                if step == 1 and instant_clear:
+                if step == 1 and instant:
                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
                 elif step == 1 and early_partial:
                     attach_frame = initial_frame
@@ -1598,6 +1611,8 @@ class SkyDiveRuntime:
                             return
                         if self._cancel_event.is_set() or refused or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
                             continue  # what follows a look-up was chosen without seeing what it finds
+                        if step_results and step_results[-1].command.verb == "quick_open" and not step_results[-1].ok:
+                            continue  # or the `open_app` after it opens the wrong app once more
                         if cmd.verb == "background" and (ordered or not may_order):
                             refused = True  # so the `say` after it must not tell the user that it is being done
                             step_results.append(ActionResult(
@@ -1677,9 +1692,9 @@ class SkyDiveRuntime:
 
                 worker = asyncio.create_task(executor_worker())
                 try:
-                    if step == 1 and instant_clear:
-                        raw_chunks.append(instant_clear.raw)
-                        cmd_queue.put_nowait(instant_clear)
+                    if step == 1 and instant:
+                        raw_chunks.append(instant.raw)
+                        cmd_queue.put_nowait(instant)
                     else:
                         stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
                         async for delta in stream(action_messages):
@@ -1714,8 +1729,8 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
-                fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
-                ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
+                fast_usage = {} if instant and step == 1 else dict(self.llm.last_usage)
+                ttft_ms = 0.0 if instant and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 if refused:
@@ -1785,7 +1800,9 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                gui_verbs = {r.command.verb for r in step_results} - _NON_GUI_VERBS
+                # It was named by the user, and has opened: nothing is left to do or to check. If it has not, the model goes on
+                opened = step == 1 and instant is not None and instant.verb != "clear" and all(r.ok for r in step_results)
+                gui_verbs = set() if opened else {r.command.verb for r in step_results} - _NON_GUI_VERBS
                 had_gui_action = bool(gui_verbs)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
@@ -1926,7 +1943,7 @@ class SkyDiveRuntime:
                     and (fast_emitted_done or (not had_gui_action and had_overlay))
                 ):
                     needs_reflect = False
-                if settled and not fast_escalated:
+                if opened or settled and not fast_escalated:
                     needs_reflect = False
 
                 # Proactive screen-watch pure commentary/alert (`say` without GUI clicks/errors/escalate):
