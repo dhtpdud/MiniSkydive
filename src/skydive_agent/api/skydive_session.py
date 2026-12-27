@@ -26,7 +26,7 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from ..actions.esc_monitor import GlobalEscMonitor
+from ..actions.esc_monitor import GlobalEscMonitor, expect_client_esc
 from ..actions.executor import (
     ActionExecutor,
     MacOSExecutor,
@@ -542,8 +542,13 @@ class _SkydiveWireExecutor:
                     display=self._session.display_id,
                 )
 
+        sends_esc = verb in ("press", "hotkey") and not {"esc", "escape"}.isdisjoint(wire_line[6:].split("+"))
+        if sends_esc:
+            expect_client_esc(30.0)
         t_dispatch = time.perf_counter()
         reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
+        if sends_esc:
+            expect_client_esc(0.05)
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)

@@ -41,6 +41,7 @@ from skydive_agent.actions.windows_executor import (
     get_windows_primary_bounds,
     is_windows_admin_or_high_integrity,
     mark_overlay_window,
+    recent_synthetic_esc,
     relaunch_windows_as_admin,
     show_overlays_to_recorders,
 )
@@ -559,7 +560,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.entry.pack(side="left", fill="x", expand=True, padx=sp(6), pady=sp(10), ipady=sp(4))
         self.entry.insert(0, "")
         self.entry.bind("<Return>", self._on_submit_text)
-        self.entry.bind("<Escape>", lambda _e: self._on_stop_clicked())
+        self.entry.bind("<Escape>", self._on_escape)
 
     def _refresh_overlay_platform_mask(self) -> None:
         ov = getattr(self, "overlay_win", None)
@@ -626,6 +627,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self.entry.delete(0, "end")
         else:
             self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
+
+    def _on_escape(self, _event: Any = None) -> None:
+        if not recent_synthetic_esc():  # the model's own `press esc` lands here while the bar has the focus
+            self._on_stop_clicked()
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink(keep_pinned=True)

@@ -10,6 +10,7 @@ import io
 import json
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
+from unittest.mock import AsyncMock
 
 from PIL import Image
 from starlette.testclient import TestClient
@@ -33,7 +34,7 @@ from skydive_agent.actions.windows_executor import (
 )
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.api.server import create_app
-from skydive_agent.api.skydive_session import MEDIA_HEADER
+from skydive_agent.api.skydive_session import MEDIA_HEADER, SkydiveAppSession
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
@@ -808,6 +809,65 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
             mon.stop()
 
     asyncio.run(run_esc_test())
+
+
+def test_the_clients_esc_for_the_model_does_not_stop_the_task_but_the_users_does(tmp_path, monkeypatch):
+    """The client is another process: all the brain sees of its `press esc` is the key itself going down."""
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(esc_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    down_for = 0  # polls for which Esc still reads as down
+
+    def key_state(_vk: int) -> int:
+        nonlocal down_for
+        down_for -= 1
+        return 0x8000 if down_for >= 0 else 0
+
+    monkeypatch.setattr(fake.windll.user32, "GetAsyncKeyState", key_state, raising=False)
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    session = SkydiveAppSession(AsyncMock(), SkyDiveRuntime(cfg, llm=SimpleNamespace(), asr=MockASR()))
+    session.mode, session.latest_app_frame = "drive", ScreenFrame(jpeg_bytes=b"", width=320, height=180, seq=1)
+    session._asr_in_flight = 1  # busy, so a single Esc is a stop
+    stop = AsyncMock()
+    monkeypatch.setattr(session, "_handle_global_esc", stop)
+    monkeypatch.setattr(session, "emit", AsyncMock())
+
+    async def esc(polls: int) -> None:
+        nonlocal down_for
+        down_for = polls
+        while down_for >= 0:
+            await asyncio.sleep(0.005)
+
+    async def stops(line: str, polls: int) -> int:
+        """How often Esc, down for `polls` while the client carries out `line`, stops the task."""
+        async def client(_cmd_id: str, _item: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+            await asyncio.sleep(0.25)  # it may be slow to get to it
+            await esc(polls)
+            return {"ok": True}
+
+        monkeypatch.setattr(session, "request_cmd", client)
+        stop.reset_mock()
+        assert (await session._wire_executor.execute(parse_action_line(line), None)).ok
+        await asyncio.sleep(0.1)
+        return stop.await_count
+
+    async def run() -> None:
+        mon = GlobalEscMonitor(asyncio.get_running_loop(), session._on_global_esc)
+        assert mon.start() is True
+        try:
+            assert await stops("press esc", 1) == 0
+            assert await stops("hotkey ctrl+shift+escape", 1) == 0
+            assert await stops("press esc", 6) == 1  # no command holds it this long: the user's, at the same moment
+            assert await stops("press enter", 1) == 1
+            stop.reset_mock()
+            await esc(1)  # nothing under way
+            await asyncio.sleep(0.05)
+            assert stop.await_count == 1
+        finally:
+            mon.stop()
+
+    asyncio.run(run())
 
 
 def test_windows_scroll_direction_and_pixel_ticks(monkeypatch):
