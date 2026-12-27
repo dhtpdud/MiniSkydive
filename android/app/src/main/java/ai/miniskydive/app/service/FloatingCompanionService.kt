@@ -133,14 +133,19 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         promoteToForeground()
 
         installOverlayWindows()
+        MiniSkydiveAccessibilityService.connectedHook = {
+            // Its windows are gone each time that service ends, which a new system language also causes.
+            if (rootParams?.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) removeOverlayWindows()
+            installOverlayWindows()
+            brain.refreshState()
+        }
         if (isTv) MiniSkydiveAccessibilityService.backHeldHook = ::openForRemote
 
         MiniSkydiveAccessibilityService.overlayVisibilityHook = { visible ->
-            mainHandler.post {
-                val vis = if (visible) View.VISIBLE else View.INVISIBLE
-                rootContainer?.visibility = vis
-                inkView?.visibility = vis
-            }
+            // Not `visibility`: the system can take a third of a second to remove a window whose input field was just open.
+            val alpha = if (visible) 1f else 0f
+            rootContainer?.alpha = alpha
+            inkView?.alpha = alpha
         }
 
         if (hasMicPermission()) voiceController.prewarmAsync() // many TVs have no microphone, and little memory for the speech model
@@ -150,7 +155,6 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         settings = prefs.load() // the settings screen starts the service again after every change
-        installOverlayWindows() // the accessibility service may not have been there yet
         brain.refreshState()
         when (intent?.action) {
             ACTION_OPEN_INPUT -> openForRemote()
@@ -174,6 +178,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
         MiniSkydiveAccessibilityService.backHeldHook = null
+        MiniSkydiveAccessibilityService.connectedHook = null
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()
@@ -189,6 +194,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
         MiniSkydiveAccessibilityService.backHeldHook = null
+        MiniSkydiveAccessibilityService.connectedHook = null
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()

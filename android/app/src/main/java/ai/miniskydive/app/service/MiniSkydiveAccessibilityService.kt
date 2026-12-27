@@ -33,6 +33,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -52,6 +53,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
+        connectedHook?.invoke()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -97,9 +99,14 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        overlayVisibilityHook?.invoke(false)
-        delay(28L)
         val rawBitmap = try {
+            // Frames and not a fixed time, because a slow device needs longer until the capsule is off the screen.
+            withTimeoutOrNull(1000L) {
+                withContext(Dispatchers.Main) {
+                    overlayVisibilityHook?.invoke(false)
+                    repeat(HIDDEN_AFTER_FRAMES) { awaitFrame() }
+                }
+            }
             withTimeoutOrNull(2500L) {
                 val deferred = CompletableDeferred<Bitmap?>()
                 takeScreenshot(
@@ -127,7 +134,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 deferred.await()
             }
         } finally {
-            overlayVisibilityHook?.invoke(true)
+            mainHandler.post { overlayVisibilityHook?.invoke(true) }
         } ?: return null
 
         return withContext(Dispatchers.Default) {
@@ -423,14 +430,20 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         @Volatile
         var activeInstance: MiniSkydiveAccessibilityService? = null
 
+        /** Call it on the main thread. */
         @Volatile
         var overlayVisibilityHook: ((Boolean) -> Unit)? = null
+
+        /** The service is there, for the first time or again. */
+        @Volatile
+        var connectedHook: (() -> Unit)? = null
 
         /** For a TV: BACK is being held on the remote control. While this is null, that key is left alone. */
         @Volatile
         var backHeldHook: (() -> Unit)? = null
 
         private const val BACK_HELD_MS = 600L
+        private const val HIDDEN_AFTER_FRAMES = 3 // the app draws, then the screen follows
         private const val KEY_GAP_MS = 180L // for the focus to arrive
 
         private val APP_PACKAGES: Map<String, List<String>> = mapOf(

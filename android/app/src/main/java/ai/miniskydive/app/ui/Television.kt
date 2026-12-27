@@ -26,6 +26,6 @@ fun ViewGroup.addFocusRings() {
             setColor(Color.parseColor("#33FFFFFF"))
             setStroke((3f * density).toInt(), Color.WHITE)
         }
-        view.foreground = StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_focused), ring) }
+        view.foreground = StateListDrawable().apply { addState(intArrayOf(android.R.attr.state_focused, android.R.attr.state_window_focused), ring) }
     }
 }
