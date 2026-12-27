@@ -11,7 +11,7 @@ from PIL import Image
 from test_saved_notes import _runtime
 
 from skydive_agent.actions import windows_executor as win
-from skydive_agent.actions.parser import LineActionParser, match_instant_partial_prep, match_quick_open, parse_action_line
+from skydive_agent.actions.parser import LineActionParser, known_app, match_instant_partial_prep, match_quick_open, parse_action_line
 from skydive_agent.agent import runtime
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.context import saved_notes
@@ -196,6 +196,21 @@ def test_spoken_it_opens_once(tmp_path):
         await rt.aclose()
 
     asyncio.run(run())
+
+
+def test_the_ai_does_not_open_it_again_by_another_name(tmp_path):
+    saved_notes.save_quick_opens(["카톡", "카카오톡"], KAKAO)
+
+    async def run():
+        rt, _, _ = _runtime(tmp_path, 'open_app "카카오톡"\n', 'done "ok"\n')
+        rt.executor = _Executor()
+        await rt.submit_partial_speech("카톡 열고")
+        await rt.submit_text("카톡 열고 엄마한테 늦는다고 해줘", source="voice")
+        assert _gui(rt) == ['open_app "카톡"']
+        await rt.aclose()
+
+    asyncio.run(run())
+    assert known_app("카톡", target="windows") == known_app("KakaoTalk", target="windows") == "kakaotalk"
 
 
 def test_nothing_on_the_screen_or_in_half_a_sentence_saves_one(tmp_path, on_screen):

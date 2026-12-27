@@ -732,7 +732,11 @@ def _resolve_instant_target(target: str | None) -> str:
 
 def known_app(name: str, *, target: str | None = None) -> str:
     """One name for an app, whichever of its names in the tables `name` is: "계산기" and "Calculator" are the same."""
+    from ..context.saved_notes import quick_open, shown_target  # not above: `context` imports this module
+
     name = name.strip()
+    if _resolve_instant_target(target) == "windows" and (kept := quick_open(name)):
+        return shown_target(kept).lower()
     apps = _INSTANT_APPS_BY_TARGET[_resolve_instant_target(target)]
     return next((app for pat, app in apps if pat.fullmatch(name)), name).lower()
 
