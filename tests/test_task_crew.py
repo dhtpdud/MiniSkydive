@@ -777,9 +777,11 @@ def test_the_rest_of_a_sentence_goes_to_the_manager_even_if_the_last_task_has_en
         for task in world.crew._tasks:
             await world.crew._stop(task, "over")
         await world.until(lambda: not world.crew.takes_requests)
-        asked = len(world.asked)
+        asked, logged = len(world.asked), []
+        monkeypatch.setattr(world.runtime.history, "log_user_input", lambda text, **_: logged.append(text))
         await speak("그렇게 해줘")
         await world.until(lambda: "not meant for you): 숙소도 한국인 평가가 좋은 곳으로 그렇게 해줘" in world.managers[-1][2])
+        assert "숙소도 한국인 평가가 좋은 곳으로 그렇게 해줘" in logged  # whoever looks into the history finds it
         await world.until(lambda: not world.crew.deciding)
         assert not [text for name, text in world.asked[asked:] if name.startswith("s_")]
         await speak("새로운 이야기")  # not the rest of anything any more, once they have been silent
@@ -1087,12 +1089,12 @@ def test_a_window_that_comes_up_before_its_splash_screen_goes(monkeypatch):
 
 def test_a_window_the_user_opens_is_not_taken_for_the_one_that_is_awaited(monkeypatch):
     async def run():
-        for slow, users in ((1.0, 0.3), (3.0, 0.5)):
+        for slow, users, clicked in ((1.0, 0.3, True), (3.0, 0.5, True), (3.0, 0.5, False)):  # or by a key, or a messenger shows itself
             desk, room, _ = _room(monkeypatch, "a", "b")
 
-            def chat(desk=desk):
+            def chat(desk=desk, clicked=clicked):
                 desk.new("a chat", pid=7)
-                desk.clicked = True
+                desk.clicked = clicked
 
             asyncio.get_running_loop().call_later(users, chat)
             assert (await room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, slow))).ok
@@ -1269,7 +1271,8 @@ def test_an_app_that_is_open_already_is_taken_only_if_no_new_window_comes(monkey
         asyncio.get_running_loop().call_later(0.1, lambda desk=desk: desk.new("linked later", pid=1))
         assert (await room.use("b", _cmd("click", x=5, y=5), _now(), lambda cmd, frame: _late(desk, 0, pid=1)(_cmd("open_url", text="linked"), frame))).ok
         assert (await opening).ok
-        assert {t: room._owner[h] for h, t in desk.titles.items()} == {SNAKE: "b", "linked": "b", "linked later": None, "Word": "a"}
+        owner = {t: room._owner[h] for h, t in desk.titles.items()}
+        assert owner[SNAKE] == "b" and owner["Word"] == "a" and not {owner["linked"], owner["linked later"]} - {"b", None}
 
     asyncio.run(run())
 

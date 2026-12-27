@@ -201,11 +201,6 @@ class UsersRoom(Room):
 
     def _launch(self, agent: str, cmd: ActionCommand) -> None:
         self._launched = agent, time.monotonic(), cmd
-        self._forget_clicks()
-
-    def _forget_clicks(self) -> None:
-        self.desk.user_clicks()
-        self._clicked = False
 
     def _use(self, agent: str, cmd: ActionCommand) -> None:
         """This lead works alone. Should another task come, it is known where."""
@@ -237,7 +232,6 @@ class UsersRoom(Room):
         starter, at, cmd = self._launched
         now = time.monotonic()
         late = starter in self.leads and now - at < _OPEN_S
-        self._clicked |= late and self.desk.user_clicks()
         there = self.desk.windows()
         handles = {x.handle for x in there}
         front = self.desk.foreground()
@@ -270,13 +264,13 @@ class UsersRoom(Room):
                 self._owner[x.handle] = self._owner.get(x.parent)
             elif self._awaited and real:
                 # Unless somebody else has just opened it from a window of theirs
-                theirs = x.handle == front and agent in self._others(x) and not self._likely(x, self._awaited_by, True)
+                theirs = x.handle == front and agent in self._others(x) and not self._likely(x, self._awaited_by)
                 self._owner[x.handle] = agent if theirs else self._awaited
             elif any(self._owner.get(h) not in (None, agent) for h in alike):  # nobody takes it until it is clear whose it is
                 self._owner[x.handle] = None
                 self._users.add(x.handle)
             else:
-                likely = late and real and self._likely(x, cmd, self._clicked)
+                likely = late and real and self._likely(x, cmd)
                 self._owner[x.handle] = who = (agent or (starter if likely else None)) if x.handle == front else None
                 if likely and who == starter:
                     self._opened[x.handle] = self._program(x), now
@@ -342,11 +336,11 @@ class UsersRoom(Room):
         """Who else is at work in the program that this new window belongs to."""
         return {a for y in self.desk.windows() if y.pid == x.pid and (a := self._owner.get(y.handle)) not in (None, self._awaited)}  # type: ignore[misc]
 
-    def _likely(self, x: Any, cmd: ActionCommand, clicked: bool) -> bool:
-        """Whether this new window is what `cmd` has opened. `clicked`: somebody may have opened something else as well."""
-        if _page(cmd) and win.users_browser():
-            return self._is_browser(x)
-        return not clicked or self._is_named(x.handle, x.pid, cmd)
+    def _likely(self, x: Any, cmd: ActionCommand) -> bool:
+        """Whether this new window is what `cmd` has opened, and not what the user, another lead or a messenger shows meanwhile."""
+        if _page(cmd):
+            return self._is_browser(x) or not win.users_browser()
+        return self._is_named(x.handle, x.pid, cmd)
 
     def _is_named(self, handle: int, pid: int, cmd: ActionCommand) -> bool:
         """Whether this window is by its name the app that `cmd` opens. A web page may have the name of an app in its title."""
@@ -433,7 +427,8 @@ class UsersRoom(Room):
                         return await self._open_in_own(own, agent, cmd, frame, do), own
                     known, front = {x.handle: x.pid for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
                     self._awaited, self._awaited_by = agent, cmd
-                    self._forget_clicks()
+                    self.desk.user_clicks()  # those before this do not count
+                    self._clicked = False
                     done = await do(cmd, frame)
                     if not done.ok:
                         return done, 0
@@ -484,11 +479,10 @@ class UsersRoom(Room):
             self._clicked |= self.desk.user_clicks()
             new = {x.handle: x for x in await asyncio.to_thread(self._awaited_windows, agent, known)}
             came[:] = sorted([h for h in came if h in new] + [h for h in new if h not in came],
-                             key=lambda h: (not self._is_named(h, new[h].pid, cmd), not self._likely(new[h], cmd, self._clicked)))
-            sure = bool(came) and self._likely(new[came[0]], cmd, self._clicked or bool(self._others(new[came[0]])))
+                             key=lambda h: (not self._is_named(h, new[h].pid, cmd), not self._likely(new[h], cmd)))
             if came != last:
                 last, since = [*came], time.monotonic()
-            if came and time.monotonic() - since > (0.6 if sure else _DOUBT_S):
+            if came and time.monotonic() - since > (0.6 if self._likely(new[came[0]], cmd) else _DOUBT_S):
                 return came[0], None
             now = self.desk.foreground()
             if came or now not in known or now == front or self._clicked or time.monotonic() - began < (1.5 if held else 3):

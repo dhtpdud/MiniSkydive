@@ -1932,6 +1932,12 @@ def test_mixed_up_replies_cost_nothing_that_was_right_in_them(tmp_path):
         res, ran, replies, seen = _run_mixed_up(tmp_path / f"p{n}", [['click 1 2\nsay "It is on"\ndone "ok"']], [reply])
         assert res["status"] == "completed" and ran.count('say "It is on"') == 1 and len(seen) == 2
         assert json.loads(replies[-1])["task_completed"]
+    # What a planner has to say at the end is said in full
+    for n, reply in enumerate((json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": 'say "Hotels:\n- A\n- B"\nSay no more.'}),
+                               'say "Hotels:"\nsay "A and B"\ndone "ok"')):
+        res, ran, _, seen = _run_mixed_up(tmp_path / f"say{n}", [["click 1 2\n"]], [reply])
+        assert res["status"] == "completed" and len(seen) == 2
+        assert ran[1:] == (['say "Hotels:\\n- A\\n- B"'] if n == 0 else ['say "Hotels:"', 'say "A and B"'])
     res, ran, _, _ = _run_mixed_up(tmp_path / "again", [["click 1 2\n"], ["click 3 4\n"]], ["It needs a move.", "click 3 4", _OVER])
     assert res["status"] == "completed" and ran == ["click 1 2", "click 3 4"]
 

@@ -92,8 +92,7 @@ def _as_json(reply: str, prompt: str) -> str:
     if not lines:
         return reply
     new = [c.raw for c in lines if c.verb == "say" and c.raw not in prompt]
-    # Of a task that is over, only one sentence is said
-    over = {c.verb for c in lines} <= {"done", "say", "noop"} and len(new) < 2 and (lines[-1].verb == "done" or not new)
+    over = {c.verb for c in lines} <= {"done", "say", "noop"} and (lines[-1].verb == "done" or not new)
     return ReflectionDecision(
         task_completed=over, should_continue=not over, next_action_plan="\n".join(new if over else [c.raw for c in lines])).model_dump_json()
 

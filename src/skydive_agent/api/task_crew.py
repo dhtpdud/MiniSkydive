@@ -358,7 +358,7 @@ class TaskCrew:
     # The task manager and what it can do
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
-        if sure:
+        if sure or whole:  # they went on speaking, so it was more than a noise
             self.session.runtime.history.log_user_input(text, source="task manager")
             self._news.append(f'- The user said: "{text}"')
         if self.manager is not None:

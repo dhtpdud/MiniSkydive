@@ -2292,9 +2292,12 @@ class SkyDiveRuntime:
                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
                     # bubble directly to the user so the answer is never silently dropped!
                     plan_txt = (decision.next_action_plan or "").strip()
-                    if plan_txt:
-                        say_cmd = parse_action_line(plan_txt.splitlines()[0])
-                        if say_cmd is not None and say_cmd.verb in ("say", "label") and say_cmd.args.get("text"):
+                    if plan_txt and parse_action_line(plan_txt.partition("\n")[0]) is not None:
+                        parser = LineActionParser()
+                        for n, say_cmd in enumerate([*parser.feed(plan_txt), *parser.flush()]):
+                            # After the first line, prose like "Say no more" is not meant to be said
+                            if say_cmd.verb not in ("say", "label") or not say_cmd.args.get("text") or n and '"' not in say_cmd.raw:
+                                break
                             if say_cmd.verb == "say":
                                 await self._emit("assistant.reply", step=step, text=str(say_cmd.args["text"]))
                             await self._emit("action.emit", step=step, raw=say_cmd.raw, verb=say_cmd.verb, args=say_cmd.args)
