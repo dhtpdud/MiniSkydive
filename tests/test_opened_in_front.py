@@ -7,12 +7,14 @@ import time
 
 import pytest
 from test_agent_team import _cmd
+from test_calculator import _Calculator, _dictating
 from test_task_crew import _browser_is, _now, _room, _type, _Users
 from test_wake_word import _session
 
 from skydive_agent.agent_screen.shared import _OPEN_S, Alone
 from skydive_agent.types import ActionResult
 
+only_windows = pytest.mark.skipif(sys.platform != "win32", reason="only what is opened on Windows stays behind")
 PROGRAMS = {1: "browser.exe", 5: "applicationframehost.exe", 9: "winword.exe"}
 
 
@@ -61,8 +63,11 @@ class _Behind(_Users):
 def test_what_is_opened_comes_to_the_front(name, title, pid, seconds):
     async def run():
         desk = _Behind()
+        alone = Alone(desk)
         began = time.monotonic()
-        assert (await Alone(desk).open(_cmd("open_app", text=name), desk.opens(title, pid, seconds))).ok
+        assert (await alone.open(_cmd("open_app", text=name), desk.opens(title, pid, seconds))).ok
+        assert time.monotonic() - began < 2.3  # a slow program does not hold up everything
+        await alone.before_typing(began)  # only the keys wait for it
         assert desk.shown == title and time.monotonic() - began < seconds + (2.5 if name == "워드" else 1.0)
 
     asyncio.run(run())
@@ -94,6 +99,21 @@ def test_a_step_that_is_stopped_midway_still_brings_up_what_it_has_opened():
         assert desk.foreground() == desk.users
         await alone.before_typing(0.0)  # the next step waits for it
         assert desk.shown == "계산기"
+
+    asyncio.run(run())
+
+
+def test_nothing_comes_up_after_the_user_has_stopped_it():
+    async def run():
+        desk = _Behind()
+        alone = Alone(desk)
+        opening = asyncio.create_task(alone.open(_cmd("open_app", text="계산기"), desk.opens("계산기", 5, 0.4)))
+        await asyncio.sleep(0.1)
+        alone.give_up()
+        await asyncio.gather(opening, return_exceptions=True)
+        await asyncio.sleep(0.6)
+        await alone.before_typing(0.0)
+        assert desk.rect("계산기") and desk.foreground() == desk.users
 
     asyncio.run(run())
 
@@ -193,7 +213,7 @@ def test_a_second_app_of_a_task_comes_out_from_behind_its_first(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="only what is opened on Windows stays behind")
+@only_windows
 def test_the_first_thing_opened_after_the_start(tmp_path, monkeypatch):
     """No task has begun yet, so nobody keeps track of the windows."""
     async def run():
@@ -213,13 +233,68 @@ def test_the_first_thing_opened_after_the_start(tmp_path, monkeypatch):
                 return ActionResult(cmd)
 
         hands._local_executor = Local
-        assert (await hands.execute(_cmd("open_app", text="Calculator"), None)).ok
         session.runtime.goal_at = time.monotonic()
+        assert (await hands.execute(_cmd("open_app", text="Calculator"), None)).ok
         assert (await hands.execute(_cmd("type", text="1+2="), None)).ok
         desk.front(desk.users)
         desk.stuck = True
         refused = await hands.execute(_cmd("type", text="3+4="), None)
         assert not refused.ok and "nothing was typed" in refused.error
         assert typed == [("계산기", "1+2=")]
+
+    asyncio.run(run())
+
+
+class _DeskCalculator(_Calculator):
+    """The calculator on the desk above: it takes keys only while it is in front."""
+
+    def __init__(self, desk):
+        super().__init__()
+        self.desk, self.elsewhere = desk, []
+
+    def calculator_in_front(self):
+        return self.desk.shown == "계산기"
+
+    async def execute(self, cmd, _frame):
+        if cmd.verb == "open_app":
+            self.opened += 1
+            return await self.desk.opens("계산기", 5, 0.5)(cmd, None)
+        self.elsewhere.append(self.desk.shown)
+        return ActionResult(cmd)
+
+
+def _on_the_desk(tmp_path, monkeypatch):
+    desk = _Behind()
+    monkeypatch.setattr("skydive_agent.api.skydive_session.Alone", Alone)
+    monkeypatch.setattr("skydive_agent.api.skydive_session.UsersDesk", lambda: desk)
+    calc = _DeskCalculator(desk)
+    return desk, calc, *_dictating(tmp_path, calc)
+
+
+@only_windows
+def test_the_sum_of_the_user_reaches_the_calculator(tmp_path, monkeypatch):
+    """As it was heard on 2026-12-27, when the calculator stayed behind and showed 0."""
+    async def run():
+        _, calc, _, started, _, say = _on_the_desk(tmp_path, monkeypatch)
+        for heard in ("계상기 열고.", "1 더하기 1932 빼기.", "52 곱하기.", "아 아니, 아니 나누기 플러스 8941는?"):
+            await say(heard)
+        assert calc.opened == 1 and calc.total == 10822
+        assert len(started) == 1  # only to read out the result
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_what_was_opened_while_the_user_spoke_gets_the_keys(tmp_path, monkeypatch):
+    async def run():
+        desk, calc, session, _, _, say = _on_the_desk(tmp_path, monkeypatch)
+        hands = session._wire_executor
+        await say("계산기 열고 회의는 세 시라고 적어줘.")
+        assert session.runtime.goal_at == session._speech_started_at <= hands._alone._at  # however long they went on after that
+        desk.front(desk.users)
+        desk.stuck = True
+        assert not (await hands.execute(_cmd("type", text="회의는 세 시"), None)).ok and calc.elsewhere == []
+        await session._handle_global_esc(False)  # what was stopped has no say in what comes next
+        assert (await hands.execute(_cmd("type", text="안녕"), None)).ok and calc.elsewhere == ["the user's letter"]
 
     asyncio.run(run())

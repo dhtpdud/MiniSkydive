@@ -165,14 +165,22 @@ class Alone:
         await self._arrived()  # or that would pass for what is opened now
         self._at = time.monotonic()
         self._coming = asyncio.ensure_future(self._open(cmd, do))
-        return await asyncio.shield(self._coming)  # a step that is stopped midway has opened it all the same
+        # It goes on after that, and also if this step is stopped midway: it has been opened all the same
+        done, _ = await asyncio.wait([self._coming], timeout=_HELD_S)
+        return self._coming.result() if done else ActionResult(command=cmd)
 
     def leave(self) -> None:
         self._window = 0
 
+    def give_up(self) -> None:
+        """The user has stopped the task, so nothing of it may come up any more."""
+        self.leave()
+        if self._coming is not None:
+            self._coming.cancel()
+
     async def before_typing(self, since: float) -> None:
         """Have the keys go to it, and to nothing that was there before it. RuntimeError: they would not.
-        `since`: what was opened earlier was for another request, and this one may be about the window the user is in."""
+        `since`: when the user began to ask. What was opened before was for something else, and this may be about the window they are in."""
         if self._at < since:
             return
         await self._arrived()
@@ -180,7 +188,7 @@ class Alone:
             return
         there = {x.handle for x in await asyncio.to_thread(self.desk.windows)}
         if self._window in there and self.desk.foreground() not in there - self._before:  # a dialog of its own may be in front
-            await self._bring_up()
+            await asyncio.to_thread(self.desk.front, self._window)
 
     async def _arrived(self) -> None:
         if self._coming is not None:
@@ -194,7 +202,7 @@ class Alone:
         if done.ok and (window := await self._arrival(cmd, front)):
             self._window = window
             try:
-                await self._bring_up()
+                await asyncio.to_thread(self.desk.front, window)
             except RuntimeError as exc:
                 return ActionResult(command=cmd, ok=False, error=f"it is open, but {exc}: click its button in the taskbar")
         return done
@@ -217,12 +225,6 @@ class Alone:
                 return new[0] if new else now
             await asyncio.sleep(0.05)
         return 0
-
-    async def _bring_up(self) -> None:
-        until = time.monotonic() + _OPEN_S
-        while self.desk.user_is_typing() and time.monotonic() < until:
-            await asyncio.sleep(0.3)
-        await asyncio.to_thread(self.desk.front, self._window)
 
 
 class UsersRoom(Room):

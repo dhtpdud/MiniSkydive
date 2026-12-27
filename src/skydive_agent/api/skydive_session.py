@@ -41,7 +41,7 @@ from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_restin
 from ..actions.rhythm import MAX_PLAY_S
 from ..agent.manager import TaskManager
 from ..agent.prompts import TASKS_PROMPT
-from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OPENING_S, _OVERLAY_VERBS, SkyDiveRuntime
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
@@ -418,6 +418,10 @@ class _SkydiveWireExecutor:
         elif task := self._session.crew.task_of(self._lead):
             self._session.append_task_note(text, task.id)
 
+    def give_up(self) -> None:
+        if self._alone is not None:
+            self._alone.give_up()
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         crew = self._session.crew
         if crew.room is None or self._session._resolved_target() != "windows" or cmd.verb.lower() in _NON_GUI_VERBS:
@@ -471,7 +475,7 @@ class _SkydiveWireExecutor:
             if self._alone is not None:
                 if verb in ("type", "press", "hotkey", "rhythm") and not self._session.crew.shares():
                     try:
-                        await self._alone.before_typing(self._runtime.goal_at - _OPENING_S)  # it may have been opened mid-speech
+                        await self._alone.before_typing(self._runtime.goal_at)
                     except RuntimeError as exc:
                         return ActionResult(command=cmd, ok=False, error=f"nothing was typed: {exc}")
                 if verb != "type":  # it may go to another window
@@ -1445,6 +1449,7 @@ class SkydiveAppSession:
         if not goal:
             return None
         if _STOP_PHRASE_RE.fullmatch(goal):
+            self._wire_executor.give_up()
             await self.crew.stop("user_stop")
             if self.runtime.agents is not None:
                 await self.runtime.agents.stop()
@@ -1723,6 +1728,8 @@ class SkydiveAppSession:
                             if goal != self._voice_goal:
                                 return  # stopped or continued meanwhile
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
+                        if live:
+                            self.runtime.goal_at = self._voice_began_at  # what was opened while they spoke is for this
                 else:
                     if transcript:
                         print("[ASR] Ignored filler noise", flush=True)

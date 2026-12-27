@@ -38,6 +38,8 @@ class _Straight:
     def leave(self):
         pass
 
+    give_up = leave
+
 
 @pytest.fixture(autouse=True)
 def nothing_real(request, monkeypatch):
