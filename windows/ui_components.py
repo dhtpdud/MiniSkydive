@@ -123,6 +123,12 @@ def talks(mode, profiles):
     return any(p["id"] == mode["fast_profile"] and p["dialect"] in REALTIME for p in profiles)
 
 
+def able_modes(modes, profiles):
+    """The modes a sub-agent or the task manager can work in: a realtime AI, or one without an address or model, cannot be called."""
+    ids = {p["id"] for p in profiles if p["model"] and acting_llm(p, {})}
+    return [m for m in modes if {m["fast_profile"], m["planner_profile"] or m["fast_profile"]} <= ids]
+
+
 def brain_modes(saved):
     """The chosen mode as the brain takes it, and every other one with its AIs: a sub-agent may work in any of them.
 
@@ -131,16 +137,16 @@ def brain_modes(saved):
     keys, profiles, modes = saved.get("api_keys") or {}, saved["profiles"], saved["modes"]
     acting = next((p for p in profiles if p["id"] == saved.get("fast_profile")), None)
     ais = [p for p in profiles if p["model"] and acting_llm(p, keys)]
-    ids, chosen = {p["id"] for p in ais}, saved.get("mode") or saved.get("agent_mode", "normal")
+    chosen, manager = saved.get("mode") or saved.get("agent_mode", "normal"), saved.get("task_manager")
     return {
         "agent_mode": saved.get("agent_mode", "normal"),
         "fast_llm": None if saved.get("agent_mode") == "deep" else acting_llm(acting, keys),  # solo: one model alone
         **({"own_screen": saved["own_screen"] == "1", "max_agents": int(saved["max_agents"])} if "max_agents" in saved else {}),
         **({"max_tasks": int(saved["max_tasks"])} if "max_tasks" in saved else {}),
         "profiles": [{"id": p["id"], "name": p["name"], **profile_llm(p, keys)} for p in ais],
-        "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen,
+        "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen, "manages": m["id"] == manager,
                    **{k: m[k] for k in ("agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")}}
-                  for m in modes if {m["fast_profile"], m["planner_profile"] or m["fast_profile"]} <= ids],
+                  for m in able_modes(modes, profiles)],
     }
 
 
@@ -168,7 +174,7 @@ _FILE_FORM = {
     "mode": r"\w*",
     # Of the chosen mode. The phone app and older versions know only these.
     "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*", "common_instructions": ".*",
-    "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}",
+    "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}", "task_manager": r"\w*",
     "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
     "device_target": r"\w+", "wake_enabled": "[01]", "wake_words": ".*", "wake_idle": r"\d{1,4}(\.\d+)?",
     "wake_standby": "[01]",
@@ -1357,7 +1363,7 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "max_tasks": "8", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "max_tasks": "1", "task_manager": "", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "echo_outputs": self.echo_outputs, "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
@@ -1441,7 +1447,7 @@ class RichWindowsUIMixin:
         threading.Thread(target=run, daemon=True).start()
 
     def _settle_modes(self):
-        """No mode may name an AI that is gone."""
+        """No mode may name an AI that is gone, and no setting a mode that is."""
         ids = [p["id"] for p in self._profiles]
         for m in (*self._modes, *self._made_modes):
             if m["fast_profile"] not in ids:
@@ -1449,6 +1455,8 @@ class RichWindowsUIMixin:
             if m["planner_profile"] not in ids:
                 m["planner_profile"] = ""  # the same as the acting one
         self._form["mode"].set(self._mode()["id"])
+        if self._form["task_manager"].get() not in [m["id"] for m in self._modes]:
+            self._form["task_manager"].set("")
         self._load_mode()
 
     def _settle_roles(self):
@@ -1590,7 +1598,7 @@ class RichWindowsUIMixin:
         if self._open_mode == mode["id"]:
             self._open_mode = ""
         self._modes.remove(mode)
-        self._form["mode"].set(self._mode()["id"])
+        self._settle_modes()
 
     def _live(self, mode):
         """The mode as typed so far, if it is the one being edited."""
@@ -1734,6 +1742,8 @@ class RichWindowsUIMixin:
                   if not k.startswith("wake_") and k not in (*_PROFILE, "token", *_MODE) and (k != "asr_api_key" or v.get().strip())}
         record["max_agents"] = record["max_agents"] or "0"
         record["max_tasks"] = str(int(record["max_tasks"] or 0) or 1)
+        for k in ("max_agents", "max_tasks"):
+            f[k].set(record[k])
         record.update(self._used())
         if not quick:
             words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
@@ -2258,8 +2268,10 @@ class RichWindowsUIMixin:
         sp, t = self._sp, self._t
 
         def change(action, *args, **values):
+            manager = self._form["task_manager"].get()
             self._edit_mode(action(*args, **values) or self._open_mode)
-            self._notice, self._show_open = "unsaved", "mode_name"
+            gone = manager != self._form["task_manager"].get() and self._several_tasks()
+            self._notice, self._show_open = "manager_deleted" if gone else "unsaved", "mode_name"
             self._refresh_form()
 
         def fold(ident):
@@ -2307,29 +2319,60 @@ class RichWindowsUIMixin:
 
     def _own_screen_fields(self, group, pick, describe):
         """Only the mode in use hands out jobs, so these are not part of a mode."""
-        sp, t, var, allowed = self._sp, self._t, self._form["max_agents"], self._form["own_screen"].get()
+        allowed = self._form["own_screen"].get()
         for key in ("max_tasks", "max_agents"):
             entry = self._entry(self._row(group, "lbl_" + key, 41), key, width=63)
             entry.configure(validate="key", validatecommand=(self.root.register(
                 lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
             describe(group, "desc_" + key)
-        holder = self._frame(group)
-        holder.pack(fill="x")
-        warning = self._label(holder, t("warn_max_agents"), 12, color="amber", wraplength=sp(420), justify="left")
-
-        def warn(*_):
-            if int(var.get() or 0) >= _MANY_AGENTS:
-                warning.pack(anchor="w", pady=(0, sp(7)))
-            else:
-                warning.pack_forget()
-                holder.configure(height=1)  # an emptied frame keeps its size
-
-        warn()
-        trace = var.trace_add("write", warn)
-        entry.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
-        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
+            if key == "max_tasks":
+                self._manager_fields(self._part_while(group, key, self._several_tasks), pick, describe)
+        self._warning(self._part_while(group, "max_agents", lambda: int(self._form["max_agents"].get() or 0) >= _MANY_AGENTS),
+                      "warn_max_agents")
+        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", self._t("opt_allow")), ("0", self._t("opt_deny"))],
                         allowed, pick("own_screen"))
         describe(group, "desc_own_screen")
+
+    def _part_while(self, group, key, wanted):
+        """A part of the form that is there only while `wanted()`, also while the user is still typing into the field `key`."""
+        var, holder = self._form[key], self._frame(group)
+        holder.pack(fill="x")
+        part = self._frame(holder)
+
+        def show(*_):
+            if wanted():
+                part.pack(fill="x")
+            else:
+                part.pack_forget()
+                holder.configure(height=1)  # an emptied frame keeps its size
+
+        show()
+        trace = var.trace_add("write", show)
+        holder.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
+        return part
+
+    def _warning(self, parent, key):
+        self._label(parent, self._t(key), 12, color="amber", wraplength=self._sp(420), justify="left").pack(
+            anchor="w", pady=(0, self._sp(7)))
+
+    def _several_tasks(self):
+        return int(self._form["max_tasks"].get() or 0) > 1
+
+    def _manager_able(self):
+        """Whether the mode chosen as task manager can be that, as typed so far. If not, the brain never hears of it."""
+        profiles = [self._edited() if p["id"] == self._open else p for p in self._profiles]
+        return all(able_modes([self._live(m)], profiles) for m in self._modes if m["id"] == self._form["task_manager"].get())
+
+    def _manager_fields(self, group, pick, describe):
+        """Who hears and hands out the user's requests while tasks run."""
+        ids = ["", *(m["id"] for m in self._modes)]
+        self._frame(group).pack()  # so that the row draws a line above itself
+        self._names_combo(self._row(group, "lbl_task_manager", 41), "mode_name",
+                          lambda: [(self._t("opt_manager_auto"), False), *((m["mode_name"], m["id"] == self._open_mode) for m in self._modes)],
+                          lambda: ids.index(self._form["task_manager"].get()), lambda i: pick("task_manager")(ids[i]))
+        describe(group, "desc_task_manager")
+        if not self._manager_able():
+            self._warning(group, "warn_task_manager")
 
     def _names_combo(self, row, typed, options, chosen, on_pick):
         """A drop-down of names. `options()`: (name, whether it is being changed in the field `typed` right now)."""
@@ -2608,7 +2651,7 @@ class RichWindowsUIMixin:
         if tab == "api":
             # The fields follow their variables by themselves, apart from the hint in a blank one and the text boxes.
             return ([f[k].get() for k in ("url", "dialect", "effort", "web_search", "asr_mode", "wake_enabled", "wake_idle",
-                                          "wake_standby", "mode", "own_screen", "echo_outputs",
+                                          "wake_standby", "mode", "own_screen", "task_manager", "echo_outputs",
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
                     self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode],

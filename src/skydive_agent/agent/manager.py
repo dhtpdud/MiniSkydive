@@ -91,8 +91,10 @@ class Crew(Protocol):
 
 
 async def choose_manager(owner: SkyDiveRuntime) -> ModeProfile | None:
-    """The default agent's choice among the user's agents. None = one like itself."""
+    """The one the user has set, else the default agent's choice among their agents. None = one like itself."""
     agent = owner.cfg.agent
+    if mine := next((m for m in agent.modes if m.manages and agent.llm_of(m) is not None), None):
+        return None if mine.chosen else mine
     others = {m.name: m for m in agent.modes if not m.chosen and agent.llm_of(m) is not None}
     if not others:
         return None

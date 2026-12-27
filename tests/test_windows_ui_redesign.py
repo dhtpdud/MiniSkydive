@@ -680,13 +680,14 @@ def test_modes_can_be_made_chosen_and_deleted_and_the_brain_gets_the_chosen_one(
         ("Normal", "normal", "물어봐."), ("Deep", "deep", "물어봐.")]
     assert client._mode()["id"] == "deep"
     payload = _save(client)
-    assert (payload["agent_mode"], payload["own_screen"], payload["max_agents"], payload["max_tasks"]) == ("deep", True, 3, 8)
+    assert (payload["agent_mode"], payload["own_screen"], payload["max_agents"], payload["max_tasks"]) == ("deep", True, 3, 1)
 
     _use(client, client._add_mode(client._mode(), mode_name="Deep", agent_mode="normal", common_instructions=""))
     for key, value in {"mode_name": "  게임   전용 ", "own_screen": "0", "max_agents": "", "max_tasks": "", "common_instructions": "짧게."}.items():
         client._form[key].set(value)
     payload = _save(client)
     assert (payload["agent_mode"], payload["common_instructions"], payload["own_screen"], payload["max_agents"], payload["max_tasks"]) == ("normal", "짧게.", False, 0, 1)
+    assert (client._form["max_agents"].get(), client._form["max_tasks"].get()) == ("0", "1")  # the form shows what was saved
     assert [m["mode_name"] for m in saved["modes"]] == ["Normal", "Deep", "게임 전용"]
     assert (saved["agent_mode"], saved["common_instructions"]) == ("normal", "짧게.")  # all that older versions read
 
@@ -703,6 +704,35 @@ def test_modes_can_be_made_chosen_and_deleted_and_the_brain_gets_the_chosen_one(
     payload = _save(client)
     assert payload["agent_mode"] == "deep" and payload["common_instructions"] == "물어봐." and len(saved["modes"]) == 3
     assert [m["common_instructions"] for m in payload["modes"]] == ["물어봐.", "물어봐.", "짧게."]  # one or two models alike
+
+
+def test_the_user_chooses_the_task_manager():
+    def manager(payload):
+        return [m["name"] for m in payload["modes"] if m["manages"]]
+
+    saved = _two_profiles()
+    client = _form_client(saved, max_tasks="2")
+    assert manager(_save(client)) == [] and saved["task_manager"] == ""  # automatic
+    ident = client._add_mode(client._mode(), mode_name="관리자")
+    client._form["task_manager"].set(ident)
+    assert manager(_save(client)) == ["관리자"] and client._manager_able()
+
+    client = _form_client(saved)  # reopened, and renamed
+    client._edit_mode(ident)
+    client._form["mode_name"].set("반장")
+    assert manager(_save(client)) == ["반장"] and client._form["task_manager"].get() == ident
+
+    blank = client._add_profile("openai", "", "x")
+    live = client._add_profile("gemini_live", "wss://generativelanguage.googleapis.com/ws", "m")
+    for unable in (blank, live):  # the brain does not hear of it and chooses, and the settings say so
+        client._form["fast_profile"].set(unable)
+        assert not client._manager_able()
+        assert manager(_save(client)) == [] and saved["task_manager"] == ident
+
+    client._delete_mode(next(m for m in client._modes if m["id"] == ident))
+    assert client._form["task_manager"].get() == "" and client._manager_able()
+    assert manager(_save(client)) == [] and saved["task_manager"] == ""
+    assert _form_client({**saved, "task_manager": "gone"})._form["task_manager"].get() == ""
 
 
 def test_every_mode_has_its_own_ais(monkeypatch):
@@ -761,6 +791,7 @@ def test_modes_travel_with_an_export_and_what_the_phone_app_wrote_becomes_one(mo
     _use(old, old._add_mode(old._mode(), mode_name="조사", agent_mode="normal", common_instructions="자세히."))
     old._form["max_agents"].set("7")
     old._form["max_tasks"].set("4")
+    old._form["task_manager"].set("deep")
     old._edit_mode("normal")  # the file is about the one in use, not the one being edited
     old._export_settings()
     assert json.loads(path.read_text(encoding="utf-8"))["settings"]["common_instructions"] == "자세히."
@@ -769,6 +800,7 @@ def test_modes_travel_with_an_export_and_what_the_phone_app_wrote_becomes_one(mo
     new._import_settings()
     assert saved["modes"] == old._modes and new._mode()["mode_name"] == "조사"
     assert new._post_config.call_args.args[0]["max_agents"] == 7 and new._post_config.call_args.args[0]["max_tasks"] == 4
+    assert saved["task_manager"] == "deep"
 
     data = json.loads(path.read_text(encoding="utf-8"))
     del data["modes"], data["settings"]["mode"]
@@ -816,7 +848,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
                                  "instructions": "신중하게", "common_instructions": "물어봐",
                                  "fast_profile": "a", "api_keys": {"a@https://api.openai.com:443": "sk-a"},
                                  "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50,
-                                 "own_screen": "0", "max_agents": "2"})
+                                 "own_screen": "0", "max_agents": "2", "task_manager": "deep"})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
     client._hydrate_saved_settings_to_backend()
@@ -828,7 +860,8 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     assert (posted[0][1]["instructions"], posted[0][1]["common_instructions"]) == ("신중하게", "물어봐")
     assert posted[0][1]["voice"] == {"wake_enabled": False}
     assert (posted[0][1]["own_screen"], posted[0][1]["max_agents"]) == (False, 2)
-    assert [(m["name"], m["fast_profile"], m["chosen"]) for m in posted[0][1]["modes"]] == [("일반", "a", True), ("심층", "a", False)]
+    assert [(m["name"], m["fast_profile"], m["chosen"], m["manages"]) for m in posted[0][1]["modes"]] == [
+        ("일반", "a", True, False), ("심층", "a", False, True)]
     assert posted[0][1]["profiles"][0]["token"] == "sk-a"
     posted.clear()
     mode = "deep"
@@ -959,7 +992,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
         "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
         "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen",
-        "echo_outputs")}
+        "task_manager", "echo_outputs")}
     client._modes = [{"id": "m", "mode_name": "one"}]
     client._profiles, client._open, client._show_open, client._open_mode = [{"id": "a"}, {"id": "b"}], "a", "", ""
     client._clean_ascii_fn = str

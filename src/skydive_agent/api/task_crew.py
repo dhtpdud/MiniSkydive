@@ -68,6 +68,7 @@ class TaskCrew:
     default: Lead
     room: Any = None  # who has which window on the user's screen, once there is a task
     manager: TaskManager | None = None
+    _outdated: bool = False  # the settings have changed since it was chosen
     _tasks: list[Task] = field(default_factory=list)
     _leads: list[Lead] = field(default_factory=list)  # besides the default agent, the oldest first
     _unheard: list[tuple[str, bool, bool]] = field(default_factory=list)  # until there is a task manager
@@ -315,7 +316,12 @@ class TaskCrew:
                 setattr(lead.runtime.cfg.agent, key, getattr(cfg.agent, key))
             lead.runtime.cfg.voice = cfg.voice
             lead.runtime.sync_target_prompt()
-        if self.manager is not None and not self.deciding:  # the next one is chosen among the agents there are now
+        self._outdated = True
+        self._replace_manager()
+
+    def _replace_manager(self) -> None:
+        """The next one is chosen among the agents there are now. One that is deciding finishes that first."""
+        if self._outdated and self.manager is not None and not self.deciding:
             self._later(self.manager.aclose())
             self.manager = None
 
@@ -372,6 +378,7 @@ class TaskCrew:
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         if sure or whole:  # they went on speaking, so it was more than a noise
             self.heard(text)
+        self._replace_manager()
         if self.manager is not None:
             self.manager.hear(text, sure=sure, whole=whole)
             return
@@ -386,6 +393,7 @@ class TaskCrew:
 
     async def _appoint(self) -> None:
         owner = self.session.runtime
+        self._outdated = False
         try:
             mode = await choose_manager(owner)
             self.manager = TaskManager(self, owner, mode)

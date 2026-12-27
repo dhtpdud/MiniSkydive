@@ -52,7 +52,7 @@ def add_parser(sub: Any) -> None:
     settings = cmd.add_parser("settings", help="Show the settings, or change one").add_subparsers(dest="action")
     one = settings.add_parser("set", help="Change one setting: a name from the list, and on|off, a number or a text")
     one.add_argument("key")
-    one.add_argument("value")
+    one.add_argument("value", help="for task_manager: the name of an agent, or auto")
 
     profile = cmd.add_parser("profile", help="Model profiles: one AI on one server each").add_subparsers(dest="action", required=True)
     agent = cmd.add_parser("agent", help="Agents: which model profiles work together, and how").add_subparsers(dest="action", required=True)
@@ -127,7 +127,10 @@ def _shown_text(text: str, whole: bool) -> str:
 
 
 def _show_settings(doc: dict[str, Any]) -> dict[str, Any]:
-    return {k: v == "1" if k in _SWITCHES else v for k, v in doc["settings"].items() if k not in _OF_AGENTS}
+    shown = {k: v == "1" if k in _SWITCHES else v for k, v in doc["settings"].items() if k not in _OF_AGENTS}
+    if "task_manager" in shown:
+        shown["task_manager"] = next((m["mode_name"] for m in doc["modes"] if m["id"] == shown["task_manager"]), "auto")
+    return shown
 
 
 def _show_profiles(doc: dict[str, Any], name: str | None) -> list[dict[str, Any]]:
@@ -155,6 +158,8 @@ def _set_setting(doc: dict[str, Any], key: str, value: str) -> None:
         if on is None:
             _fail(f"{key} is on or off.")
         settings[key] = str(int(on)) if key in _SWITCHES else on
+    elif key == "task_manager":
+        settings[key] = "" if value.casefold() in ("", "auto") else _find(doc["modes"], value, "mode_name")["id"]
     elif type(old) is int:  # the brain keeps both within 1-20
         settings[key] = int(value) if re.fullmatch("[1-9]|1[0-9]|20", value) else _fail(f"{key} is a number from 1 to 20.")
     elif value not in _CHOICES.get(key, (value,)):
@@ -215,6 +220,8 @@ def _edit_agent(doc: dict[str, Any], a: argparse.Namespace) -> str:
     if a.action == "delete":
         if m["id"] == settings["mode"]:
             _fail(f"{m['mode_name']!r} is in use. Choose another one first: agent use NAME")
+        if m["id"] == settings.get("task_manager"):
+            _fail(f"{m['mode_name']!r} is the task manager. Choose another one first: settings set task_manager NAME (or auto)")
         agents.remove(m)
     elif a.action == "use":
         settings["mode"] = m["id"]

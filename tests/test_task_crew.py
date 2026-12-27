@@ -161,7 +161,7 @@ class _World(SkydiveAppSession):
         self.at_mouse, self.request = False, ""
         rt = _owner(tmp_path, "")
         rt.llm = _LLM(self)
-        rt.cfg.agent.modes, rt.cfg.agent.profiles = list(modes), list(profiles)
+        rt.cfg.agent.modes, rt.cfg.agent.profiles, rt.cfg.agent.max_tasks = list(modes), list(profiles), 8
         monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
         monkeypatch.setattr(task_crew, "UsersDesk", lambda: self.desk)
         monkeypatch.setattr(task_crew, "make_platform_executor", lambda **_: self)
@@ -540,6 +540,52 @@ def test_the_manager_can_be_another_agent_and_choose_one_for_each_task(tmp_path,
         assert models["오목"] == "clever" and models["스네이크"] == world.runtime.cfg.llm.model
         await world.handle_json(json.dumps({"type": "computer.input.nack", "data": {"scope": "user"}}))
         assert [d["mode"]["mode_name"] for k, d in world.sent if k == "mode.made"] == ["오목 기사"]  # the user can keep it
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_user_can_set_who_the_task_manager_is(tmp_path, monkeypatch):
+    ais = [AIProfile(name, name, LLMConfig(model=name, reflect_reasoning_effort=effort))
+           for name, effort in (("main", "low"), ("quick", "none"), ("clever", "high"))]
+
+    def modes(manager=""):
+        return [ModeProfile(*m, chosen=m[0] == "나", manages=m[0] == manager) for m in (
+            ("나", "deep", "main"), ("반장감", "deep", "quick"), ("관리자", "normal", "quick", "clever"), ("고장", "deep", "gone"))]
+
+    async def run():
+        world = _World(tmp_path, monkeypatch, modes("관리자"), ais)
+        world.answers = {f"말 {n}": [[{"op": "say", "text": f"네 {n}"}]] for n in range(6)}
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None)
+
+        async def ask(n):
+            """Who has heard this: with which AI, and whether the default agent was asked to choose somebody first."""
+            before = len(world.managers)
+            await world.say(f"말 {n}")
+            await world.until(lambda: f"네 {n}" in world.said() and not world.crew.deciding)
+            return world.managers[-1][1], any(name.startswith("choice") for name, *_ in world.managers[before:])
+
+        def set_manager(name):
+            world.runtime.cfg.agent.modes = modes(name)
+            world.crew.settings_changed()
+
+        efforts = []
+        config_of = manager.config_of
+        monkeypatch.setattr(manager, "config_of", lambda *a: efforts.append((cfg := config_of(*a)).llm.reflect_reasoning_effort) or cfg)
+        assert await ask(0) == ("clever", False) and efforts == ["high"]  # its planner, with the effort of that one
+        set_manager("나")
+        assert await ask(1) == (world.runtime.cfg.llm.model, False)  # the default agent itself, which is not asked either
+        set_manager("고장")
+        assert await ask(2) == ("quick", True)  # its AI is gone: as if none had been set
+        set_manager("")
+        assert await ask(3) == ("quick", True)
+
+        await world.say("말 4")
+        await world.until(lambda: world.crew.manager is not None and world.crew.deciding)
+        set_manager("관리자")  # while the old one is deciding
+        await world.until(lambda: "네 4" in world.said() and not world.crew.deciding)
+        assert world.managers[-1][1] == "quick" and await ask(5) == ("clever", False)
         await world.close()
 
     asyncio.run(run())
