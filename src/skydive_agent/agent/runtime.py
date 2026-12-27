@@ -34,6 +34,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import (
     LineActionParser,
+    known_app,
     match_instant_clear,
     match_instant_partial_prep,
     parse_action_line,
@@ -98,6 +99,7 @@ _MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
 _CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the real result still to come
 _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
 _CLICK_QUIET_S = 0.04  # How long it must hold still
+_OPENING_S = 3.0  # How long the window of an app or a page may take to show
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -178,6 +180,7 @@ class SkyDiveRuntime:
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
+        self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
         self._live_stream_frames: list[ScreenFrame] = []
@@ -872,6 +875,32 @@ class SkyDiveRuntime:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
 
+    def _what_opens(self, cmd: ActionCommand) -> str:
+        what = str(cmd.args.get("text", ""))
+        return known_app(what, target=self._resolved_target()) if cmd.verb == "open_app" else what.strip().rstrip("/")
+
+    def _just_opened(self, cmd: ActionCommand, asked_at: float) -> bool:
+        """Whether `cmd` opens again what was opened so shortly before `asked_at` that its window could not be seen yet."""
+        return 0 <= asked_at - self._opened_early.get(self._what_opens(cmd), -math.inf) < _OPENING_S
+
+    async def _open_early(self, cmd: ActionCommand) -> ActionResult:
+        what = self._what_opens(cmd)
+        self._opened_early[what] = time.monotonic()  # beforehand: a step stopped midway may have opened it all the same
+        res = await self.executor.execute(cmd, self._latest_frame)
+        if not res.ok:
+            self._opened_early.pop(what, None)
+        return res
+
+    def _opening_note(self) -> str:
+        now = time.monotonic()
+        opening = [what for what, at in self._opened_early.items() if now - at < _OPENING_S]
+        return (
+            f"Already opened for this request while the user spoke: {', '.join(opening)}. Its window may not be on the "
+            "screenshot yet: do NOT open it again or click its icon. If nothing else is asked for, `done`; else `wait` for it.\n"
+            if opening
+            else ""
+        )
+
     async def submit_partial_speech(
         self,
         partial_text: str,
@@ -897,16 +926,20 @@ class SkyDiveRuntime:
         )
         if instant_cmd is not None:
             sig = instant_cmd.raw.lower()
-            if sig in self._early_instant_history:
+            known = sig in self._early_instant_history or self._just_opened(instant_cmd, time.monotonic())
+            self._early_instant_history.add(sig)
+            if known:
                 reason = "already_cleared" if instant_cmd.verb == "clear" else "already_opened"
                 return {"status": "early_noop", "partial": text, "reason": reason}
-            self._early_instant_history.add(sig)
             self._pending_partial_text = None
             if self._active_task is not None and not self._active_task.done() and self._state == "early_acting":
                 await self.stop_current(reason="superseded_by_instant_partial")
             self.history.log_user_input(text, source="voice_partial")
             await self._emit("action.emit", step=1, raw=instant_cmd.raw, verb=instant_cmd.verb, args=instant_cmd.args)
-            res = await self.executor.execute(instant_cmd, self._latest_frame)
+            if instant_cmd.verb == "clear":
+                res = await self.executor.execute(instant_cmd, self._latest_frame)
+            else:
+                res = await self._open_early(instant_cmd)
             await self._emit("action.result", step=1, **res.to_dict())
             self.history.log_actions(1, instant_cmd.raw, [res])
             evicted = self.memory.append_user(
@@ -1347,6 +1380,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"User request ({source}): {goal}\n"
                         f"{frame_info}\n"
+                        f"{self._opening_note()}"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}\n"
                         + output_rule
@@ -1364,6 +1398,7 @@ class SkyDiveRuntime:
                         f"{mode_tag}\n"
                         f"Timestamp: {format_ts()}\n"
                         f"{intro} ({source}): {goal}\n"
+                        f"{self._opening_note()}"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}\n"
                         + output_rule
@@ -1497,6 +1532,7 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
                 refused = False
+                asked_at = time.monotonic()
 
                 async def executor_worker() -> None:
                     nonlocal ordered, refused
@@ -1571,6 +1607,10 @@ class SkyDiveRuntime:
                             await self.agents.order(request, [str(cmd.args["text"])])
                             ordered = True
                             res = ActionResult(command=cmd, ok=True)
+                        elif cmd.verb in ("open_app", "open_url") and self._just_opened(cmd, asked_at):
+                            res = ActionResult(command=cmd, ok=True)  # its window is on the way: not a second one
+                        elif early_partial and cmd.verb in ("open_app", "open_url"):
+                            res = await self._open_early(cmd)
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)

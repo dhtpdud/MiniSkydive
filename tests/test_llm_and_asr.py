@@ -343,6 +343,7 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.audio.vad import EnergyVAD, SileroVAD
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.types import ActionCommand, ActionResult
 
 
 def _tone_pcm16(ms: int, rate: int = 16000, amp: int = 12000) -> bytes:
@@ -514,6 +515,57 @@ def test_instant_partial_prelaunch_zero_llm_and_guardrail(tmp_path: Path) -> Non
     # Repeat same partial in same utterance -> deduplicated
     r2 = asyncio.run(rt.submit_partial_speech("帮我打开浏览器然后", wait=True))
     assert r2["status"] == "early_noop" and len(exe.executed) == 1
+
+
+def test_what_was_opened_mid_speech_is_not_opened_again_before_its_window_shows(tmp_path: Path, monkeypatch) -> None:
+    told = []
+
+    def opened(speech: list[str], *, partial_reply: str = "noop", final_reply: str, wait_s: float = 0.0, fails: bool = False) -> list[str]:
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path / "runs")
+        cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.early_action_on_partial = True
+        exe = DryRunExecutor()
+        if fails:
+            async def execute(cmd: ActionCommand, frame: Any) -> ActionResult:
+                exe.executed.append(cmd)
+                return ActionResult(command=cmd, ok=False, error="not found")
+
+            exe.execute = execute
+        llm = _EarlyActionMockLLM(partial_reply, final_reply)
+        rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=exe)
+        monkeypatch.setattr(rt, "_resolved_target", lambda: "windows")
+        rt.update_frame(_jpeg(), 320, 180, label="screen")
+
+        async def run() -> None:
+            for partial in speech[:-1]:
+                await rt.submit_partial_speech(partial, wait=True)
+            for what in rt._opened_early:
+                rt._opened_early[what] -= wait_s
+            await rt.submit_text(speech[-1], source="voice")
+
+        asyncio.run(run())
+        request = next(str(m[-1]["content"]) for m in llm.fast_messages if "Trigger: partial_speech" not in str(m[-1]["content"]))
+        told.append("Already opened" in request)
+        return [c.raw for c in exe.executed if c.verb.startswith("open")]
+
+    # The model asks for it again, by either name, since it does not see the window yet
+    again = 'open_app "계산기"\ndone "ok"'
+    assert opened(["계산기 열고", "계산기 열고"], final_reply=again) == ['open_app "Calculator"']
+    assert opened(["계산기 열고", "계산기 열고"], final_reply=again, wait_s=5.0) == ['open_app "Calculator"', 'open_app "계산기"']
+    # The model was first, and then the rule finds the name in what was said
+    assert opened(["계산기 일.", "계산기 열고", "계산기 열고"], partial_reply='open_app "계산기"', final_reply='done "ok"') == ['open_app "계산기"']
+    assert told == [True, False, True]
+    # It did not open: the model is not told so, and may try
+    assert opened(["계산기 열고", "계산기 열고"], final_reply=again, fails=True)[:2] == ['open_app "Calculator"', 'open_app "계산기"']
+    assert not told[-1]
+    # Another app or page, and two windows of one app, are opened as asked
+    assert opened(["계산기 열고", "계산기 열고 메모장도"], final_reply='open_app "메모장"\ndone "ok"') == [
+        'open_app "Calculator"', 'open_app "메모장"']
+    search = 'open_url "https://www.youtube.com/results?search_query=a"'
+    assert opened(["유튜브 열고", "유튜브 열고 a 검색"], final_reply=search + '\ndone "ok"') == ['open_url "https://www.youtube.com"', search]
+    assert opened(["메모장 두 개 열어 줘"], final_reply='open_app "메모장"\nopen_app "메모장"\ndone "ok"') == ['open_app "메모장"'] * 2
 
 
 def test_event_driven_wait_wakes_immediately_on_live_audio_or_screen_and_partial_say_allowed(tmp_path: Path) -> None:

@@ -16,7 +16,7 @@ from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import _FAST_OUTPUT, SkyDiveRuntime
 from skydive_agent.api.server import create_app
 from skydive_agent.api.skydive_session import MEDIA_HEADER, SkydiveAppSession
-from skydive_agent.audio.asr import MockASR
+from skydive_agent.audio.asr import ASREvent, MockASR
 from skydive_agent.audio.wake import SpeakerVerifier, split_wake_word
 from skydive_agent.config import AgentConfig, AppConfig, VADConfig, VoiceConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
@@ -361,6 +361,130 @@ def test_early_action_sees_the_whole_sentence_so_far(tmp_path):
     asyncio.run(run())
 
 
+def test_a_short_command_opens_its_app_before_the_model_is_asked(tmp_path):
+    async def run():
+        session, started = _session(tmp_path, wake=False, early_action_on_partial=True)
+        session._resolved_target = lambda: "windows"
+        opened = []
+
+        async def submit_partial_speech(text):
+            opened.append((text, list(started)))
+            if text == "크롬 열어줘.":
+                session._voice_goal = ""  # Esc
+            return {}
+
+        session.runtime.submit_partial_speech = submit_partial_speech
+        await _say(session, "계산기 열고.")
+        assert opened == [("계산기 열고.", [])] and started == ["계산기 열고."]
+        # The rest of the command does not open it again, and other requests go straight to the model
+        await _say(session, "일 더하기 이.")
+        assert started[-1] == "계산기 열고 일 더하기 이."
+        session._voice_goal = ""
+        await _say(session, "크롬에서 뉴스 열어줘.")
+        assert started[-1] == "크롬에서 뉴스 열어줘." and len(opened) == 1
+        # Stopped while it opened: nothing more is done
+        session._voice_goal = ""
+        await _say(session, "크롬 열어줘.")
+        assert len(opened) == 2 and len(started) == 3
+        # A running task may be about something else on the screen
+        session.runtime._state, session.runtime.hear = "running", lambda text: False
+        await _say(session, "메모장 열어줘.")
+        assert len(opened) == 2 and started[-1] == "메모장 열어줘."
+
+    asyncio.run(run())
+
+
+class _HearsTwice:
+    """An ASR that hears `partly` while the user speaks and `whole` once the silence after it is there."""
+
+    name = "local:fake"
+
+    def __init__(self, partly, whole):
+        self.partly, self.whole, self.calls = partly, whole, 0
+
+    async def transcribe(self, pcm, rate):
+        self.calls += 1
+        return ASREvent(text=self.partly if any(pcm[-320:]) else self.whole, is_final=True, elapsed_ms=1.0)
+
+
+def _early_session(tmp_path, partly, whole):
+    """Asleep, with early actions on. The third value collects what the model would get while the user speaks."""
+    session, started = _session(tmp_path, early_action_on_partial=True)
+    session.runtime.asr = _HearsTwice(partly, whole)
+    session.status_label = "Idle"
+    early = []
+
+    async def submit_partial_speech(text, *, wait=False, allow_instant_match=True):
+        assert started == []  # still speaking, or about to start
+        early.append((text, allow_instant_match))
+        return {}
+
+    session.runtime.submit_partial_speech = submit_partial_speech
+    return session, started, early
+
+
+def test_wake_word_and_command_in_one_breath_act_before_the_end(tmp_path):
+    async def run():
+        session, started, early = _early_session(tmp_path, "헤이 스카이, 인터넷 열고.", "헤이 스카이, 인터넷 열고 검색해줘.")
+        session._voice_goal, session._voice_ended_at = "유튜브 틀어줘", time.monotonic()  # just before it went to sleep
+        session._voice_began_at = session._voice_ended_at
+        await _say(session, None, seconds=0.9)
+        # Neither the wake word nor the command before it. The second is the end: opened already, so nothing more happens
+        assert early == [("인터넷 열고.", True), ("인터넷 열고 검색해줘.", True)]
+        assert started == ["인터넷 열고 검색해줘."] and session._awake
+        ws = session.ws
+        assert [a["active"] for a in ws.of("live.activity")] == [True, False]
+        assert [u["label"] for u in ws.of("computer.label.updated")] == ["Listening", "Working"]
+        assert [(t["text"], t["final"]) for t in ws.of("live.transcript")] == [
+            ("인터넷 열고.", False), ("인터넷 열고 검색해줘.", True)
+        ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("whole", ["해외 스카이 채널 봤어?", ""])
+def test_a_wake_word_only_misheard_while_speaking_does_not_wake(tmp_path, whole):
+    async def run():
+        session, started, early = _early_session(tmp_path, "헤이 스카이 채널 봤어", whole)
+        await _say(session, None, seconds=0.9)
+        assert len(early) == 1 and started == [] and not session._awake
+        assert [a["active"] for a in session.ws.of("live.activity")] == [True, False]
+        assert session.status_label == "Idle"
+        # Nor does it make the next utterance one
+        session.runtime.asr = _HearsTwice("크롬 열어줘", "크롬 열어줘")
+        session.ws.sent.clear()
+        await _say(session, None, seconds=0.9)
+        assert len(early) == 1 and started == [] and session.ws.sent == []
+
+    asyncio.run(run())
+
+
+def test_the_bare_wake_word_starts_nothing_early(tmp_path):
+    async def run():
+        session, started, early = _early_session(tmp_path, "헤이 스카이.", "헤이 스카이.")
+        await _say(session, None, seconds=0.9)
+        assert early == [] and started == [] and session._awake and session.status_label == "Listening"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("asr", "realtime", "most"),
+    [("local:fake", False, 17), ("http:fake", False, 1), ("ws:fake", False, 1), ("local:fake", True, 1)],
+    ids=["local", "http", "ws", "realtime"],
+)
+def test_overheard_speech_stays_unnoticed_and_is_not_recognized_over_and_over(tmp_path, asr, realtime, most):
+    async def run():
+        session, started, early = _early_session(tmp_path, "어제 그 드라마 봤어", "어제 그 드라마 봤어?")
+        session.runtime.asr.name = asr
+        session._realtime_active = lambda: realtime
+        await _say(session, None, seconds=6.0)
+        assert early == [] and started == [] and session.ws.sent == [] and not session._awake
+        assert (1 if most == 1 else 10) <= session.runtime.asr.calls <= most
+
+    asyncio.run(run())
+
+
 class _ScriptedLLM:
     """Plays one scripted reply per fast step; the reflector always calls the goal complete."""
 
@@ -685,12 +809,13 @@ def test_other_voices_neither_wake_nor_interrupt_nor_act_early(tmp_path):
         session.runtime.submit_partial_speech = submit_partial_speech
         session.speaker._profile = np.ones(1, dtype=np.float32)
         session.speaker.score = lambda _pcm: 0.2
-        await _say(session, "헤이 스카이 크롬 열어줘")
-        assert started == [] and not session._awake
+        await _say(session, "헤이 스카이 크롬 열어줘", seconds=0.9)
+        assert started == [] and early == [] and not session._awake
 
         session.speaker.score = lambda _pcm: 0.8
-        await _say(session, "헤이 스카이 크롬 열어줘")
-        assert started == ["크롬 열어줘"]
+        await _say(session, "헤이 스카이 크롬 열어줘", seconds=0.9)
+        assert started == ["크롬 열어줘"] and early == ["크롬 열어줘"] * 2  # before the end, and at it
+        early.clear()
 
         # Other voices get no early action either; the same words from the enrolled voice do
         session.speaker.score = lambda _pcm: 0.2

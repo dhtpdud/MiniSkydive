@@ -63,6 +63,9 @@ _CONTINUE_S = 2.0
 _SENTENCE_S = 12.0
 # After the wake word on its own, the command is awaited this long
 _CALL_S = 5.0
+# shortcut: while asleep, only this much of an utterance is checked for the wake word before it ends, or a television
+# would keep the CPU busy; one said later still counts once the utterance is over. Raise it if that is too short.
+_EARLY_CALL_MS = 4000.0
 _AGENT_REPORTS = (
     "[REPORTS FROM THE BACKGROUND, not words of the user] The jobs you handed out are finished, for the request: {request}\n"
     "{reports}\n"
@@ -715,6 +718,7 @@ class SkydiveAppSession:
         self._voice_began_at: float = 0.0
         self._voice_ended_at: float = 0.0
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
+        self._called_now: bool = False  # the utterance being spoken calls us so far; only its final text wakes us
         self._speech_started_at: float = 0.0
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
@@ -975,7 +979,28 @@ class SkydiveAppSession:
         if self._active_task_id is not None:
             await self.set_label("Working", detail="Action")
         else:
-            await self.set_label(off if not self.live_on else "Listening" if self._awake else "Idle")
+            listening = self._awake or (self._called_now and self.runtime.vad.in_speech)
+            await self.set_label(off if not self.live_on else "Listening" if listening else "Idle")
+
+    async def _show_hearing(self) -> None:
+        if self.runtime._state != "running":  # a running task keeps working, and showing that it does
+            await self.emit("live.activity", who="user", active=True)
+            await self.set_label("Listening")
+
+    def _after_wake_word(self, text: str) -> str | None:
+        """What follows the wake word in `text`, or None if `text` does not call us."""
+        voice = self.runtime.cfg.voice
+        heard = split_wake_word(text, voice.wake_words) if voice.wake_enabled else None
+        return heard[1] if heard is not None and (not self._awake or _is_voice_filler(heard[0])) else None
+
+    def _may_be_called(self, spoken_ms: float) -> bool:
+        """Whether to look for the wake word before the utterance ends. Not with a remote ASR, which would get, and bill,
+        everything overheard several times, nor with a realtime provider, which acts on the whole utterance."""
+        return self._called_now or (
+            spoken_ms <= _EARLY_CALL_MS
+            and not self._realtime_active()
+            and not self.runtime.asr.name.startswith(("http", "ws"))
+        )
 
     async def go_standby(self) -> None:
         """Require the wake word from now on, also while the current task goes on (the model's `standby`)."""
@@ -1384,9 +1409,17 @@ class SkydiveAppSession:
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
                 partial = asr_ev.text.strip()
+                command = self._after_wake_word(partial)
+                if command is not None:
+                    partial = command
+                elif not self._awake:
+                    return  # not addressed to us: neither acted on nor logged
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
                     return
                 self._last_partial_text = partial
+                if not self._awake and not self._called_now:
+                    self._called_now = True
+                    await self._show_hearing()
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {len(partial)} characters", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
@@ -1413,7 +1446,7 @@ class SkydiveAppSession:
                         try:
                             if cancel_gen != self._speech_cancel_gen:
                                 return
-                            whole = self._with_previous(p_text, self._speech_started_at)
+                            whole = p_text if command is not None else self._with_previous(p_text, self._speech_started_at)
                             res = await self.runtime.submit_partial_speech(
                                 whole, wait=False, allow_instant_match=whole == p_text
                             )
@@ -1443,6 +1476,7 @@ class SkydiveAppSession:
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
         started_at, ended_at = self._speech_started_at, time.monotonic()
+        called_early = self._called_now
 
         async def _run() -> None:
             try:
@@ -1455,21 +1489,20 @@ class SkydiveAppSession:
                 if cancel_gen != self._speech_cancel_gen:
                     return
                 transcript = asr_ev.text.strip()
-                voice_cfg = self.runtime.cfg.voice
-                called = False
-                if live and voice_cfg.wake_enabled:
-                    heard = split_wake_word(transcript, voice_cfg.wake_words)
-                    if heard is None and not self._awake and not self._finishes_command(started_at):
-                        return  # not addressed to us: neither acted on nor logged
-                    if heard is not None and (not self._awake or _is_voice_filler(heard[0])):
-                        called = True
-                        self._awake = True
-                        self._awake_until = time.monotonic() + voice_cfg.idle_timeout_s
-                        transcript = heard[1]
-                        self._voice_goal = ""  # addressed anew
-                        if not transcript:
-                            self._called_at = ended_at
-                        print("[WAKE] Wake word heard", flush=True)
+                command = self._after_wake_word(transcript) if live else None
+                called = command is not None
+                if command is not None:
+                    self._awake = True
+                    self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
+                    transcript = command
+                    self._voice_goal = ""  # addressed anew
+                    if not transcript:
+                        self._called_at = ended_at
+                    print("[WAKE] Wake word heard", flush=True)
+                elif live and not self._awake and not self._finishes_command(started_at):
+                    if called_early:  # misheard
+                        await self._settle_label()
+                    return  # not addressed to us: neither acted on nor logged
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {len(transcript)} characters", flush=True)
                 goal = self._with_previous(transcript, started_at) if live else transcript
                 if transcript and not _is_voice_filler(transcript):
@@ -1502,6 +1535,16 @@ class SkydiveAppSession:
                         # Nothing continues "stop": what follows it is a new command
                         self._voice_goal = "" if _STOP_PHRASE_RE.fullmatch(goal) else goal
                         self._voice_ended_at = ended_at
+                        # A short command ends before a partial has it whole: open what it names before the model is asked
+                        if (
+                            goal == transcript
+                            and self.runtime._state != "running"
+                            and not match_instant_clear(goal)
+                            and match_instant_partial_prep(goal, target=self._resolved_target())
+                        ):
+                            await self.runtime.submit_partial_speech(goal)
+                            if goal != self._voice_goal:
+                                return  # stopped or continued meanwhile
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
                 else:
                     if transcript:
@@ -1593,19 +1636,18 @@ class SkydiveAppSession:
                         self._early_attempt_count = 0
                         self._last_early_partial_len = 0
                         self._utterance_emitted_ink = False
+                        self._called_now = False
                         self._cancel_partial_asr()
                         if not self._awake:
                             continue
                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
-                        if self.runtime._state != "running":  # a running task keeps working, and showing that it does
-                            await self.emit("live.activity", who="user", active=True)
-                            await self.set_label("Listening")
-                    elif ev.kind == "speech_partial" and self._awake:
+                        await self._show_hearing()
+                    elif ev.kind == "speech_partial" and (self._awake or self._may_be_called(ev.duration_ms)):
                         self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
                     elif ev.kind == "speech_end":
                         self._utterance_gen += 1
                         self._cancel_partial_asr()
-                        if self._awake:
+                        if self._awake or self._called_now:
                             print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
                             await self.emit("live.activity", who="user", active=False)
                         self._spawn_asr_job(ev.pcm, live=True)
