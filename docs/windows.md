@@ -83,6 +83,30 @@ If an agent needs a mouse and keyboard, this screen opens for it, so that yours 
 - Closing the screen closes every program inside, and what was not saved is lost. It also closes when MiniSkydive ends.
 - If the right password is refused, this PC may only remember an older one. Run `runas /user:"MicrosoftAccount\YOUR E-MAIL" winver` once in a terminal, then try again.
 
+## The app from the command line
+
+While MiniSkydive runs, `skydive-agent app` controls it from a terminal or a script, in the folder MiniSkydive is installed in:
+
+```powershell
+.venv\Scripts\skydive-agent.exe app status
+.venv\Scripts\skydive-agent.exe app listen off
+.venv\Scripts\skydive-agent.exe app send "Open Notepad"
+.venv\Scripts\skydive-agent.exe app stop
+.venv\Scripts\skydive-agent.exe app settings
+.venv\Scripts\skydive-agent.exe app settings set theme dark
+.venv\Scripts\skydive-agent.exe app profile add "Claude" --provider "Anthropic Claude" --model claude-opus-5-6 --key
+.venv\Scripts\skydive-agent.exe app profile test "Claude"
+.venv\Scripts\skydive-agent.exe app agent add "Research" --acting "Claude" --use-for "Looking things up"
+.venv\Scripts\skydive-agent.exe app agent use "Research"
+.venv\Scripts\skydive-agent.exe app open settings
+```
+
+`profile` and `agent` also know `list`, `set` and `delete`, and `--help` explains each command. Every answer is JSON, and the exit code is 1 if something was refused. Changes are checked and saved the same way as in the settings window, and are refused while that window or the API drawer is open.
+
+**You can also just ask the AI**: "make a profile for OpenRouter", "switch to the dark theme", "use the Research agent from now on". It uses the same commands, and only when you ask. It never sees API keys: a new profile uses the key you saved for the same server, otherwise the AI opens the settings for you to type one in. `--key` asks for the key in the terminal, unseen. Realtime models cannot do this, because they run no commands.
+
+The commands go to `POST /v1/app` on this PC only. Like the rest of the local API it has no login, so any program running on your PC can use it. The macOS and Linux apps know only `status`, `listen`, `send` and `stop`.
+
 ### Interpreting local event logs
 
 A persistent desktop history can receive events from more than one session.

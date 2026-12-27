@@ -212,6 +212,7 @@ class RichWindowsUIMixin:
     echo_outputs = DEFAULT_OUTPUT
     _outputs = None  # what `list_outputs` found, while the list is open
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
+    _commanded = False  # while a command of `skydive-agent app` is at the settings
     _export_keys = False  # ticked anew each time
 
     def _palette(self) -> dict[str, str]:
@@ -1303,7 +1304,8 @@ class RichWindowsUIMixin:
 
 
     # Shared preferences and quick API editor. All Tk calls stay on the UI thread.
-    def _start_form(self):
+    def _start_form(self, then=None):
+        """`then` is called once the form also shows what only the brain knows, or that could not be asked."""
         if self._form is not None:
             return
         saved = self._load_settings_fn()
@@ -1327,6 +1329,7 @@ class RichWindowsUIMixin:
         if not self._profiles:
             self._add_profile(saved.get("dialect") or "deepseek", saved.get("url") or "", saved.get("model") or "",
                               saved.get("effort") or "low")
+            self._profiles[0]["id"] = "first"  # the same each time until it is saved: `skydive-agent app` compares
         self._modes = [dict(m) for m in saved.get("modes") or first_modes(saved, self._lang())]
         self._settle_roles()
         self._export_keys, self._outputs = False, None
@@ -1383,7 +1386,12 @@ class RichWindowsUIMixin:
 
             self.ui_queue.put(("ui_callback", populate))
 
-        threading.Thread(target=sync, daemon=True).start()
+        def run():
+            sync()
+            if then:
+                self.ui_queue.put(("ui_callback", then))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _settle_modes(self):
         """No mode may name an AI that is gone."""
@@ -1613,15 +1621,7 @@ class RichWindowsUIMixin:
         self._refresh_form()
 
         def run():
-            try:
-                req = urllib.request.Request(self._http_base() + "/v1/config/" + kind,
-                                             data=json.dumps(draft).encode("utf-8"),
-                                             headers={"Content-Type": "application/json"})
-                # A local model may first have to load from disk.
-                with self._opener_ref.open(req, timeout=300) as resp:
-                    result = json.loads(resp.read())
-            except (OSError, ValueError) as exc:
-                result = {"ok": False, "error": f"{self._t('runtime_offline')} ({exc})"}
+            result = self._ask_brain(kind, draft)
 
             def finished():
                 if self._form is None or self._probe_run is not this_run:
@@ -1635,6 +1635,18 @@ class RichWindowsUIMixin:
             self.ui_queue.put(("ui_callback", finished))
 
         threading.Thread(target=run, daemon=True).start()
+
+    def _ask_brain(self, kind, draft):
+        """The models a server offers, or how a test of the connection went. Waits, so never on the UI thread."""
+        try:
+            req = urllib.request.Request(self._http_base() + "/v1/config/" + kind,
+                                         data=json.dumps(draft).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"})
+            # A local model may first have to load from disk.
+            with self._opener_ref.open(req, timeout=300) as resp:
+                return json.loads(resp.read())
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"{self._t('runtime_offline')} ({exc})"}
 
     def _probe_message(self):
         t = self._t
@@ -1652,8 +1664,11 @@ class RichWindowsUIMixin:
             return t("test_no_vision"), "amber"
         return t("test_ok", s=f"{result['ms'] / 1000:.1f}"), "emerald"
 
-    def _save_form(self, quick=False, also=None):
-        """`also`: settings from outside the form that the brain needs in the same request."""
+    def _save_form(self, quick=False, also=None, done=None):
+        """`also`: settings from outside the form that the brain needs in the same request.
+
+        `done(ok)` is called once the brain has them, but never if something is missing (`_notice` says what).
+        """
         if self._saving:
             return
         f = self._form
@@ -1748,6 +1763,8 @@ class RichWindowsUIMixin:
                 self._saving = False
                 self._notice = "saved_synced" if ok else "saved_local_offline"
                 self._refresh_form()
+            if done:
+                done(ok)
 
         self._post_config(payload, record.get("device_target"), callback=finished)
 
@@ -1794,7 +1811,75 @@ class RichWindowsUIMixin:
         if messagebox.askokcancel(t("lbl_import"), t("import_confirm"), parent=win) and self._form is f and not self._saving:
             self._use_settings_file(settings, profiles, modes)
 
-    def _use_settings_file(self, settings, profiles, modes):
+    # What `skydive-agent app` asks for, passed on by the brain (`SkydiveAppSession.app_command`)
+    def _app_command(self, name, args, reply):
+        shown = lambda: self._settings_win or self._active_drawer == "api"  # noqa: E731
+
+        def fail(error):
+            reply({"ok": False, "error": error})
+
+        def release():
+            self._commanded = False
+            if not shown():
+                self._form = None
+
+        def saved(ok):
+            release()
+            reply({"ok": True} if ok else {"ok": False, "error": self._t("saved_local_offline")})
+
+        def with_form():
+            if self._form is None or shown():  # opened meanwhile: the form is the user's now
+                raise ValueError("The settings were opened in the app meanwhile. Try again.")
+            if name == "settings.get":
+                reply({"ok": True, "document": self._settings_document()})
+            elif name == "settings.put":
+                if self._settings_document() != args["was"]:
+                    raise ValueError("The settings have changed in the meantime. Try again.")
+                settings, profiles, modes = read_settings_file(json.dumps(args["document"]))
+                kept = {p["id"] for p in profiles}
+                for gone in [p for p in self._profiles if p["id"] not in kept]:
+                    self._delete_profile(gone)  # with its key
+                self._use_settings_file(settings, profiles, modes, done=saved)
+                if self._saving:
+                    return  # `saved` goes on
+                raise ValueError(self._t(self._notice))
+            elif name == "probe":
+                draft = profile_llm(next(p for p in self._profiles if p["id"] == args["profile"]), self._keys)
+                threading.Thread(target=lambda: reply(self._ask_brain(args["kind"], draft)), daemon=True).start()
+            release()
+
+        def run():
+            try:
+                with_form()
+            except Exception as exc:  # whoever asked is waiting for an answer
+                release()
+                fail(str(exc) if type(exc) is ValueError else repr(exc))
+
+        if name == "open" and args.get("window") in ("api", "general", "permissions", "shortcuts", "history"):
+            reply({"ok": True})
+            if args["window"] == "history":
+                self._open_history_window()
+            else:
+                self._open_rich_settings_dialog(active_tab=args["window"])
+        elif name == "quit":
+            reply({"ok": True})
+            self.root.after(300, self._quit_app)  # the answer has to get out first
+        elif name not in ("settings.get", "settings.put", "probe"):
+            fail(f"The app does not know this command: {name}")
+        elif shown() or self._commanded:
+            fail("The settings are open in the app. Save or close them there first.")
+        else:
+            self._commanded, self._form = True, None  # a form that is not shown may be out of date
+            self._start_form(then=run)
+
+    def _settings_document(self):
+        document = self._settings_file(with_keys=False)
+        for p in document["profiles"]:
+            p["has_key"] = bool(profile_llm(p, self._keys)["token"]) or (
+                url_origin(p["url"]) == self._key_origin and self._has_secret["token"])
+        return json.loads(json.dumps(document))  # a copy: it leaves this thread
+
+    def _use_settings_file(self, settings, profiles, modes, done=None):
         f = self._form
         self._store_mode()
         if modes:
@@ -1826,7 +1911,7 @@ class RichWindowsUIMixin:
             if getattr(self, attr) != value:
                 self._apply_general(attr, value)
         brain = {k: general[k] for k in _BRAIN_NEEDS if k in general}
-        self._save_form(also=brain)
+        self._save_form(also=brain, done=done)
         if not self._saving:  # refused until something missing is filled in
             self._post_config(brain)
 

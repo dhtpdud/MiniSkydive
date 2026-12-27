@@ -10,8 +10,11 @@ import asyncio
 import inspect
 import io
 import math
+import os
 import re
+import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
@@ -137,6 +140,7 @@ class SkyDiveRuntime:
         # Not for API sessions, which are kept apart from the desktop's memory
         self._keeps_routes: bool = getattr(self.history, "include_legacy_sessions", False)  # and the saved notes
         self.agents: AgentTeam | None = None  # Set by the app session; only its planner can hand out jobs
+        self.app_control = False  # Set by the app session if its app takes the commands of `skydive-agent app`
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
@@ -378,7 +382,8 @@ class SkyDiveRuntime:
         team = self.agents if self.agents is not None and self.agents.ready else None
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
-            apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent))
+            apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
+            app_control=self.app_control and self.cfg.agent.allow_slow_bash)
         return prompt + user_instructions(self.cfg.agent.common_instructions) + (saved_notes.prompt() if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
@@ -558,7 +563,12 @@ class SkyDiveRuntime:
         return self._capture_if_enabled(label)
 
     async def _run_bash(self, command: str) -> BashExecResult:
-        return await run_safe_bash(command, cwd=self.history.session_dir, timeout_s=self.cfg.agent.slow_bash_timeout_s)
+        env = None
+        if self.app_control:  # for `skydive-agent app`; last on the PATH, so that `python` stays the user's own
+            env = {**os.environ, "SKYDIVE_DS_PORT": str(self.cfg.server.port),
+                   "PATH": os.pathsep.join([os.environ.get("PATH", ""), str(Path(sys.executable).parent)])}
+        return await run_safe_bash(
+            command, cwd=self.history.session_dir, timeout_s=self.cfg.agent.slow_bash_timeout_s, env=env)
 
     async def _capture_post_action_frame(
         self,

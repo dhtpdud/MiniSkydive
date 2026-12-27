@@ -209,6 +209,7 @@ async def run_safe_bash(
     cwd: str | Path,
     timeout_s: float = 30.0,
     max_output_chars: int = 6000,
+    env: dict[str, str] | None = None,
 ) -> BashExecResult:
     """Execute a shell command asynchronously with safety checks, timeout, and bounded output."""
     t0 = time.perf_counter()
@@ -230,6 +231,7 @@ async def run_safe_bash(
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
     try:
         raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
