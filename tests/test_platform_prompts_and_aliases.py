@@ -5,12 +5,13 @@ import asyncio
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import pytest
 from starlette.testclient import TestClient
 
 from skydive_agent.actions.android_executor import ANDROID_APP_PACKAGES
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.actions.linux_executor import LINUX_APP_ALIASES
-from skydive_agent.actions.parser import _INSTANT_APP_KEYWORDS, match_instant_partial_prep
+from skydive_agent.actions.parser import _INSTANT_APP_KEYWORDS, known_app, match_instant_partial_prep
 from skydive_agent.actions.windows_executor import WINDOWS_APP_ALIASES
 from skydive_agent.agent import SHARED_SYSTEM_PROMPT, SkyDiveRuntime, build_system_prompt
 from skydive_agent.api.server import create_app
@@ -264,6 +265,29 @@ def test_instant_app_tables_are_per_target_and_keep_scanning_past_unavailable_ap
     ):
         for _pattern, app in _INSTANT_APP_KEYWORDS[target]:
             assert app.lower() in alias_map, f"{target} instant table lists {app!r} without an executor alias"
+
+
+@pytest.mark.parametrize(("text", "opens"), [
+    ("계산기 열고", "Calculator"), ("계산기 열고1터 한.", "Calculator"), ("음, 계산기를 좀 열어 줘", "Calculator"),
+    ("그럼 메모장 하나 띄워줘", "Notepad"), ("인터넷 열고 그것 좀", "Google Chrome"), ("크롬 브라우저 켜 줘", "Google Chrome"),
+    ("파일 탐색기 실행해 줘", "Explorer"), ("설정 창 열어 줘", "Settings"), ("유튜브 열어줘", "https://www.youtube.com"),
+    # A name without the verb, or another thing than the app of that name
+    ("계산기 1.", None), ("크롬에서 새 탭 열어 줘", None), ("크롬 설정 열어 줘", None), ("지메일 열어 줘", None),
+    ("대출 계산기 열어 줘", None), ("엣지 브라우저 열어 줘", None), ("파일 열고 계산기에 붙여 넣어", None),
+    # Not a request to open it
+    ("크롬 열어 둔 거 있어?", None), ("크롬 켜져 있어?", None), ("크롬 열지 마", None), ("크롬 실행 중이야?", None),
+    ("크롬 열고 창 다 닫아 줘", None),
+])
+def test_korean_opens_the_app_named_right_before_the_verb(text, opens) -> None:
+    cmd = match_instant_partial_prep(text, target="windows")
+    assert (cmd and cmd.args["text"]) == opens
+
+
+def test_korean_app_names_are_the_same_apps() -> None:
+    for name, app in (("계산기", "calculator"), ("크롬", "google chrome"), ("메모장", "notepad"), ("탐색기", "explorer"), ("설정", "settings")):
+        assert known_app(name, target="windows") == known_app(app, target="windows") == app
+        assert WINDOWS_APP_ALIASES[name] == WINDOWS_APP_ALIASES[app]  # the model may use either name
+    assert known_app(" KakaoTalk ", target="windows") == "kakaotalk"
 
 
 def test_run_bash_cmd_exe_hint_only_on_windows_hosts() -> None:

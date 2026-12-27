@@ -361,6 +361,39 @@ def test_early_action_sees_the_whole_sentence_so_far(tmp_path):
     asyncio.run(run())
 
 
+def test_a_short_command_opens_its_app_before_the_model_is_asked(tmp_path):
+    async def run():
+        session, started = _session(tmp_path, wake=False, early_action_on_partial=True)
+        session._resolved_target = lambda: "windows"
+        opened = []
+
+        async def submit_partial_speech(text):
+            opened.append((text, list(started)))
+            if text == "크롬 열어줘.":
+                session._voice_goal = ""  # Esc
+            return {}
+
+        session.runtime.submit_partial_speech = submit_partial_speech
+        await _say(session, "계산기 열고.")
+        assert opened == [("계산기 열고.", [])] and started == ["계산기 열고."]
+        # The rest of the command does not open it again, and other requests go straight to the model
+        await _say(session, "일 더하기 이.")
+        assert started[-1] == "계산기 열고 일 더하기 이."
+        session._voice_goal = ""
+        await _say(session, "크롬에서 뉴스 열어줘.")
+        assert started[-1] == "크롬에서 뉴스 열어줘." and len(opened) == 1
+        # Stopped while it opened: nothing more is done
+        session._voice_goal = ""
+        await _say(session, "크롬 열어줘.")
+        assert len(opened) == 2 and len(started) == 3
+        # A running task may be about something else on the screen
+        session.runtime._state, session.runtime.hear = "running", lambda text: False
+        await _say(session, "메모장 열어줘.")
+        assert len(opened) == 2 and started[-1] == "메모장 열어줘."
+
+    asyncio.run(run())
+
+
 class _HearsTwice:
     """An ASR that hears `partly` while the user speaks and `whole` once the silence after it is there."""
 
@@ -381,8 +414,8 @@ def _early_session(tmp_path, partly, whole):
     session.status_label = "Idle"
     early = []
 
-    async def submit_partial_speech(text, *, wait, allow_instant_match):
-        assert started == []  # still speaking
+    async def submit_partial_speech(text, *, wait=False, allow_instant_match=True):
+        assert started == []  # still speaking, or about to start
         early.append((text, allow_instant_match))
         return {}
 
@@ -396,7 +429,8 @@ def test_wake_word_and_command_in_one_breath_act_before_the_end(tmp_path):
         session._voice_goal, session._voice_ended_at = "유튜브 틀어줘", time.monotonic()  # just before it went to sleep
         session._voice_began_at = session._voice_ended_at
         await _say(session, None, seconds=0.9)
-        assert early == [("인터넷 열고.", True)]  # neither the wake word nor the command before it
+        # Neither the wake word nor the command before it. The second is the end: opened already, so nothing more happens
+        assert early == [("인터넷 열고.", True), ("인터넷 열고 검색해줘.", True)]
         assert started == ["인터넷 열고 검색해줘."] and session._awake
         ws = session.ws
         assert [a["active"] for a in ws.of("live.activity")] == [True, False]
@@ -780,7 +814,7 @@ def test_other_voices_neither_wake_nor_interrupt_nor_act_early(tmp_path):
 
         session.speaker.score = lambda _pcm: 0.8
         await _say(session, "헤이 스카이 크롬 열어줘", seconds=0.9)
-        assert started == ["크롬 열어줘"] and early == ["크롬 열어줘"]
+        assert started == ["크롬 열어줘"] and early == ["크롬 열어줘"] * 2  # before the end, and at it
         early.clear()
 
         # Other voices get no early action either; the same words from the enrolled voice do

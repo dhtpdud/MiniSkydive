@@ -1501,6 +1501,16 @@ class SkydiveAppSession:
                         # Nothing continues "stop": what follows it is a new command
                         self._voice_goal = "" if _STOP_PHRASE_RE.fullmatch(goal) else goal
                         self._voice_ended_at = ended_at
+                        # A short command ends before a partial has it whole: open what it names before the model is asked
+                        if (
+                            goal == transcript
+                            and self.runtime._state != "running"
+                            and not match_instant_clear(goal)
+                            and match_instant_partial_prep(goal, target=self._resolved_target())
+                        ):
+                            await self.runtime.submit_partial_speech(goal)
+                            if goal != self._voice_goal:
+                                return  # stopped or continued meanwhile
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
                 else:
                     if transcript:

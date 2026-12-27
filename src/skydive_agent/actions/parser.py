@@ -561,19 +561,27 @@ _INSTANT_CLEAR_RE = re.compile(
 )
 _DESTRUCTIVE_PARTIAL_RE = re.compile(
     r"(?:删|清空|卸载|发送|发出|提交|付款|支付|关闭|退出|重启|关机|"
-    r"\b(?:delete|remove|rm|send|submit|pay|purchase|close|quit|exit|kill|shutdown)\b)",
+    r"\b(?:delete|remove|rm|send|submit|pay|purchase|close|quit|exit|kill|shutdown)\b|"
+    r"삭제|지우|지워|닫|종료|끄|꺼|보내|전송|제출|결제|구매|송금)",
     re.IGNORECASE,
 )
 _OPEN_VERB_RE = re.compile(
     r"(?:打开|启动|切到|切换|进入|回到|进一下|开一下|\b(?:open|launch|start|go to|visit|switch to)\b)",
     re.IGNORECASE,
 )
+# Korean names the app right before the verb: "계산기 좀 열어 줘". It has to come first, after fillers at most, because
+# a word before it makes it another thing: "크롬 설정 열어 줘", "지메일 열어 줘". "열어 둔 ..." is not a request to open.
+_KO_LEAD_RE = re.compile(r"(?:(?:어|음|자|야|그럼|그러면|일단|우선|먼저|지금|빨리|그냥)[\s,.~…]+)*")
+_KO_OPEN_RE = re.compile(
+    r"\s*(?:앱|어플|프로그램|창)?(?:을|를)?\s*(?:(?:좀|하나|빨리|다시)\s*)?"
+    r"(?:열고|열자|띄우고|실행\s*(?:하고|시키고)|(?:열어|켜|띄워|실행\s*(?:해|시켜))(?!\s*(?:져|졌|진|둔|놓은|놨|도|봤)))"
+)
 _INSTANT_SITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:bilibili|b站|哔哩哔哩|beli\s*beli)", re.IGNORECASE), "https://www.bilibili.com"),
-    (re.compile(r"\bgithub\b", re.IGNORECASE), "https://github.com"),
+    (re.compile(r"(?:\bgithub\b|깃허브)", re.IGNORECASE), "https://github.com"),
     (re.compile(r"\barxiv\b", re.IGNORECASE), "https://arxiv.org"),
-    (re.compile(r"(?:\byoutube\b|油管)", re.IGNORECASE), "https://www.youtube.com"),
-    (re.compile(r"(?:\bgoogle\b|谷歌搜索)", re.IGNORECASE), "https://www.google.com"),
+    (re.compile(r"(?:\byoutube\b|油管|유튜브)", re.IGNORECASE), "https://www.youtube.com"),
+    (re.compile(r"(?:\bgoogle\b|谷歌搜索|구글)", re.IGNORECASE), "https://www.google.com"),
     (re.compile(r"(?:百度|\bbaidu\b)", re.IGNORECASE), "https://www.baidu.com"),
 )
 # Zero-LLM speculative app launch: one independent keyword table per device target.
@@ -582,49 +590,49 @@ _INSTANT_SITES: tuple[tuple[re.Pattern[str], str], ...] = (
 # Edit a platform's table freely without affecting the others.
 _INSTANT_APP_KEYWORDS: dict[str, tuple[tuple[str, str], ...]] = {
     "macos": (
-        (r"(?:vs\s*code|visual\s*studio\s*code)", "Visual Studio Code"),
-        (r"(?:谷歌浏览器|浏览器|\bchrome\b)", "Google Chrome"),
+        (r"(?:vs\s*(?:code|코드)|visual\s*studio\s*code|비주얼\s*스튜디오\s*코드)", "Visual Studio Code"),
+        (r"(?:谷歌浏览器|浏览器|\bchrome\b|(?:구글\s*)?크롬(?:\s*브라우저)?|인터넷(?:\s*브라우저)?|(?:웹\s*)?브라우저)", "Google Chrome"),
         (r"\bsafari\b", "Safari"),
-        (r"(?:终端|\bterminal\b)", "Terminal"),
-        (r"(?:备忘录|\bnotes\b)", "Notes"),
-        (r"(?:计算器|\bcalculator\b)", "Calculator"),
+        (r"(?:终端|\bterminal\b|터미널)", "Terminal"),
+        (r"(?:备忘录|\bnotes\b|메모(?:장)?)", "Notes"),
+        (r"(?:计算器|\bcalculator\b|계산기)", "Calculator"),
         (r"(?:微信|\bwechat\b)", "WeChat"),
         (r"(?:飞书|\blark\b|\bfeishu\b)", "Lark"),
         (r"(?:无边记|画板|白板|\bfreeform\b)", "Freeform"),
-        (r"(?:访达|\bfinder\b)", "Finder"),
-        (r"(?:系统设置|\bsettings\b)", "System Settings"),
-        (r"(?:邮件|\bmail\b)", "Mail"),
-        (r"(?:日历|\bcalendar\b)", "Calendar"),
+        (r"(?:访达|\bfinder\b|파인더)", "Finder"),
+        (r"(?:系统设置|\bsettings\b|(?:시스템\s*|윈도우\s*)?설정)", "System Settings"),
+        (r"(?:邮件|\bmail\b|메일)", "Mail"),
+        (r"(?:日历|\bcalendar\b|캘린더|달력)", "Calendar"),
     ),
     "windows": (
-        (r"(?:vs\s*code|visual\s*studio\s*code)", "Visual Studio Code"),
-        (r"(?:谷歌浏览器|浏览器|\bchrome\b)", "Google Chrome"),
-        (r"(?:终端|\bterminal\b)", "Terminal"),
-        (r"(?:记事本|备忘录|\bnotepad\b|\bnotes\b)", "Notepad"),
-        (r"(?:计算器|\bcalculator\b)", "Calculator"),
+        (r"(?:vs\s*(?:code|코드)|visual\s*studio\s*code|비주얼\s*스튜디오\s*코드)", "Visual Studio Code"),
+        (r"(?:谷歌浏览器|浏览器|\bchrome\b|(?:구글\s*)?크롬(?:\s*브라우저)?|인터넷(?:\s*브라우저)?|(?:웹\s*)?브라우저)", "Google Chrome"),
+        (r"(?:终端|\bterminal\b|터미널)", "Terminal"),
+        (r"(?:记事本|备忘录|\bnotepad\b|\bnotes\b|메모장)", "Notepad"),
+        (r"(?:计算器|\bcalculator\b|계산기)", "Calculator"),
         (r"(?:微信|\bwechat\b)", "WeChat"),
         (r"(?:飞书|\blark\b|\bfeishu\b)", "Lark"),
-        (r"(?:画板|白板|画图|\bmspaint\b|\bpaint\b)", "Paint"),
-        (r"(?:访达|\bfinder\b)", "Explorer"),
-        (r"(?:系统设置|\bsettings\b)", "Settings"),
+        (r"(?:画板|白板|画图|\bmspaint\b|\bpaint\b|그림판)", "Paint"),
+        (r"(?:访达|\bfinder\b|(?:파일\s*|윈도우\s*)?탐색기)", "Explorer"),
+        (r"(?:系统设置|\bsettings\b|(?:시스템\s*|윈도우\s*)?설정)", "Settings"),
     ),
     "linux": (
-        (r"(?:vs\s*code|visual\s*studio\s*code)", "Visual Studio Code"),
-        (r"(?:谷歌浏览器|浏览器|\bchrome\b)", "Google Chrome"),
-        (r"(?:终端|\bterminal\b)", "Terminal"),
-        (r"(?:计算器|\bcalculator\b)", "Calculator"),
+        (r"(?:vs\s*(?:code|코드)|visual\s*studio\s*code|비주얼\s*스튜디오\s*코드)", "Visual Studio Code"),
+        (r"(?:谷歌浏览器|浏览器|\bchrome\b|(?:구글\s*)?크롬(?:\s*브라우저)?|인터넷(?:\s*브라우저)?|(?:웹\s*)?브라우저)", "Google Chrome"),
+        (r"(?:终端|\bterminal\b|터미널)", "Terminal"),
+        (r"(?:计算器|\bcalculator\b|계산기)", "Calculator"),
         (r"(?:微信|\bwechat\b)", "WeChat"),
         (r"(?:飞书|\blark\b|\bfeishu\b)", "Lark"),
         (r"(?:访达|\bfinder\b)", "Files"),
-        (r"(?:系统设置|\bsettings\b)", "Settings"),
+        (r"(?:系统设置|\bsettings\b|(?:시스템\s*|윈도우\s*)?설정)", "Settings"),
     ),
     "android": (
-        (r"(?:谷歌浏览器|浏览器|\bchrome\b)", "Google Chrome"),
-        (r"(?:计算器|\bcalculator\b)", "Calculator"),
+        (r"(?:谷歌浏览器|浏览器|\bchrome\b|(?:구글\s*)?크롬(?:\s*브라우저)?|인터넷(?:\s*브라우저)?|(?:웹\s*)?브라우저)", "Google Chrome"),
+        (r"(?:计算器|\bcalculator\b|계산기)", "Calculator"),
         (r"(?:微信|\bwechat\b)", "WeChat"),
         (r"(?:飞书|\blark\b|\bfeishu\b)", "Lark"),
-        (r"(?:系统设置|\bsettings\b)", "Settings"),
-        (r"(?:日历|\bcalendar\b)", "Calendar"),
+        (r"(?:系统设置|\bsettings\b|(?:시스템\s*|윈도우\s*)?설정)", "Settings"),
+        (r"(?:日历|\bcalendar\b|캘린더|달력)", "Calendar"),
         (r"(?<![a-z])qq(?![a-z]|音乐)", "QQ"),
         (r"(?:淘宝|\btaobao\b)", "Taobao"),
         (r"京东", "JD"),
@@ -662,11 +670,25 @@ def _resolve_instant_target(target: str | None) -> str:
     return "macos"
 
 
+def known_app(name: str, *, target: str | None = None) -> str:
+    """One name for an app, whichever of its names in the tables `name` is: "계산기" and "Calculator" are the same."""
+    name = name.strip()
+    apps = _INSTANT_APPS_BY_TARGET[_resolve_instant_target(target)]
+    return next((app for pat, app in apps if pat.fullmatch(name)), name).lower()
+
+
 def match_instant_clear(text: str) -> ActionCommand | None:
     """Match only a standalone request to clear the overlay, never a general erase request."""
     if _INSTANT_CLEAR_RE.fullmatch(text.strip()):
         return ActionCommand(verb="clear", args={}, raw="clear")
     return None
+
+
+def _asks_to_open(name: re.Pattern[str], text: str) -> bool:
+    if _OPEN_VERB_RE.search(text):
+        return name.search(text) is not None
+    named = name.match(text, _KO_LEAD_RE.match(text).end())
+    return named is not None and _KO_OPEN_RE.match(text, named.end()) is not None
 
 
 def match_instant_partial_prep(partial_text: str, *, target: str | None = None) -> ActionCommand | None:
@@ -676,12 +698,10 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         return clear
     if not text or _DESTRUCTIVE_PARTIAL_RE.search(text):
         return None
-    if not _OPEN_VERB_RE.search(text):
-        return None
     for pat, url in _INSTANT_SITES:
-        if pat.search(text):
+        if _asks_to_open(pat, text):
             return ActionCommand(verb="open_url", args={"text": url}, raw=f'open_url "{url}"')
     for pat, app in _INSTANT_APPS_BY_TARGET[_resolve_instant_target(target)]:
-        if pat.search(text):
+        if _asks_to_open(pat, text):
             return ActionCommand(verb="open_app", args={"text": app}, raw=f'open_app "{app}"')
     return None
