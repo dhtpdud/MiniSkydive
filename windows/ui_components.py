@@ -2568,6 +2568,7 @@ class RichWindowsUIMixin:
     def _open_rich_settings_dialog(self, *, active_tab="api"):
         self._tool_hover("settings", False)
         self._settings_tab = active_tab
+        self._show_tip(None)  # the AI may open another tab while one is shown
         if self._settings_win is None:
             self._settings_win = self._window(self._t("settings_title"), 680, 500)
             self._settings_win.protocol("WM_DELETE_WINDOW", self._close_settings)
