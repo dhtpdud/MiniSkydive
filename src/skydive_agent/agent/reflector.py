@@ -7,12 +7,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..actions.bash_tool import BashExecResult
+from ..actions.parser import command_lines
 from ..context.history_store import HistoryRecallResult
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, LLMCallResult
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 _JSON_OBJ = re.compile(r"\{.*\}", re.S)
+_NOT_JSON = (
+    "[MODE: LOW_THINK_REFLECT] That was not JSON, so nothing came of it. You are the planner now: answer the message before it again, "
+    "with one JSON object and nothing else: task_completed, should_continue, next_action_plan."
+)
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
@@ -20,12 +25,12 @@ def _extract_json_dict(raw: str) -> dict[str, Any]:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
     try:
-        obj = json.loads(text)
+        obj = json.loads(text, strict=False)  # a plan of several lines may come with real line breaks
     except json.JSONDecodeError:
         m = _JSON_OBJ.search(text)
         if not m:
             raise ValueError(f"reflection did not return JSON: {raw[:200]!r}") from None
-        obj = json.loads(m.group(0))
+        obj = json.loads(m.group(0), strict=False)
     if not isinstance(obj, dict):
         raise ValueError("reflection JSON must be an object")
     return obj
@@ -37,7 +42,19 @@ def parse_reflection_json(raw: str) -> ReflectionDecision:
         obj["should_continue"] = obj.pop("need_continue")
     if "next_step" in obj and "next_action_plan" not in obj:
         obj["next_action_plan"] = obj.pop("next_step")
+    plan = obj.get("next_action_plan")
+    obj["next_action_plan"] = "\n".join(map(str, plan)) if isinstance(plan, list) else plan or ""
+    if "task_completed" in obj:
+        obj.setdefault("should_continue", not obj["task_completed"])
     return ReflectionDecision.model_validate(obj)
+
+
+def _is_reflection(raw: str) -> bool:
+    try:
+        parse_reflection_json(raw)
+    except Exception:
+        return False
+    return True
 
 
 @dataclass
@@ -66,6 +83,18 @@ class ReflectionReport:
     usage: dict[str, Any]
     messages_sent: int
     evicted_before_call: bool
+
+
+def _as_json(reply: str, prompt: str) -> str:
+    """The commands of a planner that has answered like the one who acts, as its plan: it knew what is to be done next.
+    `prompt`: what it was asked, which lists what has just been done and said."""
+    lines = command_lines(reply)
+    if not lines:
+        return reply
+    new = [c.raw for c in lines if c.verb == "say" and c.raw not in prompt]
+    over = {c.verb for c in lines} <= {"done", "say", "noop"} and (lines[-1].verb == "done" or not new)
+    return ReflectionDecision(
+        task_completed=over, should_continue=not over, next_action_plan="\n".join(new if over else [c.raw for c in lines])).model_dump_json()
 
 
 class PostActionReflector:
@@ -320,10 +349,22 @@ class PostActionReflector:
             raise
         memory.record_usage(res.usage)
 
+        # Neither way is the reply kept as it was: a model that sees it among its earlier ones writes the next one like it
+        kept = _as_json(res.content.strip(), prompt)
+        if kept and not _is_reflection(kept):
+            try:
+                res = await self.llm.reflect_low_thinking(
+                    [*messages, {"role": "assistant", "content": kept}, {"role": "user", "content": _NOT_JSON}])
+            except BaseException:
+                memory.append_assistant(kept, tag=f"{tag_prefix}_interrupted")
+                raise
+            memory.record_usage(res.usage)
+            kept = _as_json(res.content.strip(), prompt)
+
         try:
-            decision = parse_reflection_json(res.content)
+            decision = parse_reflection_json(kept)
         except Exception as exc:
-            if not res.content.strip() and res.reasoning_content:
+            if not kept and res.reasoning_content:
                 decision = ReflectionDecision(
                     task_completed=False,
                     should_continue=True,
@@ -337,7 +378,7 @@ class PostActionReflector:
                 )
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
-        reply_to_store = res.content.strip() or decision.model_dump_json()
+        reply_to_store = kept or decision.model_dump_json()
         memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
 
         return ReflectionReport(

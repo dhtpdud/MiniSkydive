@@ -99,12 +99,19 @@ def test_settings_are_shown_and_changed_by_name(app):
     assert app("settings", "set", "wake_words", "자비스, 헤이") == {"wake_words": "자비스, 헤이"}
     changed = {"theme": "dark", "wake_enabled": False, "keep_requests": True, "route_max_mb": 5, "wake_words": "자비스, 헤이"}
     assert app("settings") == {**before, **changed}
+    assert before["task_manager"] == "auto" and before["max_tasks"] == "1"
+    assert app("settings", "set", "task_manager", "deep") == {"task_manager": "Deep"} and app.saved["task_manager"] == "deep"
+    assert app("agent", "set", "Deep", "--name", "관리자")["name"] == app("settings")["task_manager"] == "관리자"
+    with pytest.raises(SystemExit, match="is the task manager"):
+        app("agent", "delete", "관리자")
+    assert app("settings", "set", "task_manager", "auto") == {"task_manager": "auto"} and app.saved["task_manager"] == ""
     assert app.saved["profiles"] == _two_profiles()["profiles"]
 
 
 @pytest.mark.parametrize(("line", "error"), [
     ("settings set nothing 1", "no setting 'nothing'. There is: "), ("settings set fast_profile aa", "no setting"),
     ("settings set theme pink", "auto, light, dark, glass"), ("settings set wake_enabled maybe", "on or off"),
+    ("settings set task_manager nobody", "There is: Normal, Deep"),
     ("settings set route_max_mb 99", "1 to 20"), ("settings set wake_idle soon", "wake_idle"),
     ("settings set capture_max_edge 5", "640"), ("profile set nobody --model x", "There is: 오푸스, 빠름"),
     ("profile add 빠름 --url http://x", "taken"), ("profile add new", "--provider or --url"),

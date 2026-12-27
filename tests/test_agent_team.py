@@ -658,11 +658,12 @@ def _crew(tmp_path, *profiles, main=None):
     modes = [{"name": "Heavy", "agent_mode": "normal", "fast_profile": "small", "planner_profile": "big", "use_for": "", "chosen": True,
               "common_instructions": "Ask first."},
              {"name": "Light", "agent_mode": "deep", "fast_profile": "small", "planner_profile": "", "use_for": "quick lookups",
-              "chosen": False, "common_instructions": "Be brief."}]
+              "chosen": False, "manages": True, "common_instructions": "Be brief."}]
     with TestClient(create_app(runtime=rt)) as client:
         client.post("/v1/config", json={"fast_llm": {"dialect": "openai", "url": "http://127.0.0.1:9/v1", "model": "acting", "token": "sk-x"}})
         shown = client.post("/v1/config", json={"common_instructions": "Ask first.", "profiles": list(profiles), "modes": modes}).json()
     assert shown["modes"] == ["Heavy", "Light"] and "sk-" not in json.dumps(shown)
+    assert [m.manages for m in rt.cfg.agent.modes] == [False, True]
     return rt
 
 

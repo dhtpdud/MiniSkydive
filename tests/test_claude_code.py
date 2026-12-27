@@ -144,6 +144,17 @@ def test_saved_notes_are_handed_over_without_writing_them_to_a_file(started):
     assert "4821" not in json.dumps(report["args"])
 
 
+def test_it_is_told_that_it_needs_no_tools_and_which_format_counts(started):
+    async def run():
+        llm = _llm()
+        answer = await llm.reflect_low_thinking(_ask("report", system="SYSTEM [MODE: FAST_ACTION]"))
+        await llm.aclose()
+        return json.loads(answer.content)
+
+    system = asyncio.run(run())["system"]
+    assert system.startswith("SYSTEM") and "You have no tools here and need none" in system and "<your_earlier_reply>" in system
+
+
 @pytest.mark.parametrize("ask", ["retry", "error", "stop"])
 def test_a_broken_reply_raises_and_never_repeats_an_action(started, ask):
     heard = []

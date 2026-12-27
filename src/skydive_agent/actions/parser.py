@@ -487,6 +487,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             if len(rest) >= 2 and (m := re.fullmatch(r"(\d{1,6})(?:ms)?", rest[1].lower())):
                 args["ms"] = int(m[1])
             return ActionCommand(verb=verb, args=args, raw=line)
+        if verb == "wait" and rest and rest[0].lower() == "rest":
+            return ActionCommand(verb="wait", args={"rest": True}, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb in ("noop", "standby"):
@@ -498,6 +500,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     return None
 
 
+_QUOTING_VERBS = {"remember", "caption", "label"}  # those may have something before or after the text
+_QUOTE_RE = re.compile(r'(?<!\\)"')
+_TEXT_BEGINS_RE = re.compile(r'(?:(?:skill|[MS]\d+|[-\d.,()]+|\w+=\S+)\s+)*"', re.IGNORECASE)
+
 _DSML_BLOCK_INVOKE_RE = re.compile(
     r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
     re.DOTALL,
@@ -506,6 +512,21 @@ _DSML_PARAM_RE = re.compile(
     r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
     re.DOTALL,
 )
+
+
+# `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
+_NOTHING_ELSE_RE = re.compile(
+    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?"
+    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSR]\d+|\w+=\S+))*""",
+    re.IGNORECASE,
+)
+
+
+def command_lines(text: str) -> list[ActionCommand]:
+    """The commands in `text`, if it is nothing else but them."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.strip().startswith("```")]
+    commands = [parse_action_line(line) if _NOTHING_ELSE_RE.fullmatch(_clean_line(line)) else None for line in lines]
+    return [] if None in commands else commands  # type: ignore[return-value]
 
 
 def parse_agents_directive(plan: str) -> list[str] | None:
@@ -549,12 +570,36 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     return None
 
 
+def _odd_quotes(text: str) -> bool:
+    return len(_QUOTE_RE.findall(text)) % 2 == 1
+
+
+def _left_open(line: str) -> bool:
+    """Whether the quoted text of a command goes on in the next line, as models write a long report."""
+    verb, _, body = _clean_line(line).partition(" ")
+    body = body.strip()
+    if verb.lower() not in _STRING_VERBS | _QUOTING_VERBS or not _TEXT_BEGINS_RE.match(body) or not _odd_quotes(body):
+        return False
+    return body == '"' or not body.endswith('"') or body.endswith('\\"')  # `say "a 5" pipe"` is whole
+
+
 class LineActionParser:
     def __init__(self) -> None:
         self._buf = ""
         self._dsml_buf = ""
+        self._text: list[str] = []  # the lines so far of a command whose quoted text is still open
 
     def _consume_line(self, line: str) -> list[ActionCommand]:
+        if self._text:
+            if command_lines(line):  # its quote was forgotten
+                return [*self._close_text(), *self._consume_line(line)]
+            self._text.append(line.rstrip())
+            whole = _clean_line("\n".join(self._text))
+            ends = whole.endswith('"') or whole.partition(" ")[0].lower() in _QUOTING_VERBS
+            return self._close_text() if ends and not _odd_quotes(whole) else []
+        if not self._dsml_buf and _left_open(line):
+            self._text.append(line.rstrip())
+            return []
         s = line.strip()
         if not s:
             return []
@@ -575,6 +620,11 @@ class LineActionParser:
         cmd = parse_action_line(line)
         return [cmd] if cmd is not None else []
 
+    def _close_text(self) -> list[ActionCommand]:
+        line, self._text = "\\n".join(self._text), []
+        cmd = parse_action_line(line + '"' * _odd_quotes(_clean_line(line)))
+        return [cmd] if cmd is not None else []
+
     def feed(self, chunk: str) -> list[ActionCommand]:
         self._buf += chunk
         out: list[ActionCommand] = []
@@ -588,6 +638,8 @@ class LineActionParser:
         if self._buf.strip():
             out.extend(self._consume_line(self._buf))
             self._buf = ""
+        if self._text:
+            out.extend(self._close_text())
         if self._dsml_buf.strip():
             for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
                 synthesized = _dsml_block_to_line(m.group(1), m.group(2))

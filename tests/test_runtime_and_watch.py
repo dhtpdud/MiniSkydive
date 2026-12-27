@@ -1807,3 +1807,153 @@ def test_a_model_that_hides_its_thoughts_still_shows_why_it_stopped_and_what_com
     rt.on_event(lambda ev: thoughts.append(ev.data["text"]) if ev.type == "thought" else None)
     asyncio.run(rt.submit_text("open the list", wait=True))
     assert thoughts == ["The list stays closed", "Use the keyboard"]
+
+
+# Replies in the format of the other mode. In the trial with real games one of these ended a task, and the rest cost a round each
+
+
+def _run_mixed_up(tmp_path, turns, verdicts):
+    """`turns`: what the acting model answers, call after call. `verdicts`: the planner, in the same way."""
+    ran, seen = [], []
+
+    class LLM(_TotalStepsSayDoneLLM):
+        cfg = LLMConfig()
+
+        async def stream_fast_action(self, messages):
+            seen.append(("act", messages))
+            for piece in turns.pop(0):
+                yield piece
+
+        async def reflect_low_thinking(self, messages):
+            seen.append(("plan", messages))
+            return LLMCallResult(content=verdicts.pop(0), elapsed_ms=1.0)
+
+    async def execute(cmd, frame):
+        ran.append(cmd.raw)
+        return ActionResult(command=cmd)
+
+    async def _run():
+        cfg = AppConfig(
+            vad=VADConfig(backend="energy"), context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
+            agent=AgentConfig(dry_run=True, post_action_settle_ms=0, reflect_mode="always", fast_burst_max_steps=1),
+        )
+        rt = SkyDiveRuntime(cfg, llm=LLM(), asr=MockASR(), executor=CallbackExecutor(execute), history=HistoryStore(tmp_path, session_id="m"),
+                            frame_provider=lambda seq: ScreenFrame(_total_steps_jpeg(), 800, 500, seq=seq))
+        res = await rt.submit_text("야추 해", wait=True)
+        await rt.aclose()
+        return res, [t.text for t in rt.memory._turns if t.role == "assistant"]
+
+    res, replies = asyncio.run(_run())
+    return res, ran, replies, seen
+
+
+_OVER = json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""})
+
+
+def test_the_acting_model_answers_as_the_planner(tmp_path):
+    plan = json.dumps({"task_completed": False, "should_continue": True, "next_action_plan": "press space\nclick 10 20\nclick 30 40"})
+    res, ran, replies, _ = _run_mixed_up(tmp_path, [[plan[:9], plan[9:]]], [_OVER])
+    assert res["status"] == "completed" and ran == ["press space"]  # one action, then it has to look
+    assert replies[0] == "press space"  # and never sees that it has answered like this
+
+    # Words for the user, or for the one who acts, are no commands, whatever single lines of them look like
+    prose = '{"task_completed": false, "should_continue": true, "next_action_plan": "Type your answer in the box\n2. type \\"Athens\\"\nthen go on"}'
+    res, ran, replies, seen = _run_mixed_up(tmp_path / "b", [[prose], ["click 10 ", "20\n"]], [_OVER])
+    assert res["status"] == "completed" and ran == ["click 10 20"] and replies[0] == "click 10 20"
+    assert "was not a command" in seen[1][1][-1]["content"] and seen[1][1][-2]["content"] == prose
+
+    res, ran, replies, seen = _run_mixed_up(tmp_path / "c", [["I cannot click."], ["No tools."]], [_OVER])
+    assert ran == [] and [who for who, _ in seen] == ["act", "act", "plan"] and "tools" not in str(replies)  # asked once more, not for ever
+
+    res, ran, _, _ = _run_mixed_up(tmp_path / "d", [['{"verb": "click", "x": 5, "y": 6}\n']], [_OVER])
+    assert len(ran) == 1  # a command may be JSON too
+
+
+def test_the_planner_answers_as_the_one_who_acts(tmp_path):
+    res, ran, replies, seen = _run_mixed_up(tmp_path, [["click 1 2\n"], ["click 473 664\n"]], ["click 473 664\nwait 1200", _OVER])
+    assert res["status"] == "completed" and ran == ["click 1 2", "click 473 664"]
+    assert json.loads(replies[1]) == {"task_completed": False, "should_continue": True, "next_action_plan": "click 473 664\nwait 1200"}
+    assert "click 473 664" in str(seen[2][1][-1]["content"])  # it is the plan now
+
+    res, _, replies, seen = _run_mixed_up(tmp_path / "b", [["click 1 2\n"]], ["The game is over.", _OVER])
+    assert res["status"] == "completed" and "The game is over." not in replies and "was not JSON" in seen[2][1][-1]["content"]
+
+    res, _, _, seen = _run_mixed_up(tmp_path / "c", [["click 1 2\n"]], ["The game is over.", "Really."])
+    assert res["status"] == "paused" and len(seen) == 3
+
+
+def test_a_planners_json_may_be_a_little_off():
+    from skydive_agent.agent.reflector import parse_reflection_json
+
+    several = parse_reflection_json('{"task_completed": false, "should_continue": true, "next_action_plan": "click 1 2\nwait 5"}')
+    assert several.next_action_plan == "click 1 2\nwait 5"
+    listed = parse_reflection_json('{"task_completed": false, "next_action_plan": ["click 1 2", "wait 5"]}')
+    assert listed.should_continue and listed.next_action_plan == "click 1 2\nwait 5"
+    assert parse_reflection_json('{"task_completed": true, "should_continue": false, "next_action_plan": null}').task_completed
+    for wrong in ("sorry", '{"answer": 1}', "[1]"):
+        with pytest.raises(ValueError):
+            parse_reflection_json(wrong)
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_a_text_that_runs_over_several_lines_is_kept_whole(size):
+    """A helper's report came as `say "Heading` and then a line for each hotel: only the heading arrived."""
+    from skydive_agent.actions.parser import LineActionParser
+
+    def read(reply):
+        parser = LineActionParser()
+        found = [c for i in range(0, len(reply), size) for c in parser.feed(reply[i:i + size])]
+        return [(c.verb, c.args.get("text", "")) for c in [*found, *parser.flush()] if "\n" not in c.raw]
+
+    assert read('say "Hotels\n\n- Plaka: 9.1\n- "Hermes", 8.9"\ndone "ok"') == [("say", 'Hotels\n\n- Plaka: 9.1\n- "Hermes", 8.9'), ("done", "ok")]
+    assert read('click 1 2\ntype “첫 줄\n둘째 줄”\npress enter\n') == [("click", ""), ("type", "첫 줄\n둘째 줄"), ("press", "")]
+    assert read('type "\nHi\n"') == [("type", "\nHi\n")]
+    assert read('remember skill "Trip: first\nthen"') == [("remember", "Trip: first\nthen")]
+    # As before: whole lines at once, and a forgotten quote swallows nothing
+    assert read("say \"It's a 5\" pipe\"\nsay 'x'\nclick 1 2") == [("say", "It's a 5\" pipe"), ("say", "x"), ("click", "")]
+    assert read('say "Hello\nclick 1 2\ndone "ok"') == [("say", "Hello"), ("click", ""), ("done", "ok")]
+    assert read('say "Hello\nworld') == [("say", "Hello\nworld")]
+    assert read('type 5" monitor\npress enter') == [("type", '5" monitor'), ("press", "")]
+    assert read('say "Screens\n- the 5" one\n- the 7" one"\ndone "ok"') == [("say", 'Screens\n- the 5" one\n- the 7" one'), ("done", "ok")]
+    assert read('label 10 20 "two\nlines" ttl=0\ndone "ok"') == [("label", "two\nlines"), ("done", "ok")]
+
+
+def test_mixed_up_replies_cost_nothing_that_was_right_in_them(tmp_path):
+    prose = '{"task_completed": false, "should_continue": true, "next_action_plan": "Click the Play button"}'
+    res, ran, _, seen = _run_mixed_up(tmp_path, [[prose + "\nclick 500 300"]], [_OVER])  # the command follows it
+    assert res["status"] == "completed" and ran == ["click 500 300"] and len(seen) == 2
+
+    for n, over in enumerate(("done", "`done`.", _OVER)):  # it is over, so it must not be told that nothing has been done
+        res, ran, _, seen = _run_mixed_up(tmp_path / str(n), [["click 1 2\n"], [over]], [prose, _OVER])
+        assert res["status"] == "completed" and ran in (["click 1 2"], ["click 1 2", 'done "ok"']) and [who for who, _ in seen] == ["act", "plan", "act", "plan"]
+
+    # The planner says in the other format that it is over: the result is not told twice
+    for n, reply in enumerate(('done "ok"', 'say "It is on"\ndone "ok"')):
+        res, ran, replies, seen = _run_mixed_up(tmp_path / f"p{n}", [['click 1 2\nsay "It is on"\ndone "ok"']], [reply])
+        assert res["status"] == "completed" and ran.count('say "It is on"') == 1 and len(seen) == 2
+        assert json.loads(replies[-1])["task_completed"]
+    # What a planner has to say at the end is said in full
+    for n, reply in enumerate((json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": 'say "Hotels:\n- A\n- B"\nSay no more.'}),
+                               'say "Hotels:"\nsay "A and B"\ndone "ok"')):
+        res, ran, _, seen = _run_mixed_up(tmp_path / f"say{n}", [["click 1 2\n"]], [reply])
+        assert res["status"] == "completed" and len(seen) == 2
+        assert ran[1:] == (['say "Hotels:\\n- A\\n- B"'] if n == 0 else ['say "Hotels:"', 'say "A and B"'])
+    res, ran, _, _ = _run_mixed_up(tmp_path / "again", [["click 1 2\n"], ["click 3 4\n"]], ["It needs a move.", "click 3 4", _OVER])
+    assert res["status"] == "completed" and ran == ["click 1 2", "click 3 4"]
+
+
+def test_commands_written_as_json_run_while_they_stream(tmp_path):
+    from skydive_agent.agent import runtime
+
+    began, fed = [], runtime.LineActionParser.feed
+    pieces = [json.dumps({"verb": "click", "x": n, "y": 1}) + "\n" for n in range(3)]
+
+    class Parser(runtime.LineActionParser):
+        def feed(self, chunk):
+            began.append(chunk)
+            return fed(self, chunk)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runtime, "LineActionParser", Parser)
+        res, ran, _, _ = _run_mixed_up(tmp_path, [pieces], [_OVER])
+    assert len(ran) == 3 and began[:3] == pieces

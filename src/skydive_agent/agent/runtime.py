@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import json
 import math
 import os
 import re
@@ -34,6 +35,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import (
     LineActionParser,
+    command_lines,
     hold_ms,
     known_app,
     match_instant_clear,
@@ -52,7 +54,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt, modes_prompt
-from .reflector import PostActionReflector, ReflectionReport
+from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
 if TYPE_CHECKING:
     from .team import AgentTeam
@@ -64,6 +66,7 @@ _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their r
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
+_REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -94,6 +97,10 @@ _DEEP_OUTPUT = (
     + "or only `escalate \"what to inspect\"` when you need a shell command or the archived memory "
     "(never output `noop` to a direct user request). No prose."
 )
+_NOT_A_COMMAND = (
+    "{mode} That was not a command, so nothing has been done. You are the one who acts now, not the planner: your reply is carried out "
+    "line by line, so you need no tools for it. Answer the message before it again, with command lines and nothing else."
+)
 _SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
 _BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = _UNSEEN_VERBS | {"say", "label", "caption", "done", "noop", "escalate"}
@@ -105,6 +112,23 @@ _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never 
 _CLICK_QUIET_S = 0.04  # How long it must hold still
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
+
+
+def _plan_in(reply: str) -> list[ActionCommand] | None:
+    """What to do now, if the acting model has answered in the planner's format: [] = nothing in it is a command. None = it has not."""
+    try:
+        said = parse_reflection_json(reply)
+        _, end = json.JSONDecoder(strict=False).raw_decode(reply, reply.index("{"))
+    except ValueError:
+        return None
+    after = LineActionParser()
+    if commands := [*after.feed(reply[end:]), *after.flush()]:  # it has gone on as it should
+        return commands
+    if said.task_completed:
+        return [ActionCommand("done", {"text": "ok"}, 'done "ok"')]
+    commands = command_lines(said.next_action_plan)
+    first = next((n for n, c in enumerate(commands) if c.verb not in _NON_GUI_VERBS), len(commands))
+    return commands[:first + 1]  # it has to see what the first one on the screen does
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -208,6 +232,8 @@ class SkyDiveRuntime:
         # Said during the user's task and not read by it yet; None = no such task is running
         self._heard_speech: list[str] | None = None
         self._added: list[str] = []  # by the user to the running task, and not read by it yet
+        self.awaits_rest = False  # of a request that breaks off
+        self.hears_user: Callable[[], bool] = lambda: False
 
     @property
     def session_id(self) -> str:
@@ -708,6 +734,16 @@ class SkyDiveRuntime:
         self._live_speech_event.set()
         self._live_stream_event.set()
         return True
+
+    async def _wait_for_rest(self) -> None:
+        """Until the user goes on with a request that broke off, which ends this run, or has been silent for a while."""
+        self.awaits_rest = True
+        began = quiet = time.monotonic()
+        while not self._cancel_event.is_set() and (now := time.monotonic()) - quiet < _REST_S and now - began < _REST_MAX_S:
+            if self.hears_user():
+                quiet = now
+            await asyncio.sleep(0.05)
+        self.awaits_rest = self._cancel_event.is_set()
 
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
@@ -1622,7 +1658,11 @@ class SkyDiveRuntime:
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])
-                        if cmd.verb == "wait":
+                        if cmd.verb == "wait" and cmd.args.get("rest") and not early_partial:
+                            t_w0 = time.perf_counter()
+                            await self._wait_for_rest()
+                            res = ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t_w0) * 1000.0)
+                        elif cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
@@ -1685,15 +1725,42 @@ class SkyDiveRuntime:
                         cmd_queue.put_nowait(instant_clear)
                     else:
                         stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
-                        async for delta in stream(action_messages):
-                            if self._cancel_event.is_set():
+                        for again in (False, True):
+                            given, head, held = False, "", ""  # held back: a line of the planner's format may look like a command
+                            async for delta in stream(action_messages):
+                                if self._cancel_event.is_set():
+                                    break
+                                raw_chunks.append(delta)
+                                head = (head + delta).lstrip()[:7]
+                                if head.startswith(("{", "```json")) and not given:
+                                    held += delta
+                                    if parse_action_line(held.lstrip().partition("\n")[0]) is None:
+                                        continue
+                                    delta, held = held, ""  # a command may be JSON too
+                                for cmd in parser.feed(delta):
+                                    given = True
+                                    cmd_queue.put_nowait(cmd)
+                            reply = "".join(raw_chunks).strip()
+                            planned = _plan_in(reply) if held else None
+                            if planned is None and not self._cancel_event.is_set():
+                                for cmd in [*parser.feed(held), *parser.flush()]:
+                                    given = True
+                                    cmd_queue.put_nowait(cmd)
+                            if given or not planned and (
+                                ephemeral_probe or reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
+                            ):
                                 break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set():
-                            for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                            # What was no command is not kept: a model that sees it among its earlier replies writes the next one like it
+                            raw_chunks.clear()
+                            parser = LineActionParser()
+                            if planned:
+                                raw_chunks.append("\n".join(c.raw for c in planned))
+                                for cmd in planned:
+                                    cmd_queue.put_nowait(cmd)
+                                break
+                            if not again:
+                                action_messages = [*action_messages, {"role": "assistant", "content": reply},
+                                                   {"role": "user", "content": _NOT_A_COMMAND.format(mode=mode_tag)}]
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -2245,9 +2312,12 @@ class SkyDiveRuntime:
                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
                     # bubble directly to the user so the answer is never silently dropped!
                     plan_txt = (decision.next_action_plan or "").strip()
-                    if plan_txt:
-                        say_cmd = parse_action_line(plan_txt.splitlines()[0])
-                        if say_cmd is not None and say_cmd.verb in ("say", "label") and say_cmd.args.get("text"):
+                    if plan_txt and parse_action_line(plan_txt.partition("\n")[0]) is not None:
+                        parser = LineActionParser()
+                        for n, say_cmd in enumerate([*parser.feed(plan_txt), *parser.flush()]):
+                            # After the first line, prose like "Say no more" is not meant to be said
+                            if say_cmd.verb not in ("say", "label") or not say_cmd.args.get("text") or n and '"' not in say_cmd.raw:
+                                break
                             if say_cmd.verb == "say":
                                 await self._emit("assistant.reply", step=step, text=str(say_cmd.args["text"]))
                             await self._emit("action.emit", step=step, raw=say_cmd.raw, verb=say_cmd.verb, args=say_cmd.args)

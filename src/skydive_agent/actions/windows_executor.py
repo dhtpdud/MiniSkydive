@@ -1113,18 +1113,28 @@ def _find_windows_shortcut(name: str) -> str | None:
     return best_partial
 
 
-def open_in_new_window(url: str) -> bool:
-    """Show a web page in a window of its own, in the user's browser. False = it is not known how this browser does that."""
+def users_browser() -> str:
+    """The program that shows the user's web pages, or "" if it is not known how this one opens a window."""
     size = wintypes.DWORD(1024)
     exe = ctypes.create_unicode_buffer(size.value)
     # ASSOCSTR_EXECUTABLE
     if ctypes.windll.shlwapi.AssocQueryStringW(0, 2, "https", "open", exe, ctypes.byref(size)):  # type: ignore[attr-defined]
+        return ""
+    known = ("chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe")
+    return exe.value if os.path.basename(exe.value).lower() in known else ""
+
+
+def open_in_new_window(url: str) -> bool:
+    """Show a web page in a window of its own, in the user's browser. False = it is not known how this browser does that."""
+    if not (exe := users_browser()):
         return False
-    name = os.path.basename(exe.value).lower()
-    if name not in ("chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe"):
-        return False
-    subprocess.Popen([exe.value, "-new-window" if name == "firefox.exe" else "--new-window", url])
+    subprocess.Popen([exe, "-new-window" if exe.lower().endswith("firefox.exe") else "--new-window", url])
     return True
+
+
+def open_in_front_window(url: str) -> None:
+    """Show a web page in a tab of that window of the user's browser that was in front last."""
+    subprocess.Popen([users_browser(), url])
 
 
 class WindowsExecutor:

@@ -479,6 +479,10 @@ def render_icon(name: str, size: int, color_hex: str, *, bg_hex: str | None = No
     elif name == "close":
         d.line([p(0.28, 0.28), p(0.72, 0.72)], fill=col, width=max(2, int(lw * 1.15)))
         d.line([p(0.72, 0.28), p(0.28, 0.72)], fill=col, width=max(2, int(lw * 1.15)))
+    elif name == "info":
+        d.ellipse([p(.08, .08), p(.92, .92)], outline=col, width=lw)
+        d.line([p(.50, .45), p(.50, .72)], fill=col, width=int(lw * 1.2))
+        d.ellipse([p(.43, .25), p(.57, .39)], fill=col)
     elif name == "warning":
         d.polygon([p(0.50, 0.16), p(0.88, 0.82), p(0.12, 0.82)], outline=col, width=lw)
         d.line([p(0.50, 0.40), p(0.50, 0.62)], fill=col, width=lw)

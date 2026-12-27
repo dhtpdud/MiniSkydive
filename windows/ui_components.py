@@ -123,6 +123,12 @@ def talks(mode, profiles):
     return any(p["id"] == mode["fast_profile"] and p["dialect"] in REALTIME for p in profiles)
 
 
+def able_modes(modes, profiles):
+    """The modes a sub-agent or the task manager can work in: a realtime AI, or one without an address or model, cannot be called."""
+    ids = {p["id"] for p in profiles if p["model"] and acting_llm(p, {})}
+    return [m for m in modes if {m["fast_profile"], m["planner_profile"] or m["fast_profile"]} <= ids]
+
+
 def brain_modes(saved):
     """The chosen mode as the brain takes it, and every other one with its AIs: a sub-agent may work in any of them.
 
@@ -131,16 +137,16 @@ def brain_modes(saved):
     keys, profiles, modes = saved.get("api_keys") or {}, saved["profiles"], saved["modes"]
     acting = next((p for p in profiles if p["id"] == saved.get("fast_profile")), None)
     ais = [p for p in profiles if p["model"] and acting_llm(p, keys)]
-    ids, chosen = {p["id"] for p in ais}, saved.get("mode") or saved.get("agent_mode", "normal")
+    chosen, manager = saved.get("mode") or saved.get("agent_mode", "normal"), saved.get("task_manager")
     return {
         "agent_mode": saved.get("agent_mode", "normal"),
         "fast_llm": None if saved.get("agent_mode") == "deep" else acting_llm(acting, keys),  # solo: one model alone
         **({"own_screen": saved["own_screen"] == "1", "max_agents": int(saved["max_agents"])} if "max_agents" in saved else {}),
         **({"max_tasks": int(saved["max_tasks"])} if "max_tasks" in saved else {}),
         "profiles": [{"id": p["id"], "name": p["name"], **profile_llm(p, keys)} for p in ais],
-        "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen,
+        "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen, "manages": m["id"] == manager,
                    **{k: m[k] for k in ("agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")}}
-                  for m in modes if {m["fast_profile"], m["planner_profile"] or m["fast_profile"]} <= ids],
+                  for m in able_modes(modes, profiles)],
     }
 
 
@@ -168,7 +174,7 @@ _FILE_FORM = {
     "mode": r"\w*",
     # Of the chosen mode. The phone app and older versions know only these.
     "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*", "common_instructions": ".*",
-    "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}",
+    "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}", "task_manager": r"\w*",
     "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
     "device_target": r"\w+", "wake_enabled": "[01]", "wake_words": ".*", "wake_idle": r"\d{1,4}(\.\d+)?",
     "wake_standby": "[01]",
@@ -678,7 +684,8 @@ class RichWindowsUIMixin:
         self._aim_tools()
         self._show_tip(self._tools[name][0] if hover else None, "tip_" + name)
 
-    def _show_tip(self, label, key=""):
+    def _show_tip(self, label, key="", text=""):
+        """The name of a tool above the bar, or `text` beside its (i) in the settings."""
         if self._tip_timer:
             self.root.after_cancel(self._tip_timer)
             self._tip_timer = None
@@ -689,17 +696,47 @@ class RichWindowsUIMixin:
         def show_tip():
             self._tip_timer = None
             win = self._tip = self._floating_window()
-            inner = self._panel(win, radius=7, inset=9, top=5)
-            self._label(inner, self._t(key), 12).pack()
+            if text:  # it lies on a window of the same color, so it needs a line around it
+                win.configure(bg=self.p["switch_off"])
+                inner = self.tk.Frame(win, bg=self.p["card_bg"], padx=self._sp(9), pady=self._sp(6))
+                inner.pack(padx=1, pady=1)
+            else:
+                inner = self._panel(win, radius=7, inset=9, top=5)
+            self._label(inner, text or self._t(key), 12, wraplength=self._sp(300), justify="left").pack()
             win.update_idletasks()
+            if text:  # within the window that the (i) is in, which may be on another monitor than the bar
+                around, w, h = label.winfo_toplevel(), win.winfo_reqwidth(), win.winfo_reqheight()
+                x = max(around.winfo_rootx(), min(label.winfo_rootx(), around.winfo_rootx() + around.winfo_width() - w))
+                y = label.winfo_rooty() + label.winfo_height() + self._sp(4)
+                if y + h > around.winfo_rooty() + around.winfo_height():
+                    y = label.winfo_rooty() - h - self._sp(4)
+                win.geometry(f"+{x}+{y}")
+                win.deiconify()
+                return
             x = min(self._area[2] - win.winfo_reqwidth(), label.winfo_rootx()
                     + (label.winfo_width() - win.winfo_reqwidth()) // 2)
             y = self._bar_xy[1] - win.winfo_reqheight() - self._sp(4)
             win.geometry(f"+{max(0, x)}+{max(0, y)}")
             win.deiconify()
 
-        if label and not self._active_drawer:
-            self._tip_timer = self.root.after(520, show_tip)
+        if label and (text or not self._active_drawer):
+            self._tip_timer = self.root.after(150 if text else 520, show_tip)
+
+    def _info(self, parent, text):
+        """An (i) that explains what it stands beside."""
+        icon = self._label(parent, cursor="hand2", takefocus=True)
+
+        def show(on):
+            _set_image(icon, theme.render_icon("info", self._sp(14), self.p["action" if on else "secondary"]))
+            self._show_tip(icon if on else None, text=text)
+
+        _set_image(icon, theme.render_icon("info", self._sp(14), self.p["secondary"]))
+        for seq in ("<Enter>", "<FocusIn>", "<Button-1>"):
+            icon.bind(seq, lambda _e: show(True))
+        for seq in ("<Leave>", "<FocusOut>"):
+            icon.bind(seq, lambda _e: show(False))
+        icon.bind("<Destroy>", lambda _e: self._show_tip(None))
+        icon.pack(side="left", padx=(self._sp(5), 0))
 
     def _redraw_rich_bar(self):
         sp, p, w, h, row = self._sp, self.p, self._bar_w, self._bar_h, self._row_y
@@ -1266,6 +1303,7 @@ class RichWindowsUIMixin:
             canvas.configure(scrollregion=(0, 0, e.width, max(e.height, inner.winfo_reqheight())))
 
         def wheel(e):
+            self._show_tip(None)  # it would stay behind
             if inner.winfo_height() > canvas.winfo_height():
                 canvas.yview_scroll(-int(e.delta / 120), "units")
 
@@ -1357,7 +1395,7 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "max_tasks": "8", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "max_tasks": "1", "task_manager": "", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "echo_outputs": self.echo_outputs, "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
@@ -1441,7 +1479,7 @@ class RichWindowsUIMixin:
         threading.Thread(target=run, daemon=True).start()
 
     def _settle_modes(self):
-        """No mode may name an AI that is gone."""
+        """No mode may name an AI that is gone, and no setting a mode that is."""
         ids = [p["id"] for p in self._profiles]
         for m in (*self._modes, *self._made_modes):
             if m["fast_profile"] not in ids:
@@ -1449,6 +1487,8 @@ class RichWindowsUIMixin:
             if m["planner_profile"] not in ids:
                 m["planner_profile"] = ""  # the same as the acting one
         self._form["mode"].set(self._mode()["id"])
+        if self._form["task_manager"].get() not in [m["id"] for m in self._modes]:
+            self._form["task_manager"].set("")
         self._load_mode()
 
     def _settle_roles(self):
@@ -1590,7 +1630,7 @@ class RichWindowsUIMixin:
         if self._open_mode == mode["id"]:
             self._open_mode = ""
         self._modes.remove(mode)
-        self._form["mode"].set(self._mode()["id"])
+        self._settle_modes()
 
     def _live(self, mode):
         """The mode as typed so far, if it is the one being edited."""
@@ -1734,6 +1774,8 @@ class RichWindowsUIMixin:
                   if not k.startswith("wake_") and k not in (*_PROFILE, "token", *_MODE) and (k != "asr_api_key" or v.get().strip())}
         record["max_agents"] = record["max_agents"] or "0"
         record["max_tasks"] = str(int(record["max_tasks"] or 0) or 1)
+        for k in ("max_agents", "max_tasks"):
+            f[k].set(record[k])
         record.update(self._used())
         if not quick:
             words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
@@ -2006,19 +2048,26 @@ class RichWindowsUIMixin:
         self._save_settings_fn({"theme": pref})
         self._change_appearance()
 
-    def _group(self, parent, key):
-        self._label(parent, self._t(key), 12, color="secondary", bold=True).pack(
-            anchor="w", padx=self._sp(3), pady=(self._sp(14), self._sp(6)))
+    def _group(self, parent, key, tip=""):
+        head = self._frame(parent)
+        head.pack(anchor="w", padx=self._sp(3), pady=(self._sp(14), self._sp(6)))
+        self._label(head, self._t(key), 12, color="secondary", bold=True).pack(side="left")
+        if tip:
+            self._info(head, tip)
         return self._panel(parent)
 
-    def _row(self, parent, label="", height=40):
+    def _row(self, parent, label="", height=40, tip=""):
         if parent.winfo_children():
             self._rule(parent)
         row = self._frame(parent, height=self._sp(height))
         row.pack(fill="x")
         row.pack_propagate(False)
         if label:
-            self._label(row, self._t(label), 13).pack(side="left", padx=(0, self._sp(12)))
+            title = self._frame(row)
+            title.pack(side="left", padx=(0, self._sp(12)))
+            self._label(title, self._t(label), 13).pack(side="left")
+            if tip:
+                self._info(title, tip)
         return row
 
     def _entry(self, row, key, *, width=None, placeholder=""):
@@ -2140,16 +2189,18 @@ class RichWindowsUIMixin:
 
     def _api_fields(self, parent, *, quick=False):
         sp, t, f = self._sp, self._t, self._form
-        def titled(parent, label):
+        def titled(parent, label, tip=""):
             row = self._row(parent, height=37)
             title = self._frame(row, width=sp(110), height=sp(30))
             title.pack(side="left")
             title.pack_propagate(False)
             self._label(title, t(label), 12, color="secondary").pack(side="left")
+            if tip:
+                self._info(title, tip)
             return row
 
-        def field(parent, label, key, hint=""):
-            self._entry(titled(parent, label), key, placeholder=hint)
+        def field(parent, label, key, hint="", tip=""):
+            self._entry(titled(parent, label, tip), key, placeholder=hint)
 
         def pick(key):
             def apply(value):
@@ -2158,30 +2209,24 @@ class RichWindowsUIMixin:
                 self._refresh_form()
             return apply
 
-        def describe(parent, key, **kw):
-            self._label(parent, t(key, **kw), 12, color="secondary", wraplength=sp(330 if quick else 420),
-                        justify="left").pack(anchor="w", pady=(0, sp(7)))
-
         if quick:
             self._mode_combo(titled(parent, "grp_default_mode"))
             self._label(parent, self._mode_summary(self._mode()), 12, color="secondary", wraplength=sp(330),
                         justify="left").pack(anchor="w", pady=(0, sp(7)))
         else:
             default = self._group(parent, "grp_default_mode")
-            self._mode_combo(titled(default, "lbl_mode"))
-            describe(default, "desc_default_mode")
+            self._mode_combo(titled(default, "lbl_mode", t("desc_default_mode")))
             if not talks(self._live(self._mode()), self._profiles):
-                self._own_screen_fields(default, pick, describe)
-            self._mode_list(self._group(parent, "grp_modes"), titled, pick, describe)
+                self._own_screen_fields(default, pick)
+            self._mode_list(self._group(parent, "grp_modes"), titled, pick)
             self._profile_list(self._group(parent, "grp_profiles"), titled, pick)
 
         asr = parent if quick else self._group(parent, "grp_asr")
-        row = self._row(asr, "lbl_asr_short" if quick else "lbl_asr_engine", 41)
+        local = f["asr_mode"].get() == "local"
+        row = self._row(asr, "lbl_asr_short" if quick else "lbl_asr_engine", 41, t("desc_asr_local") if local else "")
         self._segmented(row, [("local", t("asr_local")), ("http", t("asr_remote"))],
                         f["asr_mode"].get(), pick("asr_mode"))
-        if f["asr_mode"].get() == "local":
-            self._label(asr, t("desc_asr_local"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
-        else:
+        if not local:
             field(asr, "lbl_asr_endpoint", "asr_endpoint", "https://…")
             field(asr, "lbl_asr_model", "asr_model")
             field(asr, "lbl_asr_key", "asr_api_key", t("lbl_key_placeholder"))
@@ -2192,24 +2237,20 @@ class RichWindowsUIMixin:
             self._segmented(self._row(asr, "lbl_wake", 41), [("1", t("opt_on")), ("0", t("opt_off"))],
                             wake, pick("wake_enabled"))
             if wake == "1":
-                field(asr, "lbl_wake_words", "wake_words")
-            self._label(asr, t("desc_wake_on" if wake == "1" else "desc_wake_off"), 12, color="secondary",
-                        wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
-            if wake == "1":
+                field(asr, "lbl_wake_words", "wake_words", tip=t("desc_wake_on"))
                 self._segmented(self._row(asr, "lbl_wake_idle", 41),
                                 [(s, t("opt_seconds", n=s)) for s in sorted({"10", "30", "60", "180", idle}, key=float)],
                                 idle, pick("wake_idle"))
-                self._segmented(self._row(asr, "lbl_wake_standby", 41), [("1", t("opt_on")), ("0", t("opt_off"))],
+                self._segmented(self._row(asr, "lbl_wake_standby", 41, t("desc_wake_standby")), [("1", t("opt_on")), ("0", t("opt_off"))],
                                 f["wake_standby"].get(), pick("wake_standby"))
-                self._label(asr, t("desc_wake_standby"), 12, color="secondary",
-                            wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
-        self._output_list(asr, describe)
-        row = self._row(asr, "lbl_my_voice", 42)
+            else:
+                self._warning(asr, "desc_wake_off")
+        self._output_list(asr)
+        row = self._row(asr, "lbl_my_voice", 42, t("desc_my_voice"))
         if self.voice_enrolled:
             self._button(row, t("btn_clear"), lambda: self._enroll_voice("delete"), kind="danger").pack(side="right")
         self._button(row, t("btn_enroll_again" if self.voice_enrolled else "btn_enroll"),
                      lambda: self._enroll_voice("start")).pack(side="right", padx=(0, sp(7)))
-        self._label(asr, t("desc_my_voice"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
         row = self._row(self._group(parent, "grp_capture"), height=42)
         for name, key, unit in (("lbl_cap_edge", "capture_max_edge", "px"), ("lbl_cap_quality", "capture_jpeg_quality", "%")):
             part = self._frame(row)
@@ -2218,7 +2259,7 @@ class RichWindowsUIMixin:
             self._label(part, unit, 12, color="secondary").pack(side="right", padx=(sp(5), sp(4)))
             self._entry(part, key, width=63)
 
-    def _output_list(self, parent, describe):
+    def _output_list(self, parent):
         """Whose sound the microphone does not hear. The ids are only of this PC, so no exported file has them."""
         t, sp, var = self._t, self._sp, self._form["echo_outputs"]
         chosen = [ident for ident in var.get().split(",") if ident]
@@ -2234,9 +2275,10 @@ class RichWindowsUIMixin:
                 self._notice = "unsaved"
                 self._refresh_form()
 
-        self._button(self._row(parent, "lbl_echo", 42), t("btn_echo_done") if self._outputs else t("btn_echo", n=len(chosen)),
+        self._button(self._row(parent, "lbl_echo", 42, t("desc_echo_on")), t("btn_echo_done") if self._outputs else t("btn_echo", n=len(chosen)),
                      unfold).pack(side="right")
-        describe(parent, "desc_echo_on" if chosen else "desc_echo_off")
+        if not chosen:
+            self._warning(parent, "desc_echo_off")
         if self._outputs:
             default, connected, missing = self._outputs
             names = {DEFAULT_OUTPUT: t("opt_echo_default", name=default), **connected,
@@ -2253,13 +2295,15 @@ class RichWindowsUIMixin:
         self._names_combo(row, "mode_name", lambda: [(m["mode_name"], m["id"] == self._open_mode) for m in self._modes],
                           lambda: self._modes.index(self._mode()), choose)
 
-    def _mode_list(self, group, titled, pick, describe):
+    def _mode_list(self, group, titled, pick):
         """Every mode as one line; the open one unfolds into its fields. None of this changes which one is used."""
         sp, t = self._sp, self._t
 
         def change(action, *args, **values):
+            manager = self._form["task_manager"].get()
             self._edit_mode(action(*args, **values) or self._open_mode)
-            self._notice, self._show_open = "unsaved", "mode_name"
+            gone = manager != self._form["task_manager"].get() and self._several_tasks()
+            self._notice, self._show_open = "manager_deleted" if gone else "unsaved", "mode_name"
             self._refresh_form()
 
         def fold(ident):
@@ -2274,7 +2318,7 @@ class RichWindowsUIMixin:
             self._fold_row(group, "mode_name", m["mode_name"], self._mode_summary(m), opened, lambda i=m["id"]: fold(i), buttons,
                            mark=t("mark_default") if m is self._mode() else "")
             if opened:
-                self._mode_fields(group, titled, pick, describe)
+                self._mode_fields(group, titled, pick)
         for made in self._made_modes:
             row = self._row(group, height=43)
             for keep, label, kind in ((False, "btn_discard", "danger"), (True, "btn_keep", "link")):
@@ -2286,50 +2330,77 @@ class RichWindowsUIMixin:
         self._button(self._row(group, height=43), t("btn_add_mode"), lambda: change(self._add_mode, self._mode(), **new),
                      kind="link").pack(side="left")
 
-    def _mode_fields(self, group, titled, pick, describe):
+    def _mode_fields(self, group, titled, pick):
         sp, t, f = self._sp, self._t, self._form
         self._entry(titled(group, "lbl_profile_name"), "mode_name")
         realtime = self._role("fast_profile")["dialect"] in REALTIME
         if not realtime:
-            self._entry(titled(group, "lbl_use_for"), "use_for", placeholder=t("ph_use_for"))
-            describe(group, "desc_use_for")
-            self._segmented(titled(group, "lbl_method"), [(m, t("method_" + m)) for m in ("normal", "deep")],
+            self._entry(titled(group, "lbl_use_for", t("desc_use_for")), "use_for", placeholder=t("ph_use_for"))
+            methods = "\n".join(f"{t('method_' + m)}: {t('desc_agent_mode_' + m)}" for m in ("normal", "deep"))
+            self._segmented(titled(group, "lbl_method", methods), [(m, t("method_" + m)) for m in ("normal", "deep")],
                             f["agent_mode"].get(), pick("agent_mode"))
-            describe(group, "desc_agent_mode_" + f["agent_mode"].get())
         self._profile_combo(titled(group, "lbl_acting"), "fast_profile", pick("fast_profile"))
         if not realtime and f["agent_mode"].get() == "normal":
-            self._profile_combo(titled(group, "lbl_planning"), "planner_profile", pick("planner_profile"))
-            if not self._role("planner_profile"):
-                describe(group, "desc_roles")
+            self._profile_combo(titled(group, "lbl_planning", t("desc_roles")), "planner_profile", pick("planner_profile"))
         self._rule(group)
         self._label(group, t("lbl_common_instructions"), 12, color="secondary").pack(anchor="w", pady=(sp(8), 0))
         self._text_box(group, "common_instructions", t("ph_common_instructions"))
 
-    def _own_screen_fields(self, group, pick, describe):
+    def _own_screen_fields(self, group, pick):
         """Only the mode in use hands out jobs, so these are not part of a mode."""
-        sp, t, var, allowed = self._sp, self._t, self._form["max_agents"], self._form["own_screen"].get()
+        allowed = self._form["own_screen"].get()
         for key in ("max_tasks", "max_agents"):
-            entry = self._entry(self._row(group, "lbl_" + key, 41), key, width=63)
+            entry = self._entry(self._row(group, "lbl_" + key, 41, self._t("desc_" + key)), key, width=63)
             entry.configure(validate="key", validatecommand=(self.root.register(
                 lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
-            describe(group, "desc_" + key)
-        holder = self._frame(group)
-        holder.pack(fill="x")
-        warning = self._label(holder, t("warn_max_agents"), 12, color="amber", wraplength=sp(420), justify="left")
+            if key == "max_tasks":
+                self._manager_fields(self._part_while(group, key, self._several_tasks), pick)
+        self._warning(self._part_while(group, "max_agents", lambda: int(self._form["max_agents"].get() or 0) >= _MANY_AGENTS),
+                      "warn_max_agents")
+        self._segmented(self._row(group, "lbl_own_screen", 41, self._t("desc_own_screen")),
+                        [("1", self._t("opt_allow")), ("0", self._t("opt_deny"))], allowed, pick("own_screen"))
 
-        def warn(*_):
-            if int(var.get() or 0) >= _MANY_AGENTS:
-                warning.pack(anchor="w", pady=(0, sp(7)))
+    def _part_while(self, group, key, wanted):
+        """A part of the form that is there only while `wanted()`, also while the user is still typing into the field `key`."""
+        var, holder = self._form[key], self._frame(group)
+        holder.pack(fill="x")
+        part = self._frame(holder)
+
+        def show(*_):
+            if wanted():
+                part.pack(fill="x")
             else:
-                warning.pack_forget()
+                part.pack_forget()
                 holder.configure(height=1)  # an emptied frame keeps its size
 
-        warn()
-        trace = var.trace_add("write", warn)
-        entry.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
-        self._segmented(self._row(group, "lbl_own_screen", 41), [("1", t("opt_allow")), ("0", t("opt_deny"))],
-                        allowed, pick("own_screen"))
-        describe(group, "desc_own_screen")
+        show()
+        trace = var.trace_add("write", show)
+        holder.bind("<Destroy>", lambda _e: var.trace_remove("write", trace))
+        return part
+
+    def _warning(self, parent, key):
+        self._label(parent, self._t(key), 12, color="amber", wraplength=self._sp(420), justify="left").pack(
+            anchor="w", pady=(0, self._sp(7)))
+
+    def _several_tasks(self):
+        return int(self._form["max_tasks"].get() or 0) > 1
+
+    def _manager_able(self):
+        """Whether the mode chosen as task manager can be that, as typed so far. If not, the brain never hears of it."""
+        profiles = [self._edited() if p["id"] == self._open else p for p in self._profiles]
+        return all(able_modes([self._live(m)], profiles) for m in self._modes if m["id"] == self._form["task_manager"].get())
+
+    def _manager_fields(self, group, pick):
+        """Who hears and hands out the user's requests while tasks run."""
+        def ids():
+            return ["", *(m["id"] for m in self._modes)]
+
+        self._frame(group).pack()  # so that the row draws a line above itself
+        self._names_combo(self._row(group, "lbl_task_manager", 41, self._t("desc_task_manager")), "mode_name",
+                          lambda: [(self._t("opt_manager_auto"), False), *((m["mode_name"], m["id"] == self._open_mode) for m in self._modes)],
+                          lambda: ids().index(self._form["task_manager"].get()), lambda i: pick("task_manager")(ids()[i]))
+        if not self._manager_able():
+            self._warning(group, "warn_task_manager")
 
     def _names_combo(self, row, typed, options, chosen, on_pick):
         """A drop-down of names. `options()`: (name, whether it is being changed in the field `typed` right now)."""
@@ -2497,6 +2568,7 @@ class RichWindowsUIMixin:
     def _open_rich_settings_dialog(self, *, active_tab="api"):
         self._tool_hover("settings", False)
         self._settings_tab = active_tab
+        self._show_tip(None)  # the AI may open another tab while one is shown
         if self._settings_win is None:
             self._settings_win = self._window(self._t("settings_title"), 680, 500)
             self._settings_win.protocol("WM_DELETE_WINDOW", self._close_settings)
@@ -2608,7 +2680,7 @@ class RichWindowsUIMixin:
         if tab == "api":
             # The fields follow their variables by themselves, apart from the hint in a blank one and the text boxes.
             return ([f[k].get() for k in ("url", "dialect", "effort", "web_search", "asr_mode", "wake_enabled", "wake_idle",
-                                          "wake_standby", "mode", "own_screen", "echo_outputs",
+                                          "wake_standby", "mode", "own_screen", "task_manager", "echo_outputs",
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
                     self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode],
@@ -2731,10 +2803,8 @@ class RichWindowsUIMixin:
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
         self._switch(self._row(group, "sw_thoughts", 42), "show_thoughts")
         self._switch(self._row(group, "sw_recordings", 42), "show_in_recordings")
-        self._switch(self._row(group, "sw_keep_requests", 42), "keep_requests_enabled")
-        self._label(group, t("desc_keep_requests"), 12, color="secondary", wraplength=sp(420),
-                    justify="left").pack(anchor="w", pady=(0, sp(7)))
-        group = self._group(body, "grp_routes")
+        self._switch(self._row(group, "sw_keep_requests", 42, t("desc_keep_requests")), "keep_requests_enabled")
+        group = self._group(body, "grp_routes", t("desc_routes"))
 
         def choose(key):
             def apply(value):
@@ -2748,8 +2818,6 @@ class RichWindowsUIMixin:
             current = getattr(self, key)
             self._segmented(self._row(group, "lbl_" + key, 43),
                             [(str(n), t(opt, n=n)) for n in sorted({*choices, current})], str(current), choose(key))
-        self._label(group, t("desc_routes"), 12, color="secondary", wraplength=sp(420),
-                    justify="left").pack(anchor="w", pady=(0, sp(7)))
         group = self._group(body, "grp_backup")
         row = self._row(group, "lbl_export", 46)
         self._button(row, t("btn_export"), self._export_settings).pack(side="right")
@@ -2770,19 +2838,9 @@ class RichWindowsUIMixin:
         sp, t = self._sp, self._t
         group = self._group(body, "perm_group")
         elevated = sys.platform == "win32" and is_windows_admin_or_high_integrity()
-
-        def row(key, detail):
-            holder = self._row(group, height=88)
-            info = self._frame(holder)
-            info.pack(side="left")
-            self._label(info, t(key), 13, bold=True).pack(anchor="w")
-            self._label(info, t(detail), 12, color="secondary", wraplength=sp(265),
-                        justify="left").pack(anchor="w", pady=(sp(4), 0))
-            return holder
-
-        mic = row("perm_mic", "perm_mic_desc")
+        mic = self._row(group, "perm_mic", 46, t("perm_mic_desc"))
         self._button(mic, t("btn_open_privacy"), lambda: webbrowser.open("ms-settings:privacy-microphone")).pack(side="right")
-        admin = row("perm_uipi", "perm_uipi_elev" if elevated else "perm_uipi_std")
+        admin = self._row(group, "perm_uipi", 46, t("perm_uipi_elev" if elevated else "perm_uipi_std"))
 
         def restart():
             if relaunch_windows_as_admin():

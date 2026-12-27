@@ -1790,6 +1790,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     self.ui_queue.put(("cursor", (cx, cy, str(d.get("verb") or "move"))))
                             elif etype == "error":
                                 err_msg = str(d.get("message") or "").strip()
+                                if d.get("code") == "task_manager":
+                                    err_msg = tr(resolve_language(self.ui_language_pref), "msg_request_not_done")
                                 if err_msg:
                                     self.ui_queue.put(("say", err_msg[:180]))
                             elif etype == "media.frame.request":

@@ -215,6 +215,7 @@ class ModeProfile:
     use_for: str = ""
     common_instructions: str = ""
     chosen: bool = False
+    manages: bool = False  # the user wants this one as task manager; if none is, the AI chooses
 
 
 @dataclass
@@ -224,7 +225,7 @@ class AgentConfig:
     mode: str = "normal"  # "normal" (`llm.fast` acts, `llm` plans and checks) | "deep" (`llm` picks every action)
     common_instructions: str = ""  # The user's own words for every model
     own_screen: bool = True  # An agent that needs a mouse and keyboard may open the AI's own screen for it (Windows)
-    max_tasks: int = 8  # The most requests worked on at once, each with a lead of its own. 1 = a new one takes the place of the last
+    max_tasks: int = 1  # The most requests worked on at once, each with a lead of its own. 1 = a new one takes the place of the last
     max_agents: int = 3  # The most sub-agents at work at once. 0 = none, the AI does it alone, and only on its own screen
     profiles: list[AIProfile] = field(default_factory=list)  # Sent by the client, as are the modes
     modes: list[ModeProfile] = field(default_factory=list)

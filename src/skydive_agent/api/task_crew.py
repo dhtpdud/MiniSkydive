@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from ..actions.executor import make_platform_executor
 from ..agent.manager import TaskManager, choose_manager
 from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
-from ..agent.runtime import _NOTE_VERBS, SkyDiveRuntime
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam, config_of
 from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
 from ..config import ModeProfile
@@ -34,6 +35,11 @@ _MEANWHILE = (
     "Your task: {request}\nAdded now: {text}"
 )
 _AGAIN = "The user comes back to a task of yours that had ended.\nThe task was: {request}\nWhat they want now: {text}"
+_TAKEN_OVER = (
+    "You take over a task from another agent, which is busy with something else.\nThe task was: {request}\n"
+    "What that agent told the user about it:\n{said}\nWhat its helpers had found out for it:\n{found}\nWhat the user wants now: {text}"
+)
+_SAID, _FOUND = 12_000, 30_000  # characters of what a lead has told the user, and of its helpers' reports: the last ones
 
 
 @dataclass(eq=False)
@@ -51,6 +57,9 @@ class Task:
     lead: Lead
     outcome: str = ""  # "" = it is not over
     said: str = ""
+    found: str = ""  # by its helpers
+    told: bool = False  # the last thing its lead has done was to tell the user something
+    unsaid: str = ""  # else what it has put into its `done`, which nobody sees
 
 
 @dataclass(eq=False)
@@ -59,6 +68,7 @@ class TaskCrew:
     default: Lead
     room: Any = None  # who has which window on the user's screen, once there is a task
     manager: TaskManager | None = None
+    _outdated: bool = False  # the settings have changed since it was chosen
     _tasks: list[Task] = field(default_factory=list)
     _leads: list[Lead] = field(default_factory=list)  # besides the default agent, the oldest first
     _unheard: list[tuple[str, bool, bool]] = field(default_factory=list)  # until there is a task manager
@@ -94,7 +104,7 @@ class TaskCrew:
     @property
     def takes_requests(self) -> bool:
         """Whether a request goes to the task manager, since something is going on already."""
-        return any(map(self._runs, self._tasks))  # also if `enabled` was turned off meanwhile
+        return self.deciding or any(map(self._runs, self._tasks))  # also if `enabled` was turned off meanwhile
 
     @property
     def deciding(self) -> bool:
@@ -133,6 +143,12 @@ class TaskCrew:
     def see(self, lead: Lead, frame: ScreenFrame | None) -> ScreenFrame | None:
         return self.room.view(lead.name, frame) if frame is not None and self.shares() else frame
 
+    async def look(self, lead: Lead, seq: int) -> ScreenFrame | None:
+        """Take a new screenshot for this lead."""
+        if self.room is not None:
+            await self.room.uncover(lead.name)
+        return await asyncio.to_thread(self.see, lead, await self.session._capture_fresh_frame(seq))
+
     # The life of a task
 
     def begin(self, task_id: str, title: str, request: str, *, goes_on: bool) -> None:
@@ -147,11 +163,12 @@ class TaskCrew:
                 if old.lead is self.default:
                     old.outcome = old.outcome or "superseded"
             self._tasks.append(Task(task_id, title, request, self.default))
+            self.room.leads.add(self.default.name)
         else:
             task.outcome = ""
             if not goes_on:  # the user went on speaking
                 task.title, task.request = title, request
-        self.room.leads.add(self.default.name)
+            self.room.join(self.default.name)
 
     def ended(self, task_id: str, outcome: str) -> None:
         """Its card has been closed."""
@@ -161,7 +178,7 @@ class TaskCrew:
         task.outcome = outcome
         self.room.release(task.lead.name)
         if task.lead is not self.default:
-            self._news.append(f'- Another agent of yours led the task "{task.title}" ({outcome}). It said: {task.said or "nothing"}')
+            self._news.append(f'- Another agent of yours led the task "{task.title}" ({outcome}). It said: {task.said[-1500:] or "nothing"}')
         idle = [lead for lead in self._leads if self.task_of(lead) is None]
         for lead in idle[:-_KEPT_LEADS]:
             self._leads.remove(lead)
@@ -170,7 +187,11 @@ class TaskCrew:
 
     def said(self, lead: Lead, text: str) -> None:
         if task := self.task_of(lead):
-            task.said = text[:1500]
+            task.said = f"{task.said}\n{text}".strip()[-_SAID:]
+
+    def found(self, lead: Lead, reports: str) -> None:
+        if task := self.task_of(lead):
+            task.found = f"{task.found}\n{reports}".strip()[-_FOUND:]
 
     def news(self) -> str:
         """What the default agent has to know of the rest, before its next request."""
@@ -200,7 +221,7 @@ class TaskCrew:
         lead = Lead(name, None)  # type: ignore[arg-type]
 
         async def look(seq: int) -> ScreenFrame | None:
-            return await asyncio.to_thread(self.see, lead, await s._capture_fresh_frame(seq))
+            return await self.look(lead, seq)
 
         rt = lead.runtime = SkyDiveRuntime(
             cfg,
@@ -221,15 +242,25 @@ class TaskCrew:
     async def work(self, task: Task, text: str, source: str) -> None:
         """Have the lead of `task` start on it, or go on with it."""
         s, lead = self.session, task.lead
+        if lead is not self.default:
+            while not lead.runtime.is_idle:  # it has just ended its last run
+                await asyncio.sleep(0.02)
+            task.outcome, lead.working = "", True  # from here on it can be stopped like any other
+            await s.open_card(task.id, task.title)
+            self.room.join(lead.name)
+        try:
+            if self.shares():  # or its first click goes to where its window was in an older screenshot
+                await asyncio.sleep(min(1.0, max(0.0, self.room.seen_from(lead.name) - time.time()) + 0.03))  # a timer may fire early
+                await self.look(lead, 0)  # it starts with the latest one there is
+        except BaseException:
+            if task.outcome:  # the default agent has not begun yet
+                self.room.release(lead.name)
+            raise
         if lead is self.default:
             await s._start_task(text, source=source, title=task.title, card=task.id)
-            return
-        while not lead.runtime.is_idle:  # it has just ended its last run
-            await asyncio.sleep(0.02)
-        task.outcome, lead.working = "", True
-        self.room.leads.add(lead.name)
-        await s.open_card(task.id, task.title)
-        await lead.runtime.submit_text(text, source=source, wait=False)
+        elif not task.outcome:  # else it was closed meanwhile
+            lead.working = True  # also if it was only paused, while its helpers went on
+            await lead.runtime.submit_text(text, source=source, wait=False)
 
     async def _on_event(self, lead: Lead, ev: EngineEvent) -> None:
         s, task = self.session, self.task_of(lead)
@@ -241,7 +272,13 @@ class TaskCrew:
             elif task is None:
                 return
             elif ev.type == "action.emit":
-                print(f"[{lead.name} step={ev.data['step']}] {ev.data['verb']}", flush=True)
+                verb = ev.data["verb"]
+                print(f"[{lead.name} step={ev.data['step']}] {verb}", flush=True)
+                if verb == "done":
+                    summary = str(ev.data["args"].get("text") or "")
+                    task.unsaid = summary if " " in summary and not task.told else ""  # and not just "ok"
+                elif verb == "say" or verb not in _NON_GUI_VERBS | {"wait"}:
+                    task.told, task.unsaid = verb == "say", ""
             elif ev.type == "thought":
                 if ev.data["planner"]:
                     s.append_task_note(ev.data["text"], task.id)
@@ -251,10 +288,14 @@ class TaskCrew:
             elif ev.type == "error":
                 await s.emit("error", code="runtime", message=self.mark(lead) + str(ev.data.get("message") or "Unknown error")[:200])
             elif ev.type in ("task.completed", "task.stopped"):
-                lead.working = False
+                lead.working = task.told = False
+                unsaid, task.unsaid = task.unsaid, ""
                 if not self.holds_for_helpers(task):
                     lead.runtime.agents.tried_modes()  # type: ignore[union-attr]  # nothing to tell later: the list has shown them
                     status = str(ev.data.get("status") or "stopped")
+                    if status == "completed" and unsaid:
+                        await s.emit("say", text=self.mark(lead) + unsaid)
+                        self.said(lead, unsaid)
                     await s.close_card(task.id, "done" if status == "completed" else "stopped",
                                        "cancelled" if status == "stopped" else status, str(ev.data.get("reason") or status))
                 await s._settle_label()
@@ -277,7 +318,12 @@ class TaskCrew:
                 setattr(lead.runtime.cfg.agent, key, getattr(cfg.agent, key))
             lead.runtime.cfg.voice = cfg.voice
             lead.runtime.sync_target_prompt()
-        if self.manager is not None and not self.deciding:  # the next one is chosen among the agents there are now
+        self._outdated = True
+        self._replace_manager()
+
+    def _replace_manager(self) -> None:
+        """The next one is chosen among the agents there are now. One that is deciding finishes that first."""
+        if self._outdated and self.manager is not None and not self.deciding:
             self._later(self.manager.aclose())
             self.manager = None
 
@@ -332,9 +378,9 @@ class TaskCrew:
     # The task manager and what it can do
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
-        if sure:
-            self.session.runtime.history.log_user_input(text, source="task manager")
-            self._news.append(f'- The user said: "{text}"')
+        if sure or whole:  # they went on speaking, so it was more than a noise
+            self.heard(text)
+        self._replace_manager()
         if self.manager is not None:
             self.manager.hear(text, sure=sure, whole=whole)
             return
@@ -342,16 +388,24 @@ class TaskCrew:
         if self._appointing is None or self._appointing.done():
             self._appointing = asyncio.create_task(self._appoint())
 
+    def heard(self, text: str) -> None:
+        """This was said to MiniSkydive."""
+        self.session.runtime.history.log_user_input(text, source="task manager")
+        self._news.append(f'- The user said: "{text}"')
+
     async def _appoint(self) -> None:
         owner = self.session.runtime
+        self._outdated = False
         try:
             mode = await choose_manager(owner)
             self.manager = TaskManager(self, owner, mode)
             print(f"[MANAGER] Appointed ({'as the default agent' if mode is None else 'another agent'})", flush=True)
+            owner.history.log_task_manager(f"Appointed: {mode.name if mode else 'one like the default agent'}")
             for text, sure, whole in self._unheard:
                 self.manager.hear(text, sure=sure, whole=whole)
         except Exception as exc:
-            await self.manager_failed(f"No task manager could be started: {str(exc)[:100]}")
+            print(f"[MANAGER] None could be started: {type(exc).__name__}: {exc}", flush=True)
+            await self.manager_failed()
             await self.manager_rests()
         finally:
             self._unheard.clear()
@@ -365,8 +419,9 @@ class TaskCrew:
         return [{"task": t.id, "title": t.title[:120], "state": state(t), "request": t.request[-800:], "last said": t.said[-400:],
                  "lead": t.lead.name} for t in self._tasks if not t.outcome or t in self._tasks[-12:]]
 
-    def picture(self) -> ScreenFrame | None:
-        return self.session._provide_latest_frame(0)
+    async def picture(self) -> ScreenFrame | None:
+        s = self.session
+        return await s._capture_fresh_frame(0) or await asyncio.to_thread(s._provide_latest_frame, 0)
 
     def _find(self, task_id: str) -> Task:
         for task in self._tasks:
@@ -374,13 +429,21 @@ class TaskCrew:
                 return task
         raise ValueError(f"there is no task {task_id}")
 
-    async def start_lead(self, title: str, job: str, mode: ModeProfile | None, window: str | None) -> str:
+    def _one_more(self) -> None:
         most = self.session.runtime.cfg.agent.max_tasks
         if sum(map(self._runs, self._tasks)) >= most:
             raise ValueError(f"no more than {most} tasks can run at the same time, which only the user can change in the settings")
+
+    async def start_lead(self, title: str, job: str, mode: ModeProfile | None, window: str | None) -> str:
+        self._one_more()
         lead = self._make_lead("task-" + uuid.uuid4().hex[:12], mode)
         if window:
-            await self.room.give(window, lead.name)
+            try:
+                await self.room.give(window, lead.name)
+            except BaseException:
+                self.room.release(lead.name)
+                self._later(self._dismiss(lead))
+                raise
         self._leads.append(lead)
         task = Task(self.session.next_task_id(), title, job, lead)
         self._tasks.append(task)
@@ -391,8 +454,11 @@ class TaskCrew:
 
     async def tell_lead(self, task_id: str, text: str, window: str | None, later: bool) -> str:
         task = self._find(task_id)
-        if self.task_of(task.lead) not in (None, task):
-            raise ValueError("its lead is busy with another task now, so start a new one for this")
+        if self.task_of(task.lead) not in (None, task) or task.lead not in (self.default, *self._leads):
+            job = _TAKEN_OVER.format(request=task.request, said=task.said or "nothing", found=task.found or "nothing", text=text)
+            return f"its lead has gone on to something else, so a new one has taken it over: {await self.start_lead(task.title, job, None, window)}"
+        if task.outcome:
+            self._one_more()
         if window:
             await self.room.give(window, task.lead.name)
             text += " (The window for this is open already and yours now: the one in the screenshot that is not grey.)"
@@ -417,12 +483,21 @@ class TaskCrew:
 
         return await self.room.open(what, do)
 
+    def user_is_speaking(self) -> bool:
+        """Or what they have said is still being recognized."""
+        return self.session.hears_user
+
+    def covered(self) -> list[tuple[str, str]]:
+        """The windows in which somebody is at work and which cannot be seen, each with the one in front of it."""
+        at_work = {lead.name for lead in (self.default, *self._leads) if self._works(lead)}
+        return self.room.covered_leads(at_work)
+
     async def manager_says(self, text: str) -> None:
         if text:
             await self.session.emit("say", text=text)
 
-    async def manager_failed(self, message: str) -> None:
-        await self.session.emit("error", code="task_manager", message=message)
+    async def manager_failed(self) -> None:
+        await self.session.emit("error", code="task_manager", message="Your last request was not carried out. Please say it again.")
 
     async def manager_rests(self) -> None:
         await self.session._settle_label()

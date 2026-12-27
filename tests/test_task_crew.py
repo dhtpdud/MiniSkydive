@@ -11,8 +11,9 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive_agent.agent_screen.shared import _MOVED, _TAKEN, _USERS, UsersRoom
+from skydive_agent.agent_screen.shared import _GONE, _LEAVES, _MOVED, _TAKEN, _USERS, UsersRoom, _Past, _where, open_page
 from skydive_agent.agent_screen.worker import Window
+from skydive_agent.agent import manager
 from skydive_agent.api import task_crew
 from skydive_agent.api.skydive_session import SkydiveAppSession
 from skydive_agent.config import AIProfile, LLMConfig, ModeProfile
@@ -36,7 +37,9 @@ class _Users(_Desk):
         self.titles: dict[int, str] = {}
         self.typed: dict[int, str] = {}
         self.clicks: list[tuple[int, float]] = []
-        self.typing = False
+        self.typing = self.clicked = False
+        self.asks: dict[int, str] = {}  # what a window wants to know before it closes
+        self.asked: list[str] = []
 
     def new(self, title, rect=(0, 0, *SIZE), pid=1):
         handle = self.add(pid=pid, rect=rect)
@@ -52,6 +55,13 @@ class _Users(_Desk):
     def user_is_typing(self):
         return self.typing
 
+    def user_clicks(self):
+        clicked, self.clicked = self.clicked, False
+        return clicked
+
+    def program(self, pid):
+        return {1: "browser.exe", 9: "winword.exe"}.get(pid, f"program{pid}.exe")
+
     def place(self, handle, rect):
         self.front(handle)
         x = self.open[0]
@@ -59,7 +69,11 @@ class _Users(_Desk):
         return rect
 
     def close(self, handle):
-        self.open = [x for x in self.open if x.handle != handle]
+        if question := self.asks.get(handle):
+            self.asked.append(question)
+            self.titles[self.add(pid=1, parent=handle, popup=True)] = question
+            return
+        self.open = [x for x in self.open if handle not in (x.handle, x.parent)]
 
     def rect(self, title):
         return next((x.rect for x in self.open if self.titles.get(x.handle) == title), None)
@@ -72,6 +86,20 @@ class _Users(_Desk):
         out = io.BytesIO()
         screen.save(out, "JPEG")
         return ScreenFrame(out.getvalue(), *SIZE)
+
+
+def _browser_is(monkeypatch, desk):
+    """The user's browser: a page comes up in a window of its own, or takes the place of the one in front."""
+    def in_new_window(url):
+        desk.new(url)
+        return True
+
+    def in_front_window(url):
+        desk.titles[desk.foreground()] = url
+
+    monkeypatch.setattr("skydive_agent.agent_screen.shared.win.users_browser", lambda: "C:/browser.exe")
+    monkeypatch.setattr("skydive_agent.agent_screen.shared.win.open_in_new_window", in_new_window)
+    monkeypatch.setattr("skydive_agent.agent_screen.shared.win.open_in_front_window", in_front_window)
 
 
 def _white(messages):
@@ -134,21 +162,17 @@ class _World(SkydiveAppSession):
         self.at_mouse, self.request = False, ""
         rt = _owner(tmp_path, "")
         rt.llm = _LLM(self)
-        rt.cfg.agent.modes, rt.cfg.agent.profiles = list(modes), list(profiles)
+        rt.cfg.agent.modes, rt.cfg.agent.profiles, rt.cfg.agent.max_tasks = list(modes), list(profiles), 8
         monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
         monkeypatch.setattr(task_crew, "UsersDesk", lambda: self.desk)
         monkeypatch.setattr(task_crew, "make_platform_executor", lambda **_: self)
-        monkeypatch.setattr("skydive_agent.agent_screen.shared.win.open_in_new_window", self._browser)
+        _browser_is(monkeypatch, self.desk)
         monkeypatch.setattr("skydive_agent.agent_screen.shared._REDRAW_S", 0.02)
         super().__init__(None, rt, _Screen(), _Web())
         self.mode = "drive"
         self.runtime.cfg.agent.fast_burst_max_steps = 4
 
     latest_app_frame = property(lambda self: self.desk.picture(), lambda self, _: None)
-
-    def _browser(self, url):
-        self.desk.new(url)
-        return True
 
     async def execute(self, cmd, frame):  # the hands of the task manager, for anything but web pages
         self.desk.new(cmd.args["text"], pid=77)
@@ -487,7 +511,7 @@ def test_what_is_spoken_goes_to_the_manager_too_and_stop_ends_all(tmp_path, monk
         assert "perhaps not meant for you): 메모장도 하나 열고" in world.managers[-1][2]
         await speak("거기에 점수 적어줘")  # the rest of the same sentence
         await world.until(lambda: "알겠어요" in world.said())
-        assert "The whole request now: 메모장도 하나 열고 거기에 점수 적어줘" in world.managers[-1][2]
+        assert "The whole request now (heard by the microphone, perhaps not meant for you): 메모장도 하나 열고 거기에 점수 적어줘" in world.managers[-1][2]
         assert set(world.cards().values()) == {"active"} and len(world.cards()) == 3
         asked = len(world.managers)
         await speak("멈춰")
@@ -527,6 +551,52 @@ def test_the_manager_can_be_another_agent_and_choose_one_for_each_task(tmp_path,
         await world.handle_json(json.dumps({"type": "computer.input.nack", "data": {"scope": "user"}}))
         assert shown() == ["오목 기사"] and world.cards()["오목"] == "stopped"
         assert not any(t.lead.runtime.agents.tried_modes() for t in world.crew._tasks)
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_user_can_set_who_the_task_manager_is(tmp_path, monkeypatch):
+    ais = [AIProfile(name, name, LLMConfig(model=name, reflect_reasoning_effort=effort))
+           for name, effort in (("main", "low"), ("quick", "none"), ("clever", "high"))]
+
+    def modes(manager=""):
+        return [ModeProfile(*m, chosen=m[0] == "나", manages=m[0] == manager) for m in (
+            ("나", "deep", "main"), ("반장감", "deep", "quick"), ("관리자", "normal", "quick", "clever"), ("고장", "deep", "gone"))]
+
+    async def run():
+        world = _World(tmp_path, monkeypatch, modes("관리자"), ais)
+        world.answers = {f"말 {n}": [[{"op": "say", "text": f"네 {n}"}]] for n in range(6)}
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None)
+
+        async def ask(n):
+            """Who has heard this: with which AI, and whether the default agent was asked to choose somebody first."""
+            before = len(world.managers)
+            await world.say(f"말 {n}")
+            await world.until(lambda: f"네 {n}" in world.said() and not world.crew.deciding)
+            return world.managers[-1][1], any(name.startswith("choice") for name, *_ in world.managers[before:])
+
+        def set_manager(name):
+            world.runtime.cfg.agent.modes = modes(name)
+            world.crew.settings_changed()
+
+        efforts = []
+        config_of = manager.config_of
+        monkeypatch.setattr(manager, "config_of", lambda *a: efforts.append((cfg := config_of(*a)).llm.reflect_reasoning_effort) or cfg)
+        assert await ask(0) == ("clever", False) and efforts == ["high"]  # its planner, with the effort of that one
+        set_manager("나")
+        assert await ask(1) == (world.runtime.cfg.llm.model, False)  # the default agent itself, which is not asked either
+        set_manager("고장")
+        assert await ask(2) == ("quick", True)  # its AI is gone: as if none had been set
+        set_manager("")
+        assert await ask(3) == ("quick", True)
+
+        await world.say("말 4")
+        await world.until(lambda: world.crew.manager is not None and world.crew.deciding)
+        set_manager("관리자")  # while the old one is deciding
+        await world.until(lambda: "네 4" in world.said() and not world.crew.deciding)
+        assert world.managers[-1][1] == "quick" and await ask(5) == ("clever", False)
         await world.close()
 
     asyncio.run(run())
@@ -613,7 +683,7 @@ def test_the_users_screen_is_shared_window_by_window(monkeypatch):
         for lead in "ab":
             assert (await room.use(lead, _cmd("open_url", text=lead), now(), do)).ok
         names = {x["title"]: x["window"] for x in await room.windows()}
-        assert await room.place(names["a"], [0, 0, 50, 100]) == [0, 0, 50, 100]
+        assert await room.place(names["a"], [0, 0, 50, 100]) == "[0, 0, 50, 100], at the left"
         await room.place(names["b"], [50, 0, 50, 100])
         old = ScreenFrame(b"", *SIZE, ts=time.time() - 1)
         assert (await room.use("a", _cmd("click", x=5, y=5), old, do)).error == _MOVED
@@ -630,7 +700,9 @@ def test_the_users_screen_is_shared_window_by_window(monkeypatch):
         assert (await room.use("b", _cmd("click", x=5, y=5), now(), do)).error == _TAKEN
         await room.place(names["the user's own"], [50, 0, 50, 100])
         assert (await room.use("b", _cmd("click", x=305, y=5), now(), do)).ok  # its own window has come before it
-        await room.close(names["b"])
+        with pytest.raises(ValueError, match="would be lost"):  # it has typed there
+            await room.close(names["b"])
+        await room.close(names["b"], sure=True)
         assert desk.rect("b") is None
         assert (await room.use("b", _cmd("click", x=305, y=5), now(), do)).error == _USERS and room._owner[mine] is None
         for keys in (_cmd("press", keys=["a"]), _cmd("rhythm", map="a song")):  # they go to the window in front
@@ -671,5 +743,888 @@ def test_a_program_with_a_splash_screen_keeps_its_place():
         word = desk.new("Document1", pid=9)
         assert [(x["window"], x["title"], x["lead"]) for x in await room.windows()] == [(name, "Document1", "a")]
         assert desk.rect("Document1") == (0, 150, 400, 300) and room._owner[word] == "a"
+
+    asyncio.run(run())
+
+
+# What went wrong when the user first tried it with real games and a real browser
+
+
+def _room(monkeypatch, *leads):
+    desk = _Users()
+    room = UsersRoom(desk, "pixel")
+    room.leads |= set(leads)
+    _browser_is(monkeypatch, desk)
+
+    async def do(cmd, frame):
+        return await open_page(cmd, None, in_front=room.in_own_browser)
+
+    return desk, room, do
+
+
+def _now():
+    return ScreenFrame(b"", *SIZE, ts=time.time() + 1)
+
+
+def test_a_window_is_closed_only_when_it_is_gone(monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent_screen.shared._CLOSING_S", 0.2)
+
+    async def run():
+        desk, room, do = _room(monkeypatch, "a", "b")
+        name = await room.open(OMOK, do)
+        page = desk.foreground()
+        desk.asks[page] = "사이트에서 나가시겠습니까?"
+        for _ in range(2):  # it is not asked again over the first question, and stays a window that may be closed
+            with pytest.raises(ValueError, match="사이트에서 나가시겠습니까"):
+                await room.close(name)
+        assert desk.asked == ["사이트에서 나가시겠습니까?"]
+        desk.asks.clear()
+        desk.close(page)  # somebody has answered it
+        # The next window of the same browser is a new one, and not what that one has become
+        assert await room.open(SNAKE, do) != name
+        await room.close(next(x["window"] for x in await room.windows()))
+        assert desk.rect(SNAKE) is None
+
+        # What was written for a task is not lost by a mistake
+        await room.open(YACHT_URL, do)
+        room._owner[desk.foreground()] = "a"
+        assert (await room.use("a", _cmd("type", text="산토리니 3박, 아테네 2박 " * 3), _now(), do_nothing)).ok
+        shown = (await room.windows())[0]
+        assert shown["holds text typed for a task"] and shown["pages opened in it"] == [YACHT_URL] and shown["app"] == "browser.exe"
+        with pytest.raises(ValueError, match="sure"):
+            await room.close(shown["window"])
+        await room.close(shown["window"], sure=True)
+        assert desk.rect(YACHT_URL) is None
+
+    async def do_nothing(cmd, frame):
+        return ActionResult(cmd)
+
+    asyncio.run(run())
+
+
+def test_a_moved_window_is_not_mistaken_for_somebody_elses(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "snake", "omok")
+        desk.new("notepad")
+        await room.windows()
+        await room.use("snake", _cmd("open_url", text=SNAKE), _now(), do)
+        name = (await room.windows())[0]["window"]
+        await room.place(name, [50, 0, 50, 100])
+        old = ScreenFrame(b"", *SIZE)
+        await room.place(name, [50, 0, 50, 50])  # the task manager makes four parts of the screen
+        click = _cmd("click", x=300, y=225)
+        assert (await room.use("snake", click, old, do)).error == _MOVED
+        assert (await room.use("snake", click, _now(), do)).error == _USERS
+        moved = dict(room._moved)
+        await room.place(name, [50, 0, 50, 50])  # where it is already, so its lead's screenshot is still right
+        assert room._moved == moved
+
+    asyncio.run(run())
+
+
+def test_a_lead_stays_in_the_browser_window_it_has(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "snake", "omok")
+        for lead, page in (("omok", OMOK), ("snake", SNAKE)):
+            await room.use(lead, _cmd("open_url", text=page), _now(), do)
+        windows = len(desk.open)
+        began = time.monotonic()
+        assert (await room.use("omok", _cmd("open_url", text="omok.example/2"), _now(), do)).ok
+        assert (await room.use("snake", _cmd("open_app", text="chrome"), _now(), do)).ok
+        assert time.monotonic() - began < 3 and len(desk.open) == windows
+        assert {desk.title(x.handle) for x in desk.open} == {"https://omok.example/2", SNAKE}
+        assert desk.title(desk.foreground()) == SNAKE
+
+    asyncio.run(run())
+
+
+def test_a_covered_window_is_brought_forward_for_its_lead_and_the_manager_is_told(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "snake", "omok")
+        for lead, page in (("omok", OMOK), ("snake", SNAKE)):
+            await room.use(lead, _cmd("open_url", text=page), _now(), do)
+        names = {x["title"]: x for x in await room.windows()}
+        assert names[OMOK]["covered by"] == names[SNAKE]["window"] and "covered by" not in names[SNAKE]
+        assert room.covered_leads({"omok", "snake"}) == [(names[OMOK]["window"], names[SNAKE]["window"])]
+        await room.uncover("omok")
+        assert desk.title(desk.foreground()) == OMOK
+        await room.place(names[SNAKE]["window"], [50, 0, 50, 100])  # it can be seen well enough now
+        await room.uncover("omok")
+        assert desk.title(desk.foreground()) == SNAKE
+        desk.new("the user's own")  # what the user puts in front stays there
+        await room.windows()
+        await room.uncover("omok")
+        assert desk.title(desk.foreground()) == "the user's own"
+
+    asyncio.run(run())
+
+
+def test_the_rest_of_a_sentence_goes_to_the_manager_even_if_the_last_task_has_ended(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        world.runtime.cfg.voice.wake_enabled = False
+
+        async def speak(text):
+            async def transcribe(*_):
+                return SimpleNamespace(text=text, elapsed_ms=1.0)
+
+            world.runtime.asr = SimpleNamespace(transcribe=transcribe)
+            world._speech_started_at = time.monotonic()
+            world._spawn_asr_job(b"", live=True)
+            await asyncio.gather(*world._asr_tasks)
+
+        await _playing(world)
+        world.answers = {"숙소도": [[], []]}
+        await speak("숙소도 한국인 평가가 좋은 곳으로")
+        await world.until(lambda: not world.crew.deciding)
+        for task in world.crew._tasks:
+            await world.crew._stop(task, "over")
+        await world.until(lambda: not world.crew.takes_requests)
+        asked, logged = len(world.asked), []
+        monkeypatch.setattr(world.runtime.history, "log_user_input", lambda text, **_: logged.append(text))
+        await speak("그렇게 해줘")
+        await world.until(lambda: "not meant for you): 숙소도 한국인 평가가 좋은 곳으로 그렇게 해줘" in world.managers[-1][2])
+        assert "숙소도 한국인 평가가 좋은 곳으로 그렇게 해줘" in logged  # whoever looks into the history finds it
+        await world.until(lambda: not world.crew.deciding)
+        assert not [text for name, text in world.asked[asked:] if name.startswith("s_")]
+        await speak("새로운 이야기")  # not the rest of anything any more, once they have been silent
+        await world.close()
+
+    asyncio.run(run())
+
+
+def _manager_hears(world, *news):
+    return [text.split("\n\nTasks, the newest last")[0] for _, _, text in world.managers if all(n in text for n in news)]
+
+
+def test_the_manager_waits_for_the_whole_sentence_and_does_it_once(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        start = [{"op": "start", "title": "Yacht", "job": "Yacht 플레이"}]
+        speaking = False
+        monkeypatch.setattr(type(world), "hears_user", property(lambda _: speaking))
+
+        async def manage(llm, text):  # any answer to a request that is not complete yet starts the wrong thing
+            world.managers.append((llm.name, llm.model, text))
+            await asyncio.sleep(0.1)
+            return {"do": start if "컴퓨터랑" in text else [{"op": "start", "title": "wrong", "job": "Yacht"}]}
+
+        world.manage = manage
+        world.crew.hear("야추도 하나 하자")
+        await asyncio.sleep(0.05)
+        world.crew.hear("야추도 하나 하자 컴퓨터랑", whole=True)  # while the model is being asked
+        await world.until(lambda: "Yacht" in world.cards() and not world.crew.deciding)
+        assert "wrong" not in world.cards() and list(world.cards().values()).count("active") == 4
+        assert "The whole request" not in _manager_hears(world, "컴퓨터랑")[0]  # nothing had been done for its first part
+
+        speaking, world.managers[:] = True, []  # the user goes on speaking when the answer is there
+        world.crew.hear("아니다")
+        await world.until(lambda: world.managers)
+        await asyncio.sleep(0.3)
+        assert "wrong" not in world.cards()
+        start[:] = [{"op": "say", "text": "네"}]
+        world.crew.hear("아니다 컴퓨터랑 하지 말자", whole=True)
+        speaking = False
+        await world.until(lambda: "네" in world.said())
+        assert "wrong" not in world.cards()
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_manager_promises_nothing_that_has_failed_and_shows_no_json(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        promise = [{"op": "close", "window": "w99"}, {"op": "say", "text": "닫았어요"}]
+        world.answers = {"닫아": [promise] * 9}
+        await world.say("그거 닫아")
+        await world.until(lambda: any(k == "error" for k, _ in world.sent))
+        assert "닫았어요" not in world.said()
+        assert "NOT said" in world.managers[-1][2] and "last try" in world.managers[-1][2]
+        assert not [d for k, d in world.sent if k == "error" and "{" in d["message"]]
+        assert world.cards()["오목"] == world.cards()["스네이크"] == "active"
+
+        # An answer that is no JSON is asked for again, and what is said while a call fails is not lost
+        replies = iter(["Sure, I will close it!", json.dumps({"do": [{"op": "say", "text": "이제 됐어요"}]})])
+        monkeypatch.setattr(world.crew.manager._llm, "reflect_low_thinking", None, raising=False)
+
+        async def reflect(messages):
+            text = str(messages[-1]["content"])
+            world.managers.append(("manager", "", text))
+            reply = next(replies)
+            if reply is None:
+                world.crew.hear("하나 더 부탁해")
+                raise RuntimeError("overloaded")
+            return LLMCallResult(content=reply, elapsed_ms=1.0)
+
+        world.crew.manager._llm.reflect_low_thinking = reflect
+        await world.say("다시 해봐")
+        await world.until(lambda: "이제 됐어요" in world.said())
+        assert "다시 해봐" in world.managers[-1][2] and "was not the JSON" in world.managers[-1][2]
+        assert "Sure, I will" not in str(world.crew.manager.memory.messages())
+        replies = iter([None, json.dumps({"do": [{"op": "say", "text": "그것도요"}]})])
+        await world.say("이건 안 될 거야")
+        await world.until(lambda: "그것도요" in world.said())
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_task_whose_lead_does_something_else_now_is_taken_over_with_all_that_was_found(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        world.researched.set()
+        await world.until(lambda: world.cards()[TRAVEL] == "done" and world.runtime.is_idle)
+        travel = world.crew._tasks[0]
+        assert "산토리니가 좋아요" in travel.found
+        world.crew._tasks.append(task_crew.Task("99", "다른 일", "다른 일", world.crew.default))
+        world.answers = {"워드에": [[{"op": "tell", "task": travel.id, "text": "워드에 다 적어줘"}]]}
+        await world.say("워드에 다 적어줘")
+        await world.until(lambda: any(name.startswith("task-") and "You take over" in text for name, text in world.asked))
+        job = next(text for name, text in world.asked if "You take over" in text)
+        assert "산토리니가 좋아요" in job and "여행 조사 끝났어요" in job and "워드에 다 적어줘" in job and TRAVEL in job
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_lead_begins_with_a_screenshot_that_shows_its_window(tmp_path, monkeypatch):
+    """The app sends a new one only now and then, so the latest there is may be from before its window was opened."""
+    shot = None
+
+    class Slow(_World):
+        latest_app_frame = property(lambda self: shot or self.desk.picture(), lambda self, _: None)
+
+        async def _capture_fresh_frame(self, seq):
+            nonlocal shot
+            await asyncio.sleep(0.01)
+            shot = self.desk.picture()
+            return shot
+
+    async def run():
+        world = Slow(tmp_path, monkeypatch)
+        await _playing(world)
+        refused = [(name, reason) for name, text in world.asked for reason in (_MOVED, _USERS) if name.startswith("task-") and reason in text]
+        assert not refused
+        await world.close()
+
+    asyncio.run(run())
+
+
+def _late(desk, seconds, pid=9):
+    async def do(cmd, frame):
+        asyncio.get_running_loop().call_later(seconds, lambda: desk.new(cmd.args["text"], pid=pid))
+        return ActionResult(cmd)
+
+    return do
+
+
+async def _type(cmd, frame):
+    return ActionResult(cmd)
+
+
+def test_only_the_window_that_was_opened_counts_as_the_new_one(monkeypatch):
+    """Whatever the user or another lead brings up while a program starts."""
+    async def run():
+        for who in ("manager", "a"):
+            desk, room, _ = _room(monkeypatch, "a", "b")
+            bank = desk.new("bank", pid=5)
+
+            def go_there(desk=desk, bank=bank):
+                desk.front(bank)
+                desk.clicked = True
+
+            asyncio.get_running_loop().call_later(0.4, go_there)
+            if who == "manager":
+                name = await room.open("Word", _late(desk, 3.2))
+                assert desk.titles[room._find(name)] == "Word"
+            else:
+                assert (await room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, 3.2))).ok
+                assert room._owner[next(h for h, t in desk.titles.items() if t == "Word")] == "a"
+            assert room._owner[bank] is None
+
+        # Two programs at once, and the slow one was asked for first
+        desk, room, do = _room(monkeypatch, "a", "b")
+        word = asyncio.create_task(room.open("Word", _late(desk, 1.5)))
+        await asyncio.sleep(0.1)
+        assert (await room.use("a", _cmd("open_url", text=OMOK), _now(), do)).ok
+        assert desk.titles[room._find(await word)] == "Word" and room._owner[next(h for h, t in desk.titles.items() if t == OMOK)] == "a"
+        # What the user opens after that is theirs, also in the same browser
+        async def then_private(cmd, frame):
+            asyncio.get_running_loop().call_later(0.4, lambda: desk.new("private", pid=1))
+            return await do(cmd, frame)
+
+        assert (await room.use("b", _cmd("open_url", text=SNAKE), _now(), then_private)).ok
+        private = next(h for h, t in desk.titles.items() if t == "private")
+        assert room._owner[private] is None and private not in room._opened
+
+    asyncio.run(run())
+
+
+def test_a_slow_program_or_a_song_does_not_stop_the_others(monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent_screen.shared._HELD_S", 0.3)
+
+    async def run():
+        desk, room, do = _room(monkeypatch, "a", "b")
+        await room.use("b", _cmd("open_url", text=SNAKE), _now(), do)
+        slow = asyncio.create_task(room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, 2)))
+        await asyncio.sleep(0.1)
+        began = time.monotonic()
+        assert (await room.use("b", _cmd("press", keys=["left"]), _now(), _type)).ok
+        assert time.monotonic() - began < 1 and not slow.done()
+        assert (await slow).ok and room._owner[next(h for h, t in desk.titles.items() if t == "Word")] == "a"
+
+        async def song(cmd, frame):
+            await asyncio.sleep(1)
+            return ActionResult(cmd)
+
+        playing = asyncio.create_task(room.use("b", _cmd("rhythm", map="x"), _now(), song))
+        await asyncio.sleep(0.3)
+        assert {x["title"] for x in await room.windows()} >= {SNAKE, "Word"} and not playing.done()  # it can be told to stop
+        assert (await playing).ok
+
+    asyncio.run(run())
+
+
+def test_a_lead_whose_window_is_gone_leaves_the_others_alone(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "a", "b")
+        for lead, page in (("a", OMOK), ("b", SNAKE)):
+            await room.use(lead, _cmd("open_url", text=page), _now(), do)
+        desk.new("a chat the user has just opened", pid=7)
+        desk.close(next(h for h, t in desk.titles.items() if t == OMOK))
+        assert (await room.use("a", _cmd("press", keys=["right"]), _now(), _type)).error == _GONE
+        assert room._owner[desk.foreground()] is None
+        assert (await room.use("a", _cmd("open_url", text=OMOK), _now(), do)).ok
+        assert (await room.use("a", _cmd("press", keys=["right"]), _now(), _type)).ok
+
+        # A task that goes on later has its window again, and not the one the user is in
+        room.release("a")
+        document = desk.new("the user's document", pid=2)
+        await room.windows()
+        room.join("a")
+        assert (await room.use("a", _cmd("press", keys=["right"]), _now(), _type)).ok
+        assert desk.title(desk.foreground()) == OMOK and room._owner[document] is None
+
+    asyncio.run(run())
+
+
+def test_what_a_task_opened_can_be_closed_however_it_ended(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "a", "b")
+        opening = asyncio.create_task(room.use("a", _cmd("open_url", text=YACHT_URL), _now(), _late(desk, 0.1, pid=1)))
+        await asyncio.sleep(0.4)
+        opening.cancel()  # the user has stopped it
+        await asyncio.gather(opening, return_exceptions=True)
+        room.release("a")
+        await room.close(next(x["window"] for x in await room.windows() if x["title"] == YACHT_URL))
+
+        # Alone at first, so nothing had to be shared, and the window came up a little later
+        desk, room, _ = _room(monkeypatch, "default")
+        assert (await room.use("default", _cmd("open_url", text=OMOK), _now(), _late(desk, 0.1, pid=1))).ok
+        await asyncio.sleep(0.2)
+        room.arranging = True
+        shown = (await room.windows())[0]
+        assert shown["lead"] == "default" and shown["you may close it"]
+
+        # A wrong name leaves nobody behind who would share the screen for ever
+        with pytest.raises(ValueError, match="no window"):
+            await room.give("yacht", "task-x")
+        assert room.leads == {"default"}
+
+    asyncio.run(run())
+
+
+def test_a_correction_goes_to_the_manager_while_it_still_thinks(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        thought, manage = asyncio.Event(), world.manage
+        world.answers = {"표": [[{"op": "say", "text": "엑셀에 할게요"}]]}
+
+        async def slowly(llm, text):
+            await thought.wait()
+            return await manage(llm, text)
+
+        world.manage = slowly
+        await world.say("워드에 표 만들어")
+        for task in world.crew._tasks:
+            await world.crew._stop(task, "over")
+        await world.say("아니 엑셀에")
+        thought.set()
+        await world.until(lambda: "엑셀에 할게요" in world.said())
+        assert "워드에 표 만들어" in world.managers[-1][2] and "아니 엑셀에" in world.managers[-1][2]
+        assert not any("엑셀에" in text for name, text in world.asked if name.startswith("s_"))
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_window_that_comes_up_before_its_splash_screen_goes(monkeypatch):
+    """Word's window had no owner then: its task was told for minutes that its window was gone, and opened two more."""
+    async def run():
+        for before in ((), ("Document0",)):  # also if Word was open already
+            desk, room, _ = _room(monkeypatch, "a", "b")
+            for title in before:
+                desk.new(title, pid=9)
+            game = desk.new(SNAKE, pid=1)
+            room._claim(None)
+            room._owner[game] = "b"
+            name = await room.open("Word", _late(desk, 0.1))
+            splash = room._find(name)
+            await room.place(name, [0, 50, 100, 50])
+            await room.give(name, "a")
+            word = desk.new("Document1", pid=9)
+            assert (await room.use("b", _cmd("press", keys=["left"]), _now(), _type)).ok  # another task takes it for its own
+            other = {x["title"]: x["window"] for x in await room.windows()}["Document1"]
+            assert room._owner[word] is None and room._owner[splash] == "a"
+            desk.close(splash)
+            shown = {x["title"]: (x["window"], x["lead"]) for x in await room.windows()}
+            assert shown["Document1"] == (name, "a") and desk.rect("Document1") == (0, 150, 400, 300)
+            assert room._find(other) == word and all(shown[title][1] is None for title in before)
+            assert (await room.use("a", _cmd("type", text="Athens"), _now(), _type)).ok and desk.foreground() == word
+
+    asyncio.run(run())
+
+
+def test_a_window_the_user_opens_is_not_taken_for_the_one_that_is_awaited(monkeypatch):
+    async def run():
+        for slow, users, clicked in ((1.0, 0.3, True), (3.0, 0.5, True), (3.0, 0.5, False)):  # or by a key, or a messenger shows itself
+            desk, room, _ = _room(monkeypatch, "a", "b")
+
+            def chat(desk=desk, clicked=clicked):
+                desk.new("a chat", pid=7)
+                desk.clicked = clicked
+
+            asyncio.get_running_loop().call_later(users, chat)
+            assert (await room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, slow))).ok
+            owner = {t: room._owner[h] for h, t in desk.titles.items()}
+            assert owner == {"a chat": None, "Word": "a"} and not any(desk.titles[h] == "a chat" for h in room._opened)
+
+        # Alone: a page has come up as a tab, and what the user opens next is not the AI's to close
+        for browser in ("C:/browser.exe", ""):  # also if it is not known which browser they use
+            desk, room, _ = _room(monkeypatch, "default")
+            monkeypatch.setattr("skydive_agent.agent_screen.shared.win.users_browser", lambda browser=browser: browser)
+            assert (await room.use("default", _cmd("open_url", text=OMOK), _now(), _type)).ok
+            letter = desk.new("a letter", pid=9)
+            assert (await room.use("default", _cmd("click", x=5, y=5), _now(), _type)).ok
+            assert letter not in room._opened
+
+    asyncio.run(run())
+
+
+def test_a_lead_goes_on_in_what_has_replaced_its_window(monkeypatch):
+    """A launcher closes, and the game comes up. It is told once, as it has not seen that yet."""
+    async def run():
+        desk, room, _ = _room(monkeypatch, "a", "b")
+        assert (await room.use("a", _cmd("open_app", text="launcher"), _now(), _late(desk, 0.1, pid=5))).ok
+        desk.close(desk.foreground())
+        game = desk.new("the game", pid=6)
+        assert (await room.use("a", _cmd("click", x=5, y=5), _now(), _type)).error == _GONE
+        assert (await room.use("a", _cmd("click", x=5, y=5), _now(), _type)).ok and room._owner[game] == "a"
+
+        # But not in what the user opens some time later
+        monkeypatch.setattr("skydive_agent.agent_screen.shared._OPEN_S", 0.3)
+        desk.close(game)
+        assert (await room.use("a", _cmd("press", keys=["w"]), _now(), _type)).error == _GONE
+        await asyncio.sleep(0.4)
+        letter = desk.new("a letter", pid=4)
+        assert (await room.use("a", _cmd("type", text="w"), _now(), _type)).error == _USERS
+        desk.close(letter)
+        monkeypatch.setattr("skydive_agent.agent_screen.shared._OPEN_S", 10.0)
+        assert (await room.use("a", _cmd("open_app", text="launcher"), _now(), _late(desk, 0.1, pid=5))).ok
+        game = desk.foreground()
+
+        # A task that is over leaves its window in front of another's, which comes out from under it all the same
+        await room.use("b", _cmd("open_app", text="notes"), _now(), _late(desk, 0.1, pid=8))
+        room.release("b")
+        room.arranging = True
+        assert desk.titles[desk.foreground()] == "notes"
+        await room.uncover("a")
+        assert desk.foreground() == game
+
+    asyncio.run(run())
+
+
+def test_what_was_done_is_not_called_undone(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        manage = world.manage
+        world.answers = {"야추": [[{"op": "open", "what": YACHT_URL, "as": "y"}, {"op": "start", "title": "야추", "job": "야추 플레이", "window": "y"}]]}
+
+        async def then_down(llm, text):
+            if "can hardly be seen now" in text:
+                raise RuntimeError("overloaded")
+            return await manage(llm, text)
+
+        world.manage = then_down
+        await world.say("야추도 하자")
+        await world.until(lambda: "야추" in world.cards() and not world.crew.deciding)
+        assert not any(kind == "error" for kind, _ in world.sent)
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_esc_while_a_task_is_being_started_leaves_nothing_behind(tmp_path, monkeypatch):
+    """It had no card yet, so this stop and every later one failed, and the helpers went on."""
+    async def run():
+        for again in (False, True):
+            world = _World(tmp_path / str(again), monkeypatch)
+            await _playing(world)
+            if again:
+                snake = next(t for t in world.crew._tasks if t.title == "스네이크")
+                await world.crew.stop_lead(snake.id)
+                world.answers = {"하나 더": [[{"op": "tell", "task": snake.id, "text": "계속해"}]]}
+            else:
+                world.answers = {"하나 더": [[{"op": "start", "title": "야추", "job": "야추 플레이"}]]}
+            looking, look = asyncio.Event(), world.crew.look
+
+            async def slowly(lead, seq):
+                looking.set()
+                await asyncio.sleep(0.5)
+                return await look(lead, seq)
+
+            world.crew.look = slowly
+            await world.say("하나 더")
+            await asyncio.wait_for(looking.wait(), 5)
+            await world.crew.stop("esc")
+            assert "active" not in [state for title, state in world.cards().items() if title != TRAVEL]
+            assert not world.crew.working and world.crew.room.leads <= {"default"}
+            await world.crew.stop("esc")
+            await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_lead_that_was_closed_or_paused_while_it_began_is_not_lost(tmp_path, monkeypatch):
+    async def run():
+        for how in ("dismissed", "paused"):
+            world = _World(tmp_path / how, monkeypatch)
+            await _playing(world)
+            task = next(t for t in world.crew._tasks if t.title == "스네이크")
+            looking, look = asyncio.Event(), world.crew.look
+
+            async def slowly(lead, seq):
+                looking.set()
+                await asyncio.sleep(0.3)
+                return await look(lead, seq)
+
+            if how == "paused":  # its helpers are at work, so its card stays open
+                monkeypatch.setattr(world.crew, "holds_for_helpers", lambda t: t is task)
+            await world.crew.pause("esc")
+            world.crew.look = slowly
+            beginning = asyncio.create_task(world.crew.work(task, "go on", "agents"))
+            await looking.wait()
+            await (world.crew.stop_lead(task.id) if how == "dismissed" else world.crew.pause("esc"))
+            await beginning
+            await asyncio.sleep(0.1)
+            assert task.lead.runtime.is_idle if how == "dismissed" else task.lead.working
+            await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_name_stands_only_for_the_window_that_was_opened_with_it(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        manager, room = world.crew.manager, world.crew.room
+        owner = lambda url: room._owner[next(h for h, t in world.desk.titles.items() if t == url)]  # noqa: E731
+        named = {}
+        await manager._do({"op": "open", "what": YACHT_URL}, named)
+        assert named == {}  # or whoever is told something without a window would get this one
+        await manager._do({"op": "open", "what": YACHT_URL, "as": "a"}, named)
+
+        async def fails(what):
+            raise ValueError("no such app")
+
+        monkeypatch.setattr(world.crew, "open_window", fails)
+        for action in ({"op": "open", "what": "Minesweeper", "as": "a"}, {"op": "place", "window": "a", "at": [0, 0, 50, 50]}):
+            with pytest.raises(ValueError):
+                await manager._do(action, named)
+        assert owner(OMOK) is not None
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_an_app_that_is_open_already_is_taken_only_if_no_new_window_comes(monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent_screen.shared._OPEN_S", 2.5)
+    monkeypatch.setattr("skydive_agent.agent_screen.shared._HELD_S", 1.8)
+
+    async def run():
+        for title, pid in (("My thesis - Word", 9), ("word - Google 검색", 1)):
+            desk, room, _ = _room(monkeypatch, "a", "b")
+            users = desk.new(title, pid=pid)
+            assert (await room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, 2.5))).ok
+            assert room._owner[users] is None and room._owner[next(h for h, t in desk.titles.items() if t == "Word")] == "a"
+        desk, room, _ = _room(monkeypatch, "a", "b")  # an app with only one window, which is in front
+        chat = desk.new("카카오톡", pid=7)
+        assert (await room.use("a", _cmd("open_app", text="카카오톡"), _now(), _type)).ok and room._owner[chat] == "a"
+
+        # A link that another lead has just clicked opens a window of its own, not the awaited one
+        desk, room, do = _room(monkeypatch, "a", "b")
+        await room.use("b", _cmd("open_url", text=SNAKE), _now(), do)
+        opening = asyncio.create_task(room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, 2.4)))
+        await asyncio.sleep(1.9)
+        # ... also if it takes a moment to come up
+        asyncio.get_running_loop().call_later(0.1, lambda desk=desk: desk.new("linked later", pid=1))
+        assert (await room.use("b", _cmd("click", x=5, y=5), _now(), lambda cmd, frame: _late(desk, 0, pid=1)(_cmd("open_url", text="linked"), frame))).ok
+        assert (await opening).ok
+        owner = {t: room._owner[h] for h, t in desk.titles.items()}
+        assert owner[SNAKE] == "b" and owner["Word"] == "a" and not {owner["linked"], owner["linked later"]} - {"b", None}
+
+    asyncio.run(run())
+
+
+def test_whoever_gets_a_window_may_answer_its_question(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "a", "b")
+        await room.use("a", _cmd("open_url", text=YACHT_URL), _now(), do)
+        page = desk.foreground()
+        desk.asks[page] = "Leave site?"
+        name = next(x["window"] for x in await room.windows())
+        with pytest.raises(ValueError, match="Leave site"):
+            await room.close(name)
+        question = next(h for h, t in desk.titles.items() if t == "Leave site?")
+        room.release("a")
+        await room.give(name, "c")
+        assert room._owner[question] == "c" and question not in room._users
+        room.release("c")
+        room.join("c")
+        assert room._owner[question] == "c"
+
+    asyncio.run(run())
+
+
+def test_nobody_takes_the_keyboard_from_the_user_when_a_slow_program_comes_up(monkeypatch):
+    async def run():
+        desk, room, _ = _room(monkeypatch, "a", "b")
+        chat = desk.new("MiniSkydive", pid=3)
+        opening = asyncio.create_task(room.use("a", _cmd("open_app", text="Word"), _now(), _late(desk, 0.5)))
+        await asyncio.sleep(0.3)
+        desk.typing = True
+        await asyncio.sleep(0.5)
+        desk.front(chat)
+        await asyncio.sleep(1)
+        assert desk.foreground() == chat and not opening.done()
+        desk.typing = False
+        assert (await opening).ok and desk.titles[desk.foreground()] == "Word"
+
+    asyncio.run(run())
+
+
+def test_a_window_that_no_task_gets_is_not_opened_and_leads_know_the_users_own_words(tmp_path, monkeypatch):
+    """What it did in the user's trial of 2026-12-27: two games, and one lead that could see only the first of them."""
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        _games(world)
+        both = "좌측에 오목 우측에 야추 띄어서 플레이를 맡아 하자"
+        opens = [
+            {"op": "open", "what": OMOK, "as": "a"}, {"op": "place", "window": "a", "at": [0, 0, 50, 100]},
+            {"op": "open", "what": YACHT_URL, "as": "b"}, {"op": "place", "window": "b", "at": [50, 0, 50, 100]}]
+        one = [*opens, {"op": "start", "title": "오목과 야추", "job": "둘 다 플레이", "window": "a"}]
+        two = [*opens, {"op": "start", "title": "오목", "job": "오목 플레이", "window": "a"},
+               {"op": "start", "title": "야추", "job": "야추 플레이", "window": "b"}]
+        world.answers[both] = [one, two]
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None)
+        await world.say(both)
+        await world.until(lambda: world.played(OMOK) and world.played(YACHT_URL))
+        assert "오목과 야추" not in world.cards() and list(world.desk.titles.values()).count(OMOK) == 1
+        assert "but give it to no task" in world.managers[1][2]
+        lead = next(name for name, text in world.asked if name.startswith("task-") and "야추 플레이" in text)
+        assert any(name == lead and both in text for name, text in world.asked)
+
+        # The user only wants to see it: the same answer again is carried out
+        world.answers = {"영상": [show := [{"op": "open", "what": "https://video.example/", "as": "v"}, {"op": "start", "title": "요약", "job": FOOD}], show]}
+        await world.say("영상 띄워 놓고 요약도 해줘")
+        await world.until(lambda: "요약" in world.cards() and world.desk.rect("https://video.example/"))
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_manager_lets_the_user_finish_and_what_it_acts_on_is_in_the_history(tmp_path, monkeypatch):
+    async def run():
+        monkeypatch.setattr(manager, "_REST_S", 0.3)
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        logged = []
+        monkeypatch.setattr(world.runtime.history, "log_user_input", lambda text, **_: logged.append(text))
+        said = len(world.said())
+        world.answers = {"거기 들어가서": [[{"op": "say", "text": "네, 열게요"}]], "인터넷 들어가서": [[{"op": "wait"}], [{"op": "say", "text": "무엇을 열까요?"}]]}
+        world.crew.hear("인터넷 들어가서", sure=False)
+        await world.until(lambda: len(world.managers) and "인터넷" in world.managers[-1][2])
+        await asyncio.sleep(0.15)
+        assert "무엇을 열까요?" not in world.said()[said:] and world.crew.manager.awaits_rest
+        await world.until(lambda: "무엇을 열까요?" in world.said())  # nothing has followed
+        assert not world.crew.manager.awaits_rest and "has not gone on" in world.managers[-1][2] and "인터넷 들어가서" in world.managers[-1][2]
+        world.answers = {"그럼": [[]]}
+        world.crew.hear("그럼 이만", sure=False)
+        await world.until(lambda: not world.crew.deciding)
+        assert logged == ["인터넷 들어가서"]  # the other one was meant for somebody else
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_window_hidden_by_any_of_its_actions_is_shown_to_the_manager(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        monkeypatch.setattr(world.crew, "covered", lambda: [("w2", "w9")])
+        tell = {"op": "tell", "task": "2", "text": "있는 창을 써"}
+        world.answers = {"왜 또": [[tell], []], "계속": [[tell]]}
+        await world.say("야추를 왜 또 트는 거?")
+        await world.until(lambda: "w2 (behind w9)" in world.managers[-1][2] and not world.crew.deciding)
+        asked = len(world.managers)
+        await world.say("계속 해")  # it knows of that now
+        await world.until(lambda: len(world.managers) > asked and not world.crew.deciding)
+        assert len(world.managers) == asked + 1
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_where_a_window_is_in_words():
+    assert [_where(p) for p in ([0, 0, 50, 100], [50, 0, 50, 100], [0, 0, 100, 100], [50, 50, 50, 50], [0, 50, 100, 50], [30, 0, 40, 100], [30, 30, 40, 40],
+                                    [0, 0, 75, 100], [0, 33, 100, 34], [-1, -1, 102, 104], [60, 0, 90, 100], [105, 10, 40, 60], [-100, 0, 100, 100])] == [
+        "at the left", "at the right", "all over the screen", "at the lower right", "at the lower part", "in the middle", "in the middle",
+        "at the left", "in the middle", "all over the screen", "at the right", "not on this screen", "not on this screen"]
+
+
+def test_a_lead_stays_out_of_the_window_switcher_and_keeps_what_its_keys_have_opened(monkeypatch):
+    async def run():
+        desk, room, do = _room(monkeypatch, "omok", "letter")
+        await room.use("omok", _cmd("open_url", text=OMOK), _now(), do)
+
+        async def word(cmd, frame):
+            desk.new("Word", pid=9)
+            return ActionResult(cmd)
+
+        await room.use("letter", _cmd("open_app", text="word"), _now(), word)
+
+        async def nothing(cmd, frame):
+            return ActionResult(cmd)
+
+        for keys in (["alt", "tab"], ["win", "d"], ["win"], ["ctrl", "esc"], ["ctrl", "n"], ["ctrl", "shift", "n"]):
+            assert (await room.use("omok", _cmd("hotkey", keys=keys), _now(), nothing)).error == _LEAVES
+        assert (await room.use("omok", _cmd("hotkey", keys=["ctrl", "l"]), _now(), nothing)).ok
+
+        async def new_document(cmd, frame):
+            asyncio.get_running_loop().call_later(0.3, lambda: desk.new("Document2", pid=9))
+            return ActionResult(cmd)
+
+        assert (await room.use("letter", _cmd("hotkey", keys=["ctrl", "n"]), _now(), new_document)).ok
+        await room.use("letter", _cmd("type", text="hello"), _now(), _type_into(desk))
+        assert [desk.titles[h] for h in desk.typed] == ["Document2"]
+        users = desk.new("the user's letter", pid=9)
+        await room.use("letter", _cmd("type", text="!"), _now(), _type_into(desk))
+        assert users not in desk.typed and room._owner[users] is None
+
+    asyncio.run(run())
+
+
+def _type_into(desk):
+    async def do(cmd, frame):
+        front = desk.foreground()
+        desk.typed[front] = desk.typed.get(front, "") + cmd.args["text"]
+        return ActionResult(cmd)
+
+    return do
+
+
+def test_written_work_is_closed_only_after_the_user_was_asked(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        close = {"op": "close", "window": "word", "sure": True}
+        world.answers = {
+            "세 줄": [[{"op": "open", "what": "Word", "as": "word"}]],
+            "창 지워": [[close], [{"op": "say", "text": "적은 글이 사라지는데 닫을까요?"}]],
+            "응": [[close]]}
+        await world.say("워드에 세 줄 적어줘")
+        await world.until(lambda: not world.crew.deciding and world.desk.rect("Word"))
+        handle = next(h for h, title in world.desk.titles.items() if title == "Word")
+        world.crew.room._past[handle] = _Past(typed=10)
+        await world.say("워드 검한 거 창 지워")
+        await world.until(lambda: "적은 글이 사라지는데 닫을까요?" in world.said() and not world.crew.deciding)
+        assert world.desk.rect("Word")
+        await world.say("응")
+        await world.until(lambda: not world.desk.rect("Word"))
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_television_neither_blocks_the_manager_nor_speaks_for_the_user(tmp_path, monkeypatch):
+    """What the review of the second fix has found."""
+    async def run():
+        monkeypatch.setattr(manager, "_PATIENCE_S", 0.3)
+        monkeypatch.setattr(manager, "_REST_S", 0.2)
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        show = [{"op": "open", "what": "https://video.example/", "as": "v"}, {"op": "start", "title": "요약", "job": FOOD}]
+        replies = [show]
+
+        async def manage(llm, text):
+            world.managers.append((llm.name, llm.model, text))
+            await asyncio.sleep(0.05)
+            world.crew.hear("다음 뉴스입니다", sure=False) if len(world.managers) < 60 else None
+            return {"do": replies[0]}
+
+        world.manage, world.managers[:] = manage, []
+        world.crew.hear("영상 띄워 놓고 요약도 해줘")
+        await world.until(lambda: "요약" in world.cards())
+        job = next(t.request for t in world.crew._tasks if t.title == "요약")
+        assert "영상 띄워 놓고 요약도 해줘" in job and "다음 뉴스입니다 (perhaps not meant for you)" in job
+        replies[0] = []
+        await world.until(lambda: not world.crew.deciding)
+
+        async def fails(llm, text):
+            return {"do": [{"op": "wait"}]}
+
+        world.manage = fails
+        world.crew.hear("인터넷 들어가서")
+        await world.until(lambda: world.crew.manager.awaits_rest)
+        await world.crew.pause("user_esc")
+        assert not world.crew.manager.awaits_rest  # or what is said later would be glued to that
+        assert not manager.TaskManager._for_nobody([{"op": "open", "what": OMOK, "as": "a"}, {"op": "start", "window": "a"}])
+        assert manager.TaskManager._for_nobody([{"op": "open", "what": OMOK}, {"op": "start", "job": "play"}]) == OMOK
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_user_hears_how_a_task_ended_also_from_a_lead_that_forgets_to_say_it(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        act = world.act
+
+        async def ends(llm, text, messages):
+            if "조용히" in text:
+                yield 'done "세 줄을 다 적었어요"'
+            elif "보고하고" in text:
+                yield 'say "보고: 다 됐어요"'
+                yield 'done "보고까지 다 마쳤어요"'
+            else:
+                async for line in act(llm, text, messages):
+                    yield line
+
+        world.act = ends
+        for job in ("조용히", "보고하고"):  # "REPORTS FROM": the planner of this world is content then
+            world.answers = {job: [[{"op": "start", "title": job, "job": f"{job} REPORTS FROM"}]]}
+            await world.say(f"{job} 해줘")
+            await world.until(lambda: world.cards().get(job) == "done")
+        assert [s for s in world.said() if "다 " in s] == ["[조용히] 세 줄을 다 적었어요", "[보고하고] 보고: 다 됐어요"]
+        assert next(t.said for t in world.crew._tasks if t.title == "조용히") == "세 줄을 다 적었어요"
+        await world.close()
 
     asyncio.run(run())
