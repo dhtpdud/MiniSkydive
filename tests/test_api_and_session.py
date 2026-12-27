@@ -570,7 +570,7 @@ def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(
     class ThinkingLLM(StubLLM):
         async def stream_fast_action(self, messages):
             await self.on_thought("Reading the screen")
-            yield 'say "hi"\ndone "answered"\n'
+            yield 'press ctrl+s\nsay "hi"\ndone "answered"\n'
 
     cfg = AppConfig(vad=VADConfig(backend="energy"))
     cfg.agent.reflect_mode = "always"
@@ -582,11 +582,13 @@ def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(
                       "data": {"client": "test", "displays": [], "modes": ["drive"], "mode": "drive", "drive_consent": True}})
         ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + _make_jpeg(800, 500))
         ws.send_json({"type": "input.text.append", "id": "s2", "ts": 0.2, "data": {"text": "What is on my screen?"}})
-        thoughts, notes = [], None
+        thoughts, steps, notes = [], [], None
         for _ in range(40):
             ev = ws.receive_json()
             if ev["type"] == "thought":
                 thoughts.append(ev["data"]["text"])
+            if ev["type"] == "step":
+                steps.append((ev["data"]["verb"], ev["data"]["keys"]))
             if ev["type"] == "computer.commands":
                 ws.send_json({"type": "computer.command.results", "id": "ack", "ts": 0.3, "data": {
                     "results": [{"cmd_id": c["cmd_id"], "ok": True, "at": 0.3} for c in ev["data"]["cmds"]]}})
@@ -594,6 +596,7 @@ def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(
                 notes = ev["data"]["notes"]
                 break
     assert thoughts == ["Reading the screen", "ok"] and notes == ["hi", "ok"]  # "hi" is the answer
+    assert steps == [("press", "ctrl+s"), ("say", ""), ("done", "")]
 
 
 def test_assistant_popup_say_reply_without_gui_clicks(tmp_path):

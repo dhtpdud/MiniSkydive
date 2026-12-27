@@ -166,7 +166,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "Behavior",
         "sw_cursor": "Show the virtual AI cursor",
         "sw_caption": "Show short replies and voice transcripts as captions",
-        "sw_thoughts": "Show what the AI is thinking as captions",
+        "sw_thoughts": "Show what the AI is thinking and doing as captions",
+        "step_click": "Click", "step_double_click": "Double-click", "step_right_click": "Right-click", "step_drag": "Drag",
+        "step_scroll": "Scroll", "step_type": "Typing", "step_press": "Press", "step_hotkey": "Press",
         "sw_recordings": "Show captions and drawings in OBS and screen sharing",
         "sw_keep_requests": "Keep ongoing requests after a restart",
         "desc_keep_requests": "Saves requests like “subtitle every English line” and carries on with them the next time "
@@ -413,7 +415,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "交互",
         "sw_cursor": "显示虚拟 AI 光标",
         "sw_caption": "用底部字幕显示简短回复和语音转写",
-        "sw_thoughts": "用字幕显示 AI 的思考过程",
+        "sw_thoughts": "用字幕显示 AI 的思考和操作过程",
+        "step_click": "点击", "step_double_click": "双击", "step_right_click": "右键点击", "step_drag": "拖动",
+        "step_scroll": "滚动", "step_type": "输入文字", "step_press": "按键", "step_hotkey": "按键",
         "sw_recordings": "在 OBS 录制和屏幕共享中显示字幕与标注",
         "sw_keep_requests": "重启后继续执行持续性要求",
         "desc_keep_requests": "保存“给每句英文台词加字幕”这类要求，下次启动 MiniSkydive 时自动继续。"
@@ -659,7 +663,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "grp_behavior": "동작",
         "sw_cursor": "가상 AI 커서 표시",
         "sw_caption": "짧은 답변과 음성 인식 내용을 자막으로 표시",
-        "sw_thoughts": "AI가 생각하는 과정을 자막으로 표시",
+        "sw_thoughts": "AI의 생각과 진행 과정을 자막으로 표시",
+        "step_click": "클릭", "step_double_click": "두 번 클릭", "step_right_click": "오른쪽 클릭", "step_drag": "끌기",
+        "step_scroll": "스크롤", "step_type": "글자 입력", "step_press": "키 누르기", "step_hotkey": "키 누르기",
         "sw_recordings": "OBS 녹화·화면 공유에 자막과 그림 표시",
         "sw_keep_requests": "계속 하라고 한 일을 재시작 후에도 이어가기",
         "desc_keep_requests": "“영어 대사마다 자막 달아줘” 같은 지시를 저장해 두고, MiniSkydive를 다시 켜면 이어서 합니다. "

@@ -53,7 +53,7 @@ if __package__:
     from . import ui_ink, ui_text
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import agent_window_texts, resolve_language, tr
+    from .ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -63,7 +63,7 @@ else:
     import ui_text
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import agent_window_texts, resolve_language, tr
+    from ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -416,7 +416,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
         self.show_in_recordings = bool(saved_init.get("show_in_recordings", True))
         self.show_thoughts = bool(saved_init.get("show_thoughts", True))
-        self._caption_yields = False  # True while the caption or card shows only a thought or what was heard
+        self._caption_yields = False  # True while the caption or card shows only a thought, an action or what was heard
+        self._thought_until = 0.0  # actions follow at once, so a thought keeps its place long enough to be read
         if not self.show_in_recordings and sys.platform == "win32":
             show_overlays_to_recorders(False)
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
@@ -1056,15 +1057,23 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._cursor_item_ids = ids
         self._ink_items.append((ids, self._cursor_expiry))
 
-    def _show_thought(self, text: str) -> None:
-        """A thought never takes the place of an answer or a subtitle that is still being read."""
-        shown = getattr(self, "_reply_win", None) is not None or time.monotonic() < self._caption_expiry
-        if self.show_thoughts and (self._caption_yields or not shown):
+    def _show_thought(self, text: str, mark: str = "💭") -> None:
+        """Never takes the place of an answer or a subtitle that is still being read, nor an action that of a thought."""
+        now = time.monotonic()
+        shown = getattr(self, "_reply_win", None) is not None or now < self._caption_expiry
+        if self.show_thoughts and (self._caption_yields or not shown) and (mark == "💭" or now >= self._thought_until):
             line = " ".join(text.split())
-            self._show_caption("💭 " + (line if len(line) <= 120 else line[:119] + "…"), 7000)
+            self._show_caption(f"{mark} " + (line if len(line) <= 120 else line[:119] + "…"), 7000)
+            if mark == "💭":
+                self._thought_until = now + 4.0
+
+    def _show_step(self, verb: str, keys: str) -> None:
+        key = f"step_{verb}"  # no text: it shows by itself (say, open_app) or tells nothing (wait)
+        if key in STRINGS["en"]:
+            self._show_thought(f"{tr(resolve_language(self.ui_language_pref), key)} {keys}", "▶")
 
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
-        self._caption_yields = text.startswith(("🎙", "💭"))
+        self._caption_yields = text.startswith(("🎙", "💭", "▶"))
         if getattr(self, "_rich_ui", False):
             self._show_rich_caption(text, ttl_ms)
             return
@@ -1306,6 +1315,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._show_caption(say_txt, 7000)
             elif kind == "thought":
                 self._show_thought(str(payload))
+            elif kind == "step":
+                self._show_step(*payload)
             elif kind == "voice_enroll":
                 if getattr(self, "_rich_ui", False):  # only that UI can start an enrollment
                     self._on_enroll_state(payload)
@@ -1690,6 +1701,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("say", d.get("text", "")))
                             elif etype == "thought":
                                 self.ui_queue.put(("thought", d.get("text", "")))
+                            elif etype == "step":
+                                self.ui_queue.put(("step", (str(d.get("verb")), str(d.get("keys") or ""))))
                             elif etype == "task.updated":
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":
