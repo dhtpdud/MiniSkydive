@@ -769,6 +769,7 @@ class SkydiveAppSession:
         self._voice_goal: str = ""
         self._voice_task_id: str | None = None
         self._voice_to_manager = False  # that command went to the task manager
+        self._voice_sure = False  # it was surely meant for the app
         self._voice_began_at: float = 0.0
         self._voice_ended_at: float = 0.0
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
@@ -1648,8 +1649,11 @@ class SkydiveAppSession:
                             return
                         sure = not live or called or started_at - self._called_at <= _CALL_S or goal != transcript
                         # The rest of a command goes where its first part went
+                        if goal == transcript:
+                            self._voice_sure = sure
+                        # ... and counts like it: a video that goes on talking must not keep the manager from ever answering
                         if (goal == transcript or self._voice_to_manager) and await self._to_task_manager(
-                            goal, sure=sure, whole=goal != transcript
+                            goal, sure=self._voice_sure, whole=goal != transcript
                         ):
                             print("[ASR] For the task manager", flush=True)
                             if sure:

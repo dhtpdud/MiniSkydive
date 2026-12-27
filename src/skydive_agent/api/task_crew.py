@@ -240,18 +240,24 @@ class TaskCrew:
         """Have the lead of `task` start on it, or go on with it."""
         s, lead = self.session, task.lead
         if lead is not self.default:
+            while not lead.runtime.is_idle:  # it has just ended its last run
+                await asyncio.sleep(0.02)
+            task.outcome, lead.working = "", True  # from here on it can be stopped like any other
+            await s.open_card(task.id, task.title)
             self.room.join(lead.name)
-        if self.shares():  # or its first click goes to where its window was in an older screenshot
-            await asyncio.sleep(min(1.0, max(0.0, self.room.seen_from(lead.name) - time.time()) + 0.03))  # a timer may fire early
-            await self.look(lead, 0)  # it starts with the latest one there is
+        try:
+            if self.shares():  # or its first click goes to where its window was in an older screenshot
+                await asyncio.sleep(min(1.0, max(0.0, self.room.seen_from(lead.name) - time.time()) + 0.03))  # a timer may fire early
+                await self.look(lead, 0)  # it starts with the latest one there is
+        except BaseException:
+            if task.outcome:  # the default agent has not begun yet
+                self.room.release(lead.name)
+            raise
         if lead is self.default:
             await s._start_task(text, source=source, title=task.title, card=task.id)
-            return
-        while not lead.runtime.is_idle:  # it has just ended its last run
-            await asyncio.sleep(0.02)
-        task.outcome, lead.working = "", True
-        await s.open_card(task.id, task.title)
-        await lead.runtime.submit_text(text, source=source, wait=False)
+        elif not task.outcome:  # else it was closed meanwhile
+            lead.working = True  # also if it was only paused, while its helpers went on
+            await lead.runtime.submit_text(text, source=source, wait=False)
 
     async def _on_event(self, lead: Lead, ev: EngineEvent) -> None:
         s, task = self.session, self.task_of(lead)
@@ -396,15 +402,19 @@ class TaskCrew:
                 return task
         raise ValueError(f"there is no task {task_id}")
 
-    async def start_lead(self, title: str, job: str, mode: ModeProfile | None, window: str | None) -> str:
+    def _one_more(self) -> None:
         most = self.session.runtime.cfg.agent.max_tasks
         if sum(map(self._runs, self._tasks)) >= most:
             raise ValueError(f"no more than {most} tasks can run at the same time, which only the user can change in the settings")
+
+    async def start_lead(self, title: str, job: str, mode: ModeProfile | None, window: str | None) -> str:
+        self._one_more()
         lead = self._make_lead("task-" + uuid.uuid4().hex[:12], mode)
         if window:
             try:
                 await self.room.give(window, lead.name)
-            except Exception:
+            except BaseException:
+                self.room.release(lead.name)
                 self._later(self._dismiss(lead))
                 raise
         self._leads.append(lead)
@@ -420,6 +430,8 @@ class TaskCrew:
         if self.task_of(task.lead) not in (None, task) or task.lead not in (self.default, *self._leads):
             job = _TAKEN_OVER.format(request=task.request, said=task.said or "nothing", found=task.found or "nothing", text=text)
             return f"its lead has gone on to something else, so a new one has taken it over: {await self.start_lead(task.title, job, None, window)}"
+        if task.outcome:
+            self._one_more()
         if window:
             await self.room.give(window, task.lead.name)
             text += " (The window for this is open already and yours now: the one in the screenshot that is not grey.)"

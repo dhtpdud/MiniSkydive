@@ -1893,3 +1893,58 @@ def test_a_planners_json_may_be_a_little_off():
     for wrong in ("sorry", '{"answer": 1}', "[1]"):
         with pytest.raises(ValueError):
             parse_reflection_json(wrong)
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_a_text_that_runs_over_several_lines_is_kept_whole(size):
+    """A helper's report came as `say "Heading` and then a line for each hotel: only the heading arrived."""
+    from skydive_agent.actions.parser import LineActionParser
+
+    def read(reply):
+        parser = LineActionParser()
+        found = [c for i in range(0, len(reply), size) for c in parser.feed(reply[i:i + size])]
+        return [(c.verb, c.args.get("text", "")) for c in [*found, *parser.flush()] if "\n" not in c.raw]
+
+    assert read('say "Hotels\n\n- Plaka: 9.1\n- "Hermes", 8.9"\ndone "ok"') == [("say", 'Hotels\n\n- Plaka: 9.1\n- "Hermes", 8.9'), ("done", "ok")]
+    assert read('click 1 2\ntype “첫 줄\n둘째 줄”\npress enter\n') == [("click", ""), ("type", "첫 줄\n둘째 줄"), ("press", "")]
+    assert read('type "\nHi\n"') == [("type", "\nHi\n")]
+    assert read('remember skill "Trip: first\nthen"') == [("remember", "Trip: first\nthen")]
+    # As before: whole lines at once, and a forgotten quote swallows nothing
+    assert read("say \"It's a 5\" pipe\"\nsay 'x'\nclick 1 2") == [("say", "It's a 5\" pipe"), ("say", "x"), ("click", "")]
+    assert read('say "Hello\nclick 1 2\ndone "ok"') == [("say", "Hello"), ("click", ""), ("done", "ok")]
+    assert read('say "Hello\nworld') == [("say", "Hello\nworld")]
+
+
+def test_mixed_up_replies_cost_nothing_that_was_right_in_them(tmp_path):
+    prose = '{"task_completed": false, "should_continue": true, "next_action_plan": "Click the Play button"}'
+    res, ran, _, seen = _run_mixed_up(tmp_path, [[prose + "\nclick 500 300"]], [_OVER])  # the command follows it
+    assert res["status"] == "completed" and ran == ["click 500 300"] and len(seen) == 2
+
+    for n, over in enumerate(("done", "`done`.", _OVER)):  # it is over, so it must not be told that nothing has been done
+        res, ran, _, seen = _run_mixed_up(tmp_path / str(n), [["click 1 2\n"], [over]], [prose, _OVER])
+        assert res["status"] == "completed" and ran in (["click 1 2"], ["click 1 2", 'done "ok"']) and [who for who, _ in seen] == ["act", "plan", "act", "plan"]
+
+    # The planner says in the other format that it is over: the result is not told twice
+    for n, reply in enumerate(('done "ok"', 'say "It is on"\ndone "ok"')):
+        res, ran, replies, seen = _run_mixed_up(tmp_path / f"p{n}", [['click 1 2\nsay "It is on"\ndone "ok"']], [reply])
+        assert res["status"] == "completed" and ran.count('say "It is on"') == 1 and len(seen) == 2
+        assert json.loads(replies[-1])["task_completed"]
+    res, ran, _, _ = _run_mixed_up(tmp_path / "again", [["click 1 2\n"], ["click 3 4\n"]], ["It needs a move.", "click 3 4", _OVER])
+    assert res["status"] == "completed" and ran == ["click 1 2", "click 3 4"]
+
+
+def test_commands_written_as_json_run_while_they_stream(tmp_path):
+    from skydive_agent.agent import runtime
+
+    began, fed = [], runtime.LineActionParser.feed
+    pieces = [json.dumps({"verb": "click", "x": n, "y": 1}) + "\n" for n in range(3)]
+
+    class Parser(runtime.LineActionParser):
+        def feed(self, chunk):
+            began.append(chunk)
+            return fed(self, chunk)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runtime, "LineActionParser", Parser)
+        res, ran, _, _ = _run_mixed_up(tmp_path, [pieces], [_OVER])
+    assert len(ran) == 3 and began[:3] == pieces

@@ -85,6 +85,19 @@ class ReflectionReport:
     evicted_before_call: bool
 
 
+def _as_json(reply: str, prompt: str) -> str:
+    """The commands of a planner that has answered like the one who acts, as its plan: it knew what is to be done next.
+    `prompt`: what it was asked, which lists what has just been done and said."""
+    lines = command_lines(reply)
+    if not lines:
+        return reply
+    new = [c.raw for c in lines if c.verb == "say" and c.raw not in prompt]
+    # Of a task that is over, only one sentence is said
+    over = {c.verb for c in lines} <= {"done", "say", "noop"} and len(new) < 2 and (lines[-1].verb == "done" or not new)
+    return ReflectionDecision(
+        task_completed=over, should_continue=not over, next_action_plan="\n".join(new if over else [c.raw for c in lines])).model_dump_json()
+
+
 class PostActionReflector:
     def __init__(self, llm: DualModeLLM):
         self.llm = llm
@@ -338,11 +351,8 @@ class PostActionReflector:
         memory.record_usage(res.usage)
 
         # Neither way is the reply kept as it was: a model that sees it among its earlier ones writes the next one like it
-        kept = res.content.strip()
-        if kept and (lines := command_lines(kept)):  # those of the acting mode, so it knew what is to be done next
-            kept = ReflectionDecision(
-                task_completed=False, should_continue=True, next_action_plan="\n".join(c.raw for c in lines)).model_dump_json()
-        elif kept and not _is_reflection(kept):
+        kept = _as_json(res.content.strip(), prompt)
+        if kept and not _is_reflection(kept):
             try:
                 res = await self.llm.reflect_low_thinking(
                     [*messages, {"role": "assistant", "content": kept}, {"role": "user", "content": _NOT_JSON}])
@@ -350,7 +360,7 @@ class PostActionReflector:
                 memory.append_assistant(kept, tag=f"{tag_prefix}_interrupted")
                 raise
             memory.record_usage(res.usage)
-            kept = res.content.strip()
+            kept = _as_json(res.content.strip(), prompt)
 
         try:
             decision = parse_reflection_json(kept)

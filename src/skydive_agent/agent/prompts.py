@@ -217,7 +217,7 @@ TASKS_PROMPT = """
 
 SEVERAL TASKS AT ONCE: other agents may lead other tasks of the user on this screen while you work on yours, taking turns with you at the same mouse and keyboard.
 - Work only in your own window. What is grey in a screenshot belongs to another task or to the user: leave it alone, whatever your request says about the rest of the screen. If your own task needs an app that the user had open already, bring it up with `open_app`.
-- The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were. If its place is grey, another window covers it for a moment: `wait`, it is brought forward. Never open a second one for that.
+- The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were. If its place is grey, another window covers it: `wait`, and it is brought forward. If it is still grey then, the user has put something over it: `press shift` brings it up. Never open a second one for that.
 - Stay in the window you have: `open_url` and `open_app` with a browser use it again."""
 
 LEAD_PROMPT = """

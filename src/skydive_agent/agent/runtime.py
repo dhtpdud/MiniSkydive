@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import json
 import math
 import os
 import re
@@ -113,11 +114,18 @@ _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The
 
 
 def _plan_in(reply: str) -> list[ActionCommand] | None:
-    """What to do now, if the acting model has answered in the planner's format: [] = its plan is more than commands. None = it has not."""
+    """What to do now, if the acting model has answered in the planner's format: [] = nothing in it is a command. None = it has not."""
     try:
-        commands = command_lines(parse_reflection_json(reply).next_action_plan)
+        said = parse_reflection_json(reply)
+        _, end = json.JSONDecoder(strict=False).raw_decode(reply, reply.index("{"))
     except ValueError:
         return None
+    after = LineActionParser()
+    if commands := [*after.feed(reply[end:]), *after.flush()]:  # it has gone on as it should
+        return commands
+    if said.task_completed:
+        return [ActionCommand("done", {"text": "ok"}, 'done "ok"')]
+    commands = command_lines(said.next_action_plan)
     first = next((n for n, c in enumerate(commands) if c.verb not in _NON_GUI_VERBS), len(commands))
     return commands[:first + 1]  # it has to see what the first one on the screen does
 
@@ -1704,9 +1712,11 @@ class SkyDiveRuntime:
                                     break
                                 raw_chunks.append(delta)
                                 head = (head + delta).lstrip()[:7]
-                                if head.startswith(("{", "```json")):
+                                if head.startswith(("{", "```json")) and not given:
                                     held += delta
-                                    continue
+                                    if parse_action_line(held.lstrip().partition("\n")[0]) is None:
+                                        continue
+                                    delta, held = held, ""  # a command may be JSON too
                                 for cmd in parser.feed(delta):
                                     given = True
                                     cmd_queue.put_nowait(cmd)
@@ -1716,7 +1726,9 @@ class SkyDiveRuntime:
                                 for cmd in [*parser.feed(held), *parser.flush()]:
                                     given = True
                                     cmd_queue.put_nowait(cmd)
-                            if given or not reply or ephemeral_probe or self._cancel_event.is_set():
+                            if given or not planned and (
+                                ephemeral_probe or reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
+                            ):
                                 break
                             # What was no command is not kept: a model that sees it among its earlier replies writes the next one like it
                             raw_chunks.clear()

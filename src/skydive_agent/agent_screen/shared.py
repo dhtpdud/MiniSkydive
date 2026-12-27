@@ -30,13 +30,15 @@ _TYPING_S = 3.0  # This long after the last key in MiniSkydive's own windows, th
 _LOADING_S = 30.0  # Until a program has replaced its splash screen
 _REDRAW_S = 0.3  # Until a moved window is where it belongs in the screenshots
 _HELD_S = 2.0  # So long everybody waits for a window that is about to come up. Then the others go on
+_DOUBT_S = 4.0  # So long a window that may be the user's own waits for one that is surely what was opened
 _CLOSING_S = 2.0  # Until a window that closes without a question is gone
 _WORK = 40  # So many characters typed into a window are work that must not be lost, and not just a search
 _TAKEN = "that window belongs to another task that runs at the same time; work in your own, or open one with open_url or open_app"
 _USERS = "that window is the user's and was open before your task; if your task needs it, bring it to the front with open_app"
 _MOVED = "your window was moved or resized after this screenshot, so nothing was done; look at the new one and do it there"
 
-_GONE = "your window is not there any more, so nothing was done; open what you need with open_url or open_app"
+_GONE = ("your window is not there any more, so nothing was done; look at the new screenshot, and go on in the window that has "
+         "taken its place, or open what you need with open_url or open_app")
 
 _MANAGER = "manager"  # has the windows it has opened, until it gives them to a lead: no lead takes one for its own
 
@@ -150,16 +152,22 @@ class UsersRoom(Room):
         self.arranging = False  # the task manager opens and moves windows
         self._opens = asyncio.Lock()
         self._awaited: str | None = None  # who has opened something that is about to come up
-        self._launched: tuple[str, float] = "", -math.inf  # ... and who did so without waiting for it, and when
+        self._awaited_by = ActionCommand("noop", {}, "")  # ... and how
+        self._launched: tuple[str, float, ActionCommand] = "", -math.inf, ActionCommand("noop", {}, "")  # ... and who did so without waiting for it
+        self._clicked = False  # by the user, since something was opened
         self._unplaced: list[int] = []  # new windows that have a place to go to
         self._lock = threading.Lock()  # around `_owner`, for a lead that works without taking turns
         self._ids: dict[int, str] = {}  # what the task manager calls the windows
         self._count = 0
         self._slots: dict[int, Rect] = {}
-        self._opened: dict[int, tuple[int, float]] = {}  # window -> its process, and when it was opened by the AI
+        self._also: dict[str, int] = {}  # a second name of a window
+        self._seen = dict.fromkeys(self._owner, -math.inf)  # since when they are there
+        self._opened: dict[int, tuple[str | int, float]] = {}  # window -> its program, and when it was opened by the AI
         self._moved: dict[str, float] = {}  # when the window of a lead was last moved or given to it
         self._users = set(self._owner)  # the user's own, as long as no lead has them
         self._settled: set[str] = set()  # the leads that have had a window: they take none of the user's by a mere click
+        self._lost: dict[str, float] = {}  # ... and have none any more, since when
+        self._told: set[str] = set()  # ... and know it
         self._past: dict[int, _Past] = {}
         self._closing: set[int] = set()
         self.in_own_browser = False  # what is opened right now goes into the window that its lead has in front
@@ -176,6 +184,7 @@ class UsersRoom(Room):
         for handle, slot in unplaced:
             with contextlib.suppress(RuntimeError):  # it stays where it opened
                 self.desk.place(handle, slot)
+                self._moved[self._owner.get(handle) or ""] = time.time()
 
     def _leave(self, gone: Callable[[str], bool]) -> None:
         """What these had is the user's now."""
@@ -190,10 +199,18 @@ class UsersRoom(Room):
         owner = self._owner.get(handle)
         return owner != agent and (owner is not None or handle in self._users and agent in self._settled)
 
-    def _use(self, agent: str, verb: str) -> None:
+    def _launch(self, agent: str, cmd: ActionCommand) -> None:
+        self._launched = agent, time.monotonic(), cmd
+        self._forget_clicks()
+
+    def _forget_clicks(self) -> None:
+        self.desk.user_clicks()
+        self._clicked = False
+
+    def _use(self, agent: str, cmd: ActionCommand) -> None:
         """This lead works alone. Should another task come, it is known where."""
-        if verb in ("open_app", "open_url"):
-            self._launched = agent, time.monotonic()
+        if cmd.verb in ("open_app", "open_url"):
+            self._launch(agent, cmd)
         self._claim(agent)
         with self._lock:
             if self._owner.get(front := self.desk.foreground(), agent) is None:
@@ -203,6 +220,8 @@ class UsersRoom(Room):
         """`cmd` has just been done in the window in front."""
         if self._owner.get(front := self.desk.foreground()) != agent:
             return
+        self._lost.pop(agent, None)
+        self._told.discard(agent)
         past = self._past.setdefault(front, _Past())
         past.agent = agent
         if cmd.verb == "open_url":
@@ -215,46 +234,67 @@ class UsersRoom(Room):
         self._leave(lambda a: a not in self.leads and a != self._awaited and not (a == _MANAGER and self.arranging))
         # Once several tasks run, what comes up may be a late result of what one of them has done, so it is free for them
         calm, self._was_shared = not (self.shared and self._was_shared), self.shared
-        starter, at = self._launched
-        late = starter in self.leads and time.monotonic() - at < _OPEN_S
+        starter, at, cmd = self._launched
+        now = time.monotonic()
+        late = starter in self.leads and now - at < _OPEN_S
+        self._clicked |= late and self.desk.user_clicks()
         there = self.desk.windows()
         handles = {x.handle for x in there}
         front = self.desk.foreground()
+        young = [h for h, (_, at) in self._opened.items() if h not in self._closing and now - at < _LOADING_S]
         for x in there:
-            if x.handle in self._owner:
-                continue
+            new = x.handle not in self._owner
+            self._seen.setdefault(x.handle, now)
             real = not x.popup and not x.parent
-            # A program with more windows, like a browser, shows no picture first: one of them was closed, and this one is new
-            alone = real and not any(y.pid == x.pid and y.handle in self._owner and not y.popup and not y.parent for y in there)
-            splash = next((h for h, (pid, at) in self._opened.items() if alone and h not in handles and h not in self._closing
-                           and pid == x.pid and time.monotonic() - at < _LOADING_S), None)
-            if splash is not None:  # the window it was opened for has come up at last
+            if not real or not (new or self._owner[x.handle] in (None, self._awaited)):
+                alike = []
+            else:  # programs like Word show a picture first, and it may still be there when their window comes up
+                alike = [h for h in young if h != x.handle and self._seen[h] <= self._seen[x.handle] and self._opened[h][0] == self._program(x)]
+            # A browser shows none: one of its windows was closed, and this one is new
+            if alike and self._is_browser(x) and (not new or any(y.pid == x.pid and y.handle in self._owner and not y.popup and not y.parent for y in there)):
+                alike = []
+            if splash := next((h for h in alike if h not in handles), None):  # what it was opened for has come up at last
                 self._owner[x.handle] = self._owner.get(splash)
+                self._users.discard(x.handle)
+                if x.handle in self._ids:
+                    self._also[self._ids[x.handle]] = x.handle
                 for known in (self._ids, self._slots, self._opened, self._past):
                     if splash in known:
                         known[x.handle] = known.pop(splash)  # type: ignore[index]
+                young.remove(splash)
+                if x.handle in self._slots:
+                    self._unplaced.append(x.handle)
+            elif not new:
+                continue
             elif x.parent:
                 self._owner[x.handle] = self._owner.get(x.parent)
             elif self._awaited and real:
-                self._owner[x.handle] = self._awaited
+                # Unless somebody else has just opened it from a window of theirs
+                theirs = x.handle == front and agent in self._others(x) and not self._likely(x, self._awaited_by, True)
+                self._owner[x.handle] = agent if theirs else self._awaited
+            elif any(self._owner.get(h) not in (None, agent) for h in alike):  # nobody takes it until it is clear whose it is
+                self._owner[x.handle] = None
+                self._users.add(x.handle)
             else:
-                self._owner[x.handle] = who = (agent or (starter if late else None)) if x.handle == front else None
-                if real and late and who == starter:
-                    self._opened[x.handle] = x.pid, time.monotonic()
-            if real and x.handle in self._slots:
-                self._unplaced.append(x.handle)
-        now = time.monotonic()
+                likely = late and real and self._likely(x, cmd, self._clicked)
+                self._owner[x.handle] = who = (agent or (starter if likely else None)) if x.handle == front else None
+                if likely and who == starter:
+                    self._opened[x.handle] = self._program(x), now
+                    late, self._launched = False, ("", -math.inf, cmd)
         self._opened = {h: v for h, v in self._opened.items() if h in handles or now - v[1] < _LOADING_S}
         keep = handles | self._opened.keys()
         self._owner = {h: a for h, a in self._owner.items() if h in keep}
         self._ids = {h: i for h, i in self._ids.items() if h in keep}
         self._slots = {h: s for h, s in self._slots.items() if h in keep}
         self._past = {h: p for h, p in self._past.items() if h in keep}
+        self._seen = {h: s for h, s in self._seen.items() if h in keep}
         if calm:
             self._users |= {h for h, a in self._owner.items() if a is None}
         self._users &= keep
         self._closing &= keep
         self._settled |= {a for a in self._owner.values() if a in self.leads}
+        self._lost = {a: self._lost.get(a, now) for a in self._settled - {a for h, a in self._owner.items() if h in handles}}
+        self._told &= self._lost.keys()
 
     def _step_up(self, agent: str | None) -> None:
         if agent is not None and not self.shared and self._keeper in (None, agent):
@@ -278,8 +318,12 @@ class UsersRoom(Room):
         hit = self._hit(cmd, frame)
         if theirs := [h for h in hit if self._foreign(agent, h)]:
             return _TAKEN if any(self._owner.get(h) for h in theirs) else _USERS
-        if agent in self._settled and not any(self._owner.get(x.handle) == agent for x in self.desk.windows()):
-            return _GONE  # or it would go on in whatever is in front now
+        if agent in self._lost:  # or it would go on in whatever is in front now
+            if agent not in self._told:
+                self._told.add(agent)
+                return _GONE
+            if any(h in self._owner and abs(self._seen.get(h, 0) - self._lost[agent]) > _OPEN_S for h in hit):
+                return _USERS  # and not what has taken the place of its own
         self._users -= hit  # it has no window yet, so this is the one its task is about
         return None
 
@@ -290,6 +334,25 @@ class UsersRoom(Room):
     def _is_browser(self, x: Any) -> bool:
         browser = os.path.basename(win.users_browser()).lower()
         return bool(browser) and not x.popup and not x.parent and self.desk.program(x.pid) == browser
+
+    def _program(self, x: Any) -> str | int:
+        return self.desk.program(x.pid) or x.pid
+
+    def _others(self, x: Any) -> set[str]:
+        """Who else is at work in the program that this new window belongs to."""
+        return {a for y in self.desk.windows() if y.pid == x.pid and (a := self._owner.get(y.handle)) not in (None, self._awaited)}  # type: ignore[misc]
+
+    def _likely(self, x: Any, cmd: ActionCommand, clicked: bool) -> bool:
+        """Whether this new window is what `cmd` has opened. `clicked`: somebody may have opened something else as well."""
+        if _page(cmd) and win.users_browser():
+            return self._is_browser(x)
+        return not clicked or self._is_named(x.handle, x.pid, cmd)
+
+    def _is_named(self, handle: int, pid: int, cmd: ActionCommand) -> bool:
+        """Whether this window is by its name the app that `cmd` opens. A web page may have the name of an app in its title."""
+        name, program = str(cmd.args.get("text", "")).strip(" \"'").lower(), self.desk.program(pid).removesuffix(".exe")
+        return cmd.verb == "open_app" and bool(name) and (
+            self.desk.title(handle).lower().endswith(name) or bool(program) and (name in program or program in name))
 
     def _browser_of(self, agent: str | None, cmd: ActionCommand) -> int | None:
         """The window this lead has already for the page or the browser that it wants to open."""
@@ -312,11 +375,13 @@ class UsersRoom(Room):
         return covered
 
     async def uncover(self, agent: str) -> None:
-        """Before this lead looks: have its window come out from under that of another task, or it sees nothing but grey."""
+        """Before this lead looks: have its window come out from under that of another task, or it sees nothing but grey.
+        What the user has put over it stays there."""
         def hidden() -> bool:
             there = self.desk.windows()
             mine = next((x.handle for x in there if self._owner.get(x.handle) == agent and not x.popup and not x.minimized), 0)
-            return self._owner.get(self._covered(there).get(mine, 0)) not in (None, agent)
+            over = self._covered(there).get(mine, 0)
+            return self._owner.get(over) != agent and (self._owner.get(over) is not None or over in self._opened)
 
         if self.shared and not self.desk.user_is_typing() and await asyncio.to_thread(hidden):
             with contextlib.suppress(RuntimeError):  # it does not come to the front
@@ -338,7 +403,7 @@ class UsersRoom(Room):
             async with self.turn(agent):
                 if not self.shared:
                     done = await do(cmd, frame)
-                    await asyncio.to_thread(self._use, agent, cmd.verb)
+                    await asyncio.to_thread(self._use, agent, cmd)
                 elif refusal := await asyncio.to_thread(self._refusal, agent, cmd, frame):
                     return ActionResult(command=cmd, ok=False, error=refusal)
                 else:
@@ -367,21 +432,23 @@ class UsersRoom(Room):
                     if agent != _MANAGER and (own := await asyncio.to_thread(self._browser_of, agent, cmd)):
                         return await self._open_in_own(own, agent, cmd, frame, do), own
                     known, front = {x.handle: x.pid for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
-                    self._awaited = agent
+                    self._awaited, self._awaited_by = agent, cmd
+                    self._forget_clicks()
                     done = await do(cmd, frame)
                     if not done.ok:
                         return done, 0
                     if agent != _MANAGER:
-                        handle, error = await self._arrival(agent, cmd, known, came, front)
+                        handle, error = await self._arrival(agent, cmd, known, came, front, held=True)
                         if error:
                             return ActionResult(command=cmd, ok=False, error=error), 0
                 if not handle:  # a program may take seconds, and the others go on meanwhile
-                    handle, _ = await self._arrival(agent, cmd, known, came)
+                    handle, _ = await self._arrival(agent, cmd, known, came, front, held=False)
             finally:  # also if it is stopped: what has come up by then is the task's, and may be closed
                 if known is not None:
                     self._take(agent, known, handle or next(iter(came), 0))
             if not handle:
-                self._launched = agent, time.monotonic()  # perhaps it is only late
+                self._launch(agent, cmd)  # perhaps it is only late
+            await self._user_has_typed()  # they may have begun while it came up
             async with turn():
                 if agent != _MANAGER:
                     await asyncio.to_thread(self._step_back, agent, "look")
@@ -407,38 +474,46 @@ class UsersRoom(Room):
         return done
 
     async def _arrival(
-        self, agent: str, cmd: ActionCommand, known: dict[int, int], came: list[int], front: int | None = None,
+        self, agent: str, cmd: ActionCommand, known: dict[int, int], came: list[int], front: int, *, held: bool,
     ) -> tuple[int, str | None]:
         """The first window that has come up, once it has a title and stays: programs like Word show a picture first.
-        `front`: what was in front. With it, `agent` has the turn, so another window there was open already and has been brought up."""
-        began, since, last, clicked = time.monotonic(), 0.0, None, False
-        name = str(cmd.args.get("text", "")).strip(" \"'").lower()
-        self.desk.user_clicks()
-        while time.monotonic() - began < (_OPEN_S if front is None else _HELD_S):
+        `front`: what was in front. `held`: `agent` has the turn, so another window there was open already and has been brought up."""
+        began, since, last = time.monotonic(), 0.0, None
+        while time.monotonic() - began < (_HELD_S if held else _OPEN_S):
             await asyncio.sleep(0.1)
-            new = await asyncio.to_thread(self._awaited_windows, agent, known)
-            came[:] = [h for h in came if h in new] + [h for h in new if h not in came]
+            self._clicked |= self.desk.user_clicks()
+            new = {x.handle: x for x in await asyncio.to_thread(self._awaited_windows, agent, known)}
+            came[:] = sorted([h for h in came if h in new] + [h for h in new if h not in came],
+                             key=lambda h: (not self._is_named(h, new[h].pid, cmd), not self._likely(new[h], cmd, self._clicked)))
+            sure = bool(came) and self._likely(new[came[0]], cmd, self._clicked or bool(self._others(new[came[0]])))
             if came != last:
                 last, since = [*came], time.monotonic()
-            if came and time.monotonic() - since > 0.6:
+            if came and time.monotonic() - since > (0.6 if sure else _DOUBT_S):
                 return came[0], None
-            clicked |= self.desk.user_clicks()
             now = self.desk.foreground()
-            if came or now not in known or time.monotonic() - began < (1.5 if front is not None else 3):
+            if came or now not in known or now == front or self._clicked or time.monotonic() - began < (1.5 if held else 3):
                 continue
-            # It was open already. By its name, as the user may have gone to another window, or a lead that works meanwhile
-            named = cmd.verb == "open_app" and bool(name) and (name in self.desk.title(now).lower() or name in self.desk.program(known[now]))
-            if (named or front not in (None, now) and not clicked) and self._owner.get(now) in (None, agent):
+            # It was open already. By its name if a lead that works meanwhile may have gone to another window
+            if (held or self._is_named(now, known[now], cmd)) and self._owner.get(now) in (None, agent):
                 return now, None
-            if front not in (None, now) and not clicked:
+            if held:
                 return 0, "it opens only once, and another task is using it"
-        return 0, None
+        now = self.desk.foreground()
+        if held or came or now not in known or _page(cmd) or self._owner.get(now) not in (None, agent) or not self._is_named(now, known[now], cmd):
+            return 0, None
+        return now, None  # it was in front from the start, or the user has gone to it
 
-    def _awaited_windows(self, agent: str, known: dict[int, int]) -> list[int]:
+    def _awaited_windows(self, agent: str, known: dict[int, int]) -> list[Any]:
         with self._lock:
             self._sort_windows(None)
-            return [x.handle for x in self.desk.windows() if not x.popup and not x.parent and x.handle not in known
+            return [x for x in self.desk.windows() if not x.popup and not x.parent and x.handle not in known
                     and self._owner.get(x.handle) == agent and self.desk.title(x.handle)]
+
+    def _hand_over(self, handles: set[int], agent: str) -> None:
+        """With their dialogs: a question that a window asks is answered by whoever has the window."""
+        handles = handles | {x.handle for x in self.desk.windows() if x.parent in handles}
+        self._owner.update(dict.fromkeys(handles, agent))
+        self._users -= handles
 
     def _take(self, agent: str, known: dict[int, int], handle: int) -> None:
         """`handle` has come up for `agent`, with what else a program shows that has just been started. The rest is not its own."""
@@ -447,8 +522,7 @@ class UsersRoom(Room):
             self._awaited = None
             there = [x for x in self.desk.windows() if not x.popup and not x.parent]
             if handle in known:  # it was open already, and the task needs it
-                self._owner[handle] = agent
-                self._users.discard(handle)
+                self._hand_over({handle}, agent)
             pid = next((x.pid for x in there if x.handle == handle), 0)
             slot = next((s for h, s in self._slots.items() if agent != _MANAGER and self._owner.get(h) == agent), None)
             for x in there:
@@ -457,7 +531,7 @@ class UsersRoom(Room):
                 if x.handle != handle and (x.pid != pid or pid in known.values()):
                     self._owner[x.handle] = None
                     continue
-                self._opened[x.handle] = x.pid, time.monotonic()
+                self._opened[x.handle] = self._program(x), time.monotonic()
                 if slot is not None:
                     self._slots[x.handle] = slot
                     self._unplaced.append(x.handle)
@@ -484,6 +558,8 @@ class UsersRoom(Room):
         for handle, known in self._ids.items():
             if known == name:
                 return handle
+        if name in self._also:
+            return self._also[name]
         raise ValueError(f"there is no window {name}")
 
     def _percent(self, rect: Rect) -> list[int]:
@@ -579,8 +655,7 @@ class UsersRoom(Room):
             handle = self._find(name)
             self.leads.add(agent)
             with self._lock:
-                self._owner[handle] = agent
-                self._users.discard(handle)
+                self._hand_over({handle}, agent)
                 self._settled.add(agent)
                 self._past.setdefault(handle, _Past()).agent = agent
             self._moved[agent] = time.time()  # it has not seen it as its own yet
@@ -590,8 +665,7 @@ class UsersRoom(Room):
         with self._lock:
             if agent not in self.leads:
                 mine = {h for h, past in self._past.items() if past.agent == agent and self._owner.get(h) is None}
-                self._owner.update(dict.fromkeys(mine, agent))
-                self._users -= mine
+                self._hand_over(mine, agent)
                 if mine:
                     self._settled.add(agent)
             self.leads.add(agent)

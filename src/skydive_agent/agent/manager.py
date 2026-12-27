@@ -101,6 +101,9 @@ async def choose_manager(owner: SkyDiveRuntime) -> ModeProfile | None:
         return None
 
 
+_HIDDEN = "All of that is done. But these windows, in which a task is at work, can hardly be seen now: "
+
+
 class _NoAnswer(Exception):
     """Its model has written something else than the JSON."""
 
@@ -173,7 +176,7 @@ class TaskManager:
                 self._more.clear()
                 rounds += 1
                 if rounds > _MAX_ROUNDS:
-                    return await self._crew.manager_failed()
+                    return await self._gives_up(said, report)
                 news = "\n".join(filter(None, [report, *map(str, said)]))
                 if rounds == _MAX_ROUNDS:
                     news += "\nThis was the last try: answer only with one `say` that tells the user what has not worked."
@@ -186,12 +189,16 @@ class TaskManager:
                     said, report = [], await self._carry_out(actions, patient_until=since + _PATIENCE_S)
         except Exception as exc:  # the tasks go on without it
             print(f"[MANAGER] {type(exc).__name__}: {exc}", flush=True)
-            await self._crew.manager_failed()
+            await self._gives_up(said, report)
         finally:
             room.arranging = self.busy = False
             if self._inbox:  # said while the call failed
                 self._begin()
             await self._crew.manager_rests()
+
+    async def _gives_up(self, said: list[_Said], report: str) -> None:
+        if said or not report.startswith(_HIDDEN):  # else all is done, and they would ask for it a second time
+            await self._crew.manager_failed()
 
     async def _user_is_done(self) -> None:
         while self._crew.user_is_speaking() and time.monotonic() < self._listen_until:
@@ -276,7 +283,7 @@ class TaskManager:
         self._covered = hidden
         if set(hidden) <= set(before):
             return ""
-        return ("All of that is done. But these windows, in which a task is at work, can hardly be seen now: "
+        return (_HIDDEN
                 + ", ".join(f"{name} (behind {over})" for name, over in hidden)
                 + '. `place` the windows so that all of them can be seen, or answer {"do": []} if the user wants it like that.')
 
@@ -296,8 +303,11 @@ class TaskManager:
         if op == "open":
             if not text("what"):
                 raise ValueError("`what` is missing")
+            called = text("as")
+            named.pop(called, None)  # if this fails, it must not mean the window that had this name before
             name = await self._crew.open_window(text("what"))
-            named[text("as")] = name
+            if called:
+                named[called] = name
             return f"it is {name}"
         if op == "place":
             at = action.get("at")
