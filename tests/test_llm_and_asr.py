@@ -654,7 +654,6 @@ def test_consecutive_waits_stay_in_fast_loop_without_false_cycle_reflect(tmp_pat
 
         async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
             self.fast_calls += 1
-            awaits_rest.append(rt.awaits_rest)
             if self.fast_calls <= 3:
                 yield "wait 50\n"
             elif self.fast_calls == 4:
@@ -675,7 +674,6 @@ def test_consecutive_waits_stay_in_fast_loop_without_false_cycle_reflect(tmp_pat
     cfg.agent.auto_capture_screen = False
     cfg.agent.fast_burst_max_steps = 12
 
-    awaits_rest: list[bool] = []  # what is said while it has only waited belongs to the same request
     llm = _MultiWaitLLM()
     rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR())
     rt.update_frame(_color_jpeg((10, 20, 30)), 320, 180, label="init")
@@ -683,7 +681,6 @@ def test_consecutive_waits_stay_in_fast_loop_without_false_cycle_reflect(tmp_pat
     res = asyncio.run(rt.submit_text("Watch the motion then click", source="voice", wait=True))
     assert res["status"] == "completed"
     assert llm.fast_calls == 5
-    assert awaits_rest == [False, True, True, True, False]
     # Slow reflection runs ONLY ONCE at the end (after `done`), never mid-wait!
     assert llm.reflect_calls == 1
 

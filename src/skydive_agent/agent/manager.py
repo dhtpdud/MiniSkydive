@@ -28,7 +28,7 @@ _KEEP_IMAGES = 2
 _CHOICE_S = 15.0  # The user is waiting meanwhile, and any agent will do
 _LISTEN_S = 6.0  # So long it holds back what it is about to do while the user is speaking: they may be changing it
 _PATIENCE_S = 20.0  # ... and so long it starts anew with whatever it hears. A video never stops speaking
-_REST_S = 5.0  # So long it waits for the rest of a sentence that breaks off
+_REST_S, _REST_MAX_S = 5.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _NOT_JSON = "Your last answer was not the JSON, so nothing has been done."
 
 _PROMPT = """You are the task manager of MiniSkydive, an AI assistant on the user's Windows PC. While tasks are running, everything the user says comes to you. You do none of the work: each task has a lead, an agent of its own that works on the user's screen or in the background, calls helpers itself, and tells the user the result itself. You decide which task a request is about, arrange the windows, start tasks, and pass on what concerns a running one.
@@ -112,7 +112,7 @@ _NO_LEAD = (
     "only the `window` it is started with. Two things that go on side by side are two tasks. Answer again with all of it, and "
     "`start` or `tell` a task with each window. Only if the user just wants to look at it, give the same answer again."
 )
-_SILENT = "The user has not gone on speaking. Do what can be understood of the request, or ask with one short `say`."
+_SILENT = 'The user has not gone on with this request. Do what can be understood of it, ask with one short `say`, or answer {"do": []} if it was not meant for you: '
 _HIDDEN = "All of that is done. But these windows, in which a task is at work, can hardly be seen now: "
 
 
@@ -125,6 +125,7 @@ class _Said:
     text: str
     sure: bool
     whole: bool
+    logged: bool = False
 
     def __str__(self) -> str:
         head = "The user went on speaking. What you have done for the first part stays done. The whole request now" if self.whole else "New request of the user"
@@ -153,7 +154,7 @@ class TaskManager:
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         """A request of the user. `sure`: it is meant for MiniSkydive. `whole`: they went on speaking, and this is all of it."""
-        self._inbox.append(_Said(text, sure, whole))
+        self._inbox.append(_Said(text, sure, whole, sure or whole))
         self._more.set()
         if not self.busy:
             self._begin()
@@ -168,7 +169,7 @@ class TaskManager:
         if self._work is not None:
             self._work.cancel()
             await asyncio.gather(self._work, return_exceptions=True)
-        self.busy = False  # also if it had not begun
+        self.busy = self.awaits_rest = False  # also if it had not begun
 
     async def aclose(self) -> None:
         await self.stop()
@@ -178,13 +179,14 @@ class TaskManager:
     async def _decide(self) -> None:
         report, rounds, since = "", 0, time.monotonic()
         said: list[_Said] = []  # and not answered yet
+        unlogged: list[str] = []  # as it may not be meant for MiniSkydive
         warned = False  # of a window that nobody gets
         room = self._crew.room
         room.arranging = True  # nobody clicks where a window is just being moved
         try:
             while self._inbox or said or report:
                 if self._inbox:
-                    warned = False
+                    warned = warned and bool(said or report)
                     self._asked_about |= self._kept
                     rounds, since = 0, since if said or report else time.monotonic()
                 for new in self._inbox:
@@ -197,7 +199,7 @@ class TaskManager:
                 if rounds > _MAX_ROUNDS:
                     return await self._gives_up(said, report)
                 news = "\n".join(filter(None, [report, *map(str, said)]))
-                if rounds == _MAX_ROUNDS:
+                if rounds == _MAX_ROUNDS and not report.startswith(_HIDDEN):
                     news += "\nThis was the last try: answer only with one `say` that tells the user what has not worked."
                 try:
                     actions = await self._ask(news, patient_until=since + _PATIENCE_S)
@@ -206,14 +208,22 @@ class TaskManager:
                     continue
                 if actions is None:
                     continue
-                self.awaits_rest = any(isinstance(a, dict) and a.get("op") == "wait" for a in actions)
-                if said:
-                    self._request = "\n".join(new.text for new in said)
-                for new in said if actions else ():  # it was meant for MiniSkydive after all
-                    if not (new.sure or new.whole):
-                        self._crew.heard(new.text)
+                ops = {a.get("op") for a in actions if isinstance(a, dict)}
+                self.awaits_rest = "wait" in ops
+                goes_on = bool(report)  # something of what came before is still to be done
+                for new in said:
+                    if not goes_on or new.text.startswith(self._request.rstrip(".。 ")):
+                        self._request, goes_on = new.text, True
+                    else:
+                        self._request += "\n" + new.text + ("" if new.logged else " (perhaps not meant for you)")
+                unlogged = [*([] if any(new.whole for new in said) else unlogged), *(new.text for new in said if not new.logged)]
+                if ops != {"wait"}:
+                    for text in unlogged if actions else ():  # it was meant for MiniSkydive after all
+                        self._crew.heard(text)
+                    unlogged = []
                 said = []
                 if not warned and (names := self._for_nobody(actions)):
+                    rounds -= 1
                     warned, report = True, self._log(f"{json.dumps(actions, ensure_ascii=False)} -> {_NO_LEAD.format(names=names)}")
                     continue
                 report = await self._carry_out(actions, patient_until=since + _PATIENCE_S)
@@ -221,7 +231,7 @@ class TaskManager:
             print(f"[MANAGER] {type(exc).__name__}: {exc}", flush=True)
             await self._gives_up(said, report)
         finally:
-            room.arranging = self.busy = False
+            room.arranging = self.busy = self.awaits_rest = False
             if self._inbox:  # said while the call failed
                 self._begin()
             await self._crew.manager_rests()
@@ -285,8 +295,8 @@ class TaskManager:
     def _for_nobody(actions: list[Any]) -> str:
         """The windows that are opened together with a task, but for none."""
         dicts = [a for a in actions if isinstance(a, dict)]
-        given = [str(a.get("window")) for a in dicts if a.get("op") in ("start", "tell")]
-        left = [str(a.get("as") or a.get("what")) for a in dicts if a.get("op") == "open" and str(a.get("as")) not in given]
+        given = {str(a["window"]) for a in dicts if a.get("op") in ("start", "tell") and a.get("window")}
+        left = [str(a.get("as") or a.get("what")) for a in dicts if a.get("op") == "open" and str(a.get("as") or "") not in given]
         return ", ".join(left) if any(a.get("op") == "start" for a in dicts) else ""
 
     async def _carry_out(self, actions: list[Any], *, patient_until: float) -> str:
@@ -297,7 +307,7 @@ class TaskManager:
         opened: set[Any] = set()
         for n, action in enumerate(actions):
             op = action.get("op") if isinstance(action, dict) else None
-            if not (op == "place" and action.get("window") in opened):  # a window it has just opened must not stay in front of the others
+            if op != "wait" and not (op == "place" and action.get("window") in opened):  # a window it has just opened must not stay in front of the others
                 await self._user_is_done()
                 if self._more_said(patient_until):
                     left = json.dumps(actions[n:], ensure_ascii=False)
@@ -323,8 +333,10 @@ class TaskManager:
         if failed:
             return "What became of your actions (do only what is still missing, or tell the user if it cannot be done):\n" + "\n".join(results)
         if silent:
-            return f"{_SILENT} It was: {self._request}"
-        hidden, before = (await asyncio.to_thread(self._crew.covered) if moved else []), self._covered
+            return "\n".join([*results[:-1], _SILENT + self._request])
+        if not moved:
+            return ""
+        hidden, before = await asyncio.to_thread(self._crew.covered), self._covered
         self._covered = hidden
         if set(hidden) <= set(before):
             return ""
@@ -382,11 +394,12 @@ class TaskManager:
             await self._crew.manager_says(text("text"))
             return "OK"
         if op == "wait":
-            try:
-                await asyncio.wait_for(self._more.wait(), _REST_S)
-                return "OK"
-            except TimeoutError:
-                return _SILENT
+            began = quiet = time.monotonic()
+            while not self._more.is_set() and (now := time.monotonic()) - quiet < _REST_S and now - began < _REST_MAX_S:
+                if self._crew.user_is_speaking():
+                    quiet = now
+                await asyncio.sleep(0.05)
+            return "OK" if any(new.whole for new in self._inbox) else _SILENT
         raise ValueError(f"there is no action {op!r}")
 
     def _agent(self, name: str) -> ModeProfile | None:

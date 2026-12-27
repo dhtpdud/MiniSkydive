@@ -66,6 +66,7 @@ _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their r
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
+_REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -231,7 +232,8 @@ class SkyDiveRuntime:
         # Said during the user's task and not read by it yet; None = no such task is running
         self._heard_speech: list[str] | None = None
         self._added: list[str] = []  # by the user to the running task, and not read by it yet
-        self.awaits_rest = False  # its model takes the request for the beginning of a sentence, and has done nothing but `wait`
+        self.awaits_rest = False  # of a request that breaks off
+        self.hears_user: Callable[[], bool] = lambda: False
 
     @property
     def session_id(self) -> str:
@@ -732,6 +734,16 @@ class SkyDiveRuntime:
         self._live_speech_event.set()
         self._live_stream_event.set()
         return True
+
+    async def _wait_for_rest(self) -> None:
+        """Until the user goes on with a request that broke off, which ends this run, or has been silent for a while."""
+        self.awaits_rest = True
+        began = quiet = time.monotonic()
+        while not self._cancel_event.is_set() and (now := time.monotonic()) - quiet < _REST_S and now - began < _REST_MAX_S:
+            if self.hears_user():
+                quiet = now
+            await asyncio.sleep(0.05)
+        self.awaits_rest = self._cancel_event.is_set()
 
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
@@ -1640,12 +1652,14 @@ class SkyDiveRuntime:
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
                         self._early_on_screen = self._early_on_screen or early_partial
-                        if not early_partial:  # also kept if the rest of the sentence ends this run
-                            self.awaits_rest = cmd.verb == "wait" and (self.awaits_rest or step == 1 and not step_results)
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])
-                        if cmd.verb == "wait":
+                        if cmd.verb == "wait" and cmd.args.get("rest") and not early_partial:
+                            t_w0 = time.perf_counter()
+                            await self._wait_for_rest()
+                            res = ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t_w0) * 1000.0)
+                        elif cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.

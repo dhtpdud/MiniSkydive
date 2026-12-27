@@ -108,11 +108,6 @@ class TaskCrew:
         return bool(self._unheard) or self.manager is not None and self.manager.busy
 
     @property
-    def awaits_rest(self) -> bool:
-        """Whether the task manager waits for the user to finish their sentence."""
-        return self.manager is not None and self.manager.awaits_rest
-
-    @property
     def working(self) -> bool:
         """Whether anybody but the default agent is at work."""
         return self.deciding or any(lead.working for lead in self._leads)

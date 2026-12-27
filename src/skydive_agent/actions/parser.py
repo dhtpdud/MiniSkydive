@@ -487,6 +487,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             if len(rest) >= 2 and (m := re.fullmatch(r"(\d{1,6})(?:ms)?", rest[1].lower())):
                 args["ms"] = int(m[1])
             return ActionCommand(verb=verb, args=args, raw=line)
+        if verb == "wait" and rest and rest[0].lower() == "rest":
+            return ActionCommand(verb="wait", args={"rest": True}, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb in ("noop", "standby"):

@@ -339,14 +339,14 @@ def test_only_speech_that_follows_closely_continues_a_command(tmp_path):
         await _say(session, "어제 드라마 봤어?")
         assert started[-1] == "어제 드라마 봤어?"
 
-        # ... unless its first part was taken for one that breaks off: then the rest may take its time
+        # ... unless its first part was taken for one that breaks off: then the rest may take its time, once
         session._voice_ended_at -= 3.0
         await _say(session, "내가 내년 4월쯤에")
         session._voice_began_at, session._voice_ended_at = session._voice_began_at - 20.0, session._voice_ended_at - 4.0
         session.runtime.awaits_rest = True
         await _say(session, "여행 코스를 짜줄래?")
-        assert started[-1] == "내가 내년 4월쯤에 여행 코스를 짜줄래?"
-        session._voice_ended_at -= 10.0
+        assert started[-1] == "내가 내년 4월쯤에 여행 코스를 짜줄래?" and not session.runtime.awaits_rest
+        session._voice_ended_at -= 4.0
         await _say(session, "메모장 열어줘.")
         assert started[-1] == "메모장 열어줘."
 
@@ -536,6 +536,32 @@ async def _until(condition):
     async with asyncio.timeout(5):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+def test_nobody_talks_into_a_sentence_that_breaks_off(tmp_path, monkeypatch):
+    async def run():
+        monkeypatch.setattr("skydive_agent.agent.runtime._REST_S", 0.3)
+        session, llm = _scripted_session(tmp_path, "wait rest", 'say "코스예요"\ndone "ok"', "wait rest", 'say "무엇을 열까요?"\ndone "asked"')
+        speaking = False
+        session.runtime.hears_user = lambda: speaking
+        await _say(session, "내가 내년 4월쯤에")
+        await _until(lambda: session.runtime.awaits_rest)
+        speaking = True  # for longer than it would wait in silence, and something moves on the screen
+        session.runtime.push_live_stream_update(frame=session.runtime._latest_frame, change_ratio=0.5)
+        await asyncio.sleep(0.6)
+        assert len(llm.prompts) == 1
+        session._voice_ended_at -= 3.0
+        await _say(session, "여행 코스를 짜줄래?")
+        await _until(lambda: session._active_task_id is None)
+        assert "내가 내년 4월쯤에 여행 코스를 짜줄래?" in str(llm.prompts[1])
+        speaking = False
+        session._voice_ended_at -= 3.0
+        await _say(session, "인터넷 들어가서")
+        await _until(lambda: session._active_task_id is None)  # nothing follows, so it asks
+        assert len(llm.prompts) == 4 and not session.runtime.awaits_rest
+        await session.runtime.aclose()
+
+    asyncio.run(run())
 
 
 def test_it_keeps_working_while_people_talk(tmp_path):

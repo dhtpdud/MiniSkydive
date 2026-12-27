@@ -39,6 +39,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_resting, match_instant_clear, match_instant_partial_prep
 from ..actions.rhythm import MAX_PLAY_S
+from ..agent.manager import TaskManager
 from ..agent.prompts import TASKS_PROMPT
 from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
@@ -67,8 +68,8 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
 _CONTINUE_S = 2.0
 # ... but no sentence takes longer than this: what still follows then is talk going on around the task
 _SENTENCE_S = 12.0
-# ... unless whoever hears it waits for the rest of it: then a longer pause and more of them are possible
-_BROKEN_CONTINUE_S, _BROKEN_SENTENCE_S = 6.0, 40.0
+# ... unless whoever hears it is waiting for the rest of it
+_AWAITED_S = 8.0
 # ... except a calculation: "더하기 3" after a long look at the next figure can mean nothing else
 _CALCULATION_S = 30.0
 # After the wake word on its own, the command is awaited this long
@@ -758,6 +759,7 @@ class SkydiveAppSession:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)
             self.runtime.rules, self.runtime.shares_screen = TASKS_PROMPT, self.crew.shares
             self.runtime.sync_target_prompt()
+        self.runtime.hears_user = lambda: self.hears_user
         # Ongoing requests that outlive a restart (`keep_requests`)
         self._keep_requests: bool = cfg.context.keep_requests
         self._kept_requests: list[str] = []  # as last loaded or saved
@@ -777,7 +779,6 @@ class SkydiveAppSession:
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
         self._called_now: bool = False  # the utterance being spoken calls us so far; only its final text wakes us
         self._speech_started_at: float = 0.0
-        self._rest_awaited = False  # when this speech began
         self._calculator = CalculatorDictation(self)
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
@@ -1365,6 +1366,11 @@ class SkydiveAppSession:
         except Exception:
             pass
 
+    @property
+    def _listener(self) -> SkyDiveRuntime | TaskManager:
+        """Who has got the last voice command."""
+        return self.crew.manager if self._voice_to_manager and self.crew.manager is not None else self.runtime
+
     def _with_previous(self, text: str, started_at: float) -> str:
         """`text` after the voice command it continues, or just `text` if it stands on its own."""
         if (
@@ -1374,9 +1380,9 @@ class SkydiveAppSession:
         ):
             return text
         silence = started_at - self._voice_ended_at
-        pause, longest = (_BROKEN_CONTINUE_S, _BROKEN_SENTENCE_S) if self._rest_awaited else (_CONTINUE_S, _SENTENCE_S)
-        if (silence > pause or started_at - self._voice_began_at > longest) and not (
-            silence <= _CALCULATION_S and self._calculator.goes_on(self._voice_goal, text)
+        if (silence > _CONTINUE_S or started_at - self._voice_began_at > _SENTENCE_S) and not (
+            silence <= _AWAITED_S and self._listener.awaits_rest
+            or silence <= _CALCULATION_S and self._calculator.goes_on(self._voice_goal, text)
         ):
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
@@ -1652,6 +1658,8 @@ class SkydiveAppSession:
                             await self._start_task(transcript, source="text")
                             return
                         sure = not live or called or started_at - self._called_at <= _CALL_S or goal != transcript
+                        if goal != transcript and self._listener.awaits_rest:  # here it is, and the limits count anew
+                            self._listener.awaits_rest, self._voice_began_at = False, started_at
                         # The rest of a command goes where its first part went
                         if goal == transcript:
                             self._voice_sure = sure
@@ -1785,7 +1793,6 @@ class SkydiveAppSession:
                         continue
                     if ev.kind == "speech_start":
                         self._speech_started_at = time.monotonic()
-                        self._rest_awaited = self.runtime.awaits_rest or self.crew.awaits_rest
                         self._utterance_gen += 1
                         self._last_partial_text = ""
                         self._early_acted_count = 0
