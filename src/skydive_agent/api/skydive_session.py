@@ -1659,7 +1659,8 @@ class SkydiveAppSession:
                             return
                         sure = not live or called or started_at - self._called_at <= _CALL_S or goal != transcript
                         if goal != transcript and self._listener.awaits_rest:  # here it is, and the limits count anew
-                            self._listener.awaits_rest, self._voice_began_at = False, started_at
+                            self._voice_began_at = started_at
+                        self._listener.awaits_rest = False  # also if it was stopped while it waited
                         # The rest of a command goes where its first part went
                         if goal == transcript:
                             self._voice_sure = sure
