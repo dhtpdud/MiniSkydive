@@ -392,6 +392,12 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if note_id.startswith("S"):
             text = _QUOTED_NAME_RE.sub(r"\2: \4", text)
         return ActionCommand(verb="remember", args={"id": "S" if note_id == "SKILL" else note_id, "text": _unquote(text)}, raw=line)
+    if first_verb == "quick_open" and len(parts) == 2:  # `quick_open "name, other name" X Y`, or "App Name" or "https://..." instead of X Y
+        if not (m := re.fullmatch(r"""(["'])(.+?)\1\s+(?:([\d.]+)[\s,]+([\d.]+)|(["']?)(.+?)\5)""", parts[1])):
+            return None
+        names = [name.strip() for name in m[2].split(",") if name.strip()]
+        where = {"text": m[6]} if m[6] else {"x": round(float(m[3])), "y": round(float(m[4]))}
+        return ActionCommand(verb="quick_open", args={"names": names, **where}, raw=line)
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
     if first_verb == "find_old" and len(parts) == 2:
@@ -558,6 +564,9 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"
+    if v == "quick_open" and "name" in params:
+        what = f"{params['x']} {params['y']}" if "x" in params and "y" in params else json.dumps(params.get("text", ""), ensure_ascii=False)
+        return f'quick_open "{params["name"]}" {what}'
     if v in ("press", "hotkey"):
         val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
         if val:
@@ -668,9 +677,17 @@ _OPEN_VERB_RE = re.compile(
 # a word before it makes it another thing: "크롬 설정 열어 줘", "지메일 열어 줘". "열어 둔 ..." is not a request to open.
 _KO_LEAD_RE = re.compile(r"(?:(?:어|음|자|야|그럼|그러면|일단|우선|먼저|지금|빨리|그냥)[\s,.~…]+)*")
 _KO_OPEN_RE = re.compile(
-    r"\s*(?:앱|어플|프로그램|창)?(?:을|를)?\s*(?:(?:좀|하나|빨리|다시)\s*)?"
-    r"(?:열고|열자|띄우고|실행\s*(?:하고|시키고)|(?:열어|켜|띄워|실행\s*(?:해|시켜))(?!\s*(?:져|졌|진|둔|놓은|놨|도|봤)))"
+    r"\s*(?:앱|어플|프로그램|창|사이트|홈페이지)?(?:을|를)?\s*(?:(?:좀|하나|빨리|다시)\s*)?"
+    r"(?:열고|열자|띄우고|실행\s*(?:하고|시키고)|(?:열어|켜|띄워|실행\s*(?:해|시켜))(?!\s*(?:져|졌|진|둔|놓은|놨|도|봤)"
+    r"|\s*(?:줘|달라)?(?:라?고)?\s*(?:하면|했|그랬)))"  # "카톡 열어줘 했는데 왜 ..." talks about it
 )
+# What may follow that verb if opening it is all the user asks for
+_KO_THAT_IS_ALL_RE = re.compile(
+    r"\s*(?:줘|주라|주세요|주십시오|줄래|주실래|주겠니|주시겠어|달라|봐|봐\s*줘|라|줄\s*수\s*있(?:어|니|나|을까))?요?[\s.,!?~…]*"
+)
+_LEAD_RE = r"(?:(?:hey|ok|okay|now|please|can you|could you|请|帮我|麻烦)[\s,，]*)*"
+_NAMING_RE = r"(?:\s*(?:up|the|my|一下)(?![a-z]))*\s*"
+_THAT_IS_ALL_RE = r"(?:\s*(?:app|site|website|now|please|for me|一下|吧))*[\s.,!?~…。，！？]*"
 _INSTANT_SITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:bilibili|b站|哔哩哔哩|beli\s*beli)", re.IGNORECASE), "https://www.bilibili.com"),
     (re.compile(r"(?:\bgithub\b|깃허브)", re.IGNORECASE), "https://github.com"),
@@ -767,7 +784,11 @@ def _resolve_instant_target(target: str | None) -> str:
 
 def known_app(name: str, *, target: str | None = None) -> str:
     """One name for an app, whichever of its names in the tables `name` is: "계산기" and "Calculator" are the same."""
+    from ..context.saved_notes import quick_open, shown_target  # not above: `context` imports this module
+
     name = name.strip()
+    if _resolve_instant_target(target) == "windows" and (kept := quick_open(name)):
+        return shown_target(kept).lower()
     apps = _INSTANT_APPS_BY_TARGET[_resolve_instant_target(target)]
     return next((app for pat, app in apps if pat.fullmatch(name)), name).lower()
 
@@ -786,6 +807,27 @@ def _asks_to_open(name: re.Pattern[str], text: str) -> bool:
     return named is not None and _KO_OPEN_RE.match(text, named.end()) is not None
 
 
+def match_quick_open(text: str, *, target: str | None = None, whole: bool = False) -> ActionCommand | None:
+    """What the user has given a name, and asks for by it. `whole`: only if they ask for nothing else."""
+    if _resolve_instant_target(target) != "windows":
+        return None  # the names are for the programs of this PC
+    from ..context.saved_notes import quick_opens  # not above: `context` imports this module
+
+    text = text.strip()
+    for name, what in sorted(quick_opens().items(), key=lambda item: -len(item[0])):
+        said = r"\s*".join(map(re.escape, "".join(name.split()))) + r"(?![a-z0-9])"
+        named = re.compile(said, re.IGNORECASE).match(text, _KO_LEAD_RE.match(text).end())  # type: ignore[union-attr]
+        opens = _KO_OPEN_RE.match(text, named.end()) if named else None
+        asked = opens is not None and (not whole or opens[0][-1] != "고" and _KO_THAT_IS_ALL_RE.fullmatch(text, opens.end()) is not None)
+        if not asked:
+            request = _OPEN_VERB_RE.pattern + _NAMING_RE + said
+            asked = bool(re.fullmatch(_LEAD_RE + request + _THAT_IS_ALL_RE, text, re.IGNORECASE) if whole else re.search(request, text, re.IGNORECASE))
+        if asked:
+            verb, arg = ("open_url", what) if "://" in what else ("open_app", name)
+            return ActionCommand(verb=verb, args={"text": arg}, raw=f'{verb} "{arg}"')
+    return None
+
+
 def match_instant_partial_prep(partial_text: str, *, target: str | None = None) -> ActionCommand | None:
     """Zero-LLM overlay clear or speculative reversible app/site open mid-sentence."""
     text = (partial_text or "").strip()
@@ -793,6 +835,8 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         return clear
     if not text or _DESTRUCTIVE_PARTIAL_RE.search(text):
         return None
+    if named := match_quick_open(text, target=target):
+        return named
     for pat, url in _INSTANT_SITES:
         if _asks_to_open(pat, text):
             return ActionCommand(verb="open_url", args={"text": url}, raw=f'open_url "{url}"')

@@ -1121,7 +1121,7 @@ def _render_scene(w: int = 800, h: int = 500, bg=(20, 26, 38), box=None, box_col
 
 
 def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tmp_path):
-    """30 consecutive silent `proactive_watch -> noop` polls under a tight 10K context budget must:
+    """30 consecutive silent `proactive_watch -> noop` polls under a tight 11K context budget must:
     1) add ZERO turns to rolling memory,
     2) trigger ZERO evictions (`prefix_epoch == 0`),
     3) preserve 100% KV-cache prefix hit and the user's earliest outer instruction verbatim.
@@ -1154,7 +1154,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
-            context=ContextConfig(max_tokens=10240, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
+            context=ContextConfig(max_tokens=11264, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
             agent=AgentConfig(
                 dry_run=True,
                 reflect_mode="smart",

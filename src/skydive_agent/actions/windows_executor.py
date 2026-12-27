@@ -29,10 +29,11 @@ from contextlib import suppress
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from PIL import Image
 
+from ..context.saved_notes import quick_open
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .parser import hold_ms
 
@@ -1088,29 +1089,116 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
+# Programs that show the windows of others: started on their own they open nothing, or something else
+_HOSTS = {"applicationframehost.exe", "java.exe", "javaw.exe", "python.exe", "pythonw.exe", "mshta.exe", "wscript.exe",
+          "rundll32.exe", "mmc.exe", "msedgewebview2.exe"}
+
+
+def _program_of(pid: int) -> tuple[str, str]:
+    """The path of a process, and what starts it if it is a packaged app, which its path does not."""
+    kernel32 = _get_uipi_dlls()[0]
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
+        return "", ""
+    try:
+        path, app = ctypes.create_unicode_buffer(1024), ctypes.create_unicode_buffer(256)
+        kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(ctypes.c_uint32(1024)))
+        packaged = kernel32.GetApplicationUserModelId(ctypes.c_void_p(process), ctypes.byref(ctypes.c_uint32(256)), app) == 0
+        return path.value, f"shell:AppsFolder\\{app.value}" if packaged else ""
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def _program_at(px: int, py: int) -> str:
+    """What starts the program whose window is at this point of the desktop. ValueError: nothing does."""
+    user32 = _get_uipi_dlls()[2]
+    window = user32.GetAncestor(user32.WindowFromPoint(_POINT(px, py)), GA_ROOT)
+    kind, pid = ctypes.create_unicode_buffer(64), ctypes.c_uint32()
+    user32.GetClassNameW(wintypes.HWND(window), kind, 64)
+    if not window or kind.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        raise ValueError("there is no app at that point, only the desktop or the taskbar")
+    if kind.value == "ApplicationFrameWindow":  # a packaged app is in the frame of another process
+        user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+        user32.FindWindowExW.restype = ctypes.c_void_p
+        window = user32.FindWindowExW(window, None, "Windows.UI.Core.CoreWindow", None) or window
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    path, packaged = _program_of(pid.value)
+    if user32.GetPropW(wintypes.HWND(window), _OVERLAY_PROP) or os.path.dirname(path) == os.path.dirname(_program_of(os.getpid())[0]):
+        raise ValueError("MiniSkydive's own window is over that point: take another point of the app")
+    if packaged:
+        return packaged
+    name = os.path.basename(path)
+    if not name or name.lower() in _HOSTS:
+        raise ValueError(f"the program behind that window ({name or 'unknown'}) does not open it: give the app's name in the Start menu instead")
+    # Some programs move to a new folder with every update, and their shortcut goes along
+    stem = Path(path).stem.lower()
+    return next((str(lnk) for lnk in _windows_shortcuts() if lnk.stem.lower() == stem), path)
+
+
+def quick_open_target(args: dict[str, Any], frame: ScreenFrame | None, coord_space: str) -> str:
+    """What `quick_open` is to save: a point on the screenshot, an app's name or a web address, as something that opens by itself.
+
+    Raises ValueError with what the model can do about it.
+    """
+    if "x" in args:
+        if sys.platform != "win32" or frame is None:
+            raise ValueError("there is no screen to point at: give the app's name or a web address")
+        enable_windows_dpi_awareness()
+        bounds = getattr(frame, "bounds", None) or get_windows_primary_bounds()  # a frame says which monitor it shows once it can be another one
+        return _program_at(*map_windows_coords(args["x"], args["y"], frame=frame, primary_bounds=bounds, coord_space=coord_space))
+    what = str(args.get("text", "")).strip()
+    if re.match(r"https?://[^\s/\"]+\S*$", what, re.IGNORECASE):
+        return what
+    if re.fullmatch(r"(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?", what, re.IGNORECASE) and not what.lower().endswith((".exe", ".lnk")):
+        return "https://" + what
+    if re.search(r"[\\/:]", what):
+        raise ValueError("only an app's name in the Start menu, a point in its open window, or an http(s) address")
+    alias = WINDOWS_APP_ALIASES.get(what.lower(), "")
+    if alias.endswith(":"):  # ms-settings:
+        return alias
+    names = {"".join(name.lower().split()) for name in (what, alias) if name}
+    links = {lnk.stem: str(lnk) for lnk in _windows_shortcuts()}
+    if exact := next((path for stem, path in links.items() if "".join(stem.lower().split()) in names), None):
+        return exact
+    if alias and (path := shutil.which(alias)) and path.lower().endswith(".exe"):  # a .cmd would show a console window
+        return path
+    # "KakaoTalk" is what 카카오톡.lnk starts: the file has the path in it, in one of two encodings
+    starts = [f"\\{name}.exe".encode(code) for name in names for code in ("utf-16-le", "latin-1") if name.isascii()]
+    for path in sorted(links.values(), key=len):
+        with suppress(OSError):
+            if any(exe in Path(path).read_bytes().lower() for exe in starts):
+                return path
+    like = sorted((stem for stem in links if any(name in "".join(stem.lower().split()) for name in names)), key=len)[:6]
+    raise ValueError(
+        f"no app in the Start menu is called exactly {what!r}. " + (f"There is: {', '.join(like)}. " if like else "")
+        + "If its window is open, give a point in it instead: `quick_open \"NAME\" X Y`"
+    )
+
+
+def _windows_shortcuts() -> Iterator[Path]:
+    """The `.lnk` files of the Start Menu and the desktop."""
+    for root in (
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+    ):
+        if root.is_dir():
+            with suppress(OSError):
+                yield from root.rglob("*.lnk")
+
+
 def _find_windows_shortcut(name: str) -> str | None:
     """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
     target_low = name.strip().lower()
     if not target_low:
         return None
-    roots = [
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
-    ]
     best_partial: str | None = None
-    for root in roots:
-        if not str(root) or not root.is_dir():
-            continue
-        try:
-            for lnk in root.rglob("*.lnk"):
-                stem = lnk.stem.lower()
-                if stem == target_low:
-                    return str(lnk)
-                if best_partial is None and target_low in stem:
-                    best_partial = str(lnk)
-        except OSError:
-            continue
+    for lnk in _windows_shortcuts():
+        stem = lnk.stem.lower()
+        if stem == target_low:
+            return str(lnk)
+        if best_partial is None and target_low in stem:
+            best_partial = str(lnk)
     return best_partial
 
 
@@ -1478,6 +1566,13 @@ class WindowsExecutor:
     async def _open_app(self, raw_name: str) -> None:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
+            return
+        if kept := quick_open(cleaned):  # the user calls something by this name
+            if "://" in kept:
+                return await self._open_url(kept)
+            os.startfile(kept)  # type: ignore[attr-defined]
+            if self.app_open_wait_ms > 0:
+                await asyncio.sleep(self.app_open_wait_ms / 1000.0)
             return
         if any(ch in cleaned for ch in "&|<>^;`\r\n\x00"):
             raise ValueError(f"Unsafe Windows application name: {raw_name!r}")
