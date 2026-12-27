@@ -483,7 +483,7 @@ class RichWindowsUIMixin:
         self._korean_face = "Noto Sans KR" if "Noto Sans KR" in families else "Malgun Gothic"
         self.p = self._palette()
         self._drawer_win = self._reply_win = self._settings_win = self._history_win = None
-        self._active_drawer = self._caption_win = self._tip = self._tip_timer = None
+        self._active_drawer = self._caption_win = self._heard_win = self._tip = self._tip_timer = None
         self._form = None
         self._last_wave = 0
         self._last_bar = None
@@ -922,10 +922,11 @@ class RichWindowsUIMixin:
         x, y = min(self._dock_x, right - self._bar_w), self._bar_xy[1]  # cards line up with the open bar
         gap = self._sp(15)
         above, below = y, y + self._bar_h
-        for win in (self._drawer_win, self._reply_win, self._caption_win):
+        # What was heard comes last, farthest from the bar, so that it never moves the answer
+        for win in (self._drawer_win, self._reply_win, self._caption_win, self._heard_win):
             if win is None:
                 continue
-            w = win.winfo_reqwidth() if win is self._caption_win else self._bar_w
+            w = win.winfo_reqwidth() if win in (self._caption_win, self._heard_win) else self._bar_w
             h = win.winfo_reqheight()
             px = max(left, min(right - w, x + (self._bar_w - w) // 2))
             if above - top >= h + gap or above - top >= bottom - below:
@@ -1026,7 +1027,7 @@ class RichWindowsUIMixin:
             self._position_cards()
 
     def _show_reply_card(self, text, *, is_warning=False):
-        self._caption_yields = text.startswith("🎙")
+        self._caption_yields = False
         self._clear_reply()
         self._clear_rich_caption()
         if not text.strip():
@@ -1034,16 +1035,15 @@ class RichWindowsUIMixin:
         sp, p = self._sp, self.p
         win = self._reply_win = self._floating_window()
         win.message = (text, is_warning)
-        voice = text.startswith("🎙")
-        accent = "amber" if is_warning else "sky" if voice else "action"
-        title = "card_warning" if is_warning else "card_voice_kicker" if voice else "card_reply_kicker"
+        accent = "amber" if is_warning else "action"
+        title = "card_warning" if is_warning else "card_reply_kicker"
         card = self._panel(win, 22, surface="bar_bg", inset=19, top=13, edge=p[accent])
         self._card_header(card, self._t(title), self._clear_reply, accent)
         body = self.tk.Text(card, height=1, width=50, wrap="word", font=self._font(15),
                             fg=p["fg"], bg=card["bg"], relief="flat", bd=0, highlightthickness=0,
                             spacing2=sp(2), spacing3=sp(3), padx=0, pady=0, selectbackground=p["accent"])
         body.pack(fill="x")
-        body.insert("1.0", text.removeprefix("🎙").strip())
+        body.insert("1.0", text.strip())
         body.configure(state="disabled")
         def fit_reply(event):
             if event.width <= 1:
@@ -1063,37 +1063,60 @@ class RichWindowsUIMixin:
         if self._caption_win:
             self._caption_win.destroy()
             self._caption_win = None
+            self._position_cards()
 
     def _show_rich_caption(self, text, ttl_ms=6500):
         self._clear_reply()
-        clean = text.removeprefix("🎙").strip()
+        clean = text.strip()
         if not clean:
             self._clear_rich_caption()
             return
         if len(clean) > 140 or clean.count("\n") > 3:
             self._show_reply_card(text)
             return
-        p, sp = self.p, self._sp
         if not self._caption_win:
-            win = self._caption_win = self._floating_window()
-            # Only the mapped HWND is stable. Apply the color key before the glass
-            # layer sets its alpha, never on subsequent subtitle updates.
-            if sys.platform == "win32":
-                win.bind("<Map>", lambda e: self._set_click_through(self._hwnd_of(win))
-                         if e.widget is win else None)
-            inner = self._panel(win, radius=22, surface="caption_bg", inset=16, top=11)
-            waveform = self._label(inner)
-            waveform.pack(side="left", padx=(0, sp(10)))
-            _set_image(waveform, theme.render_icon("waveform", sp(22), p["cyan_text"]))
-            self._caption_text = self._label(inner, size=16, justify="left")
-            self._caption_text.pack(side="left")
-        available = self._bar_w - 2 * sp(16) - sp(22) - sp(10)
-        ink = theme.typography(clean, sp(16), p["fg"], appearance=self._appearance,
-                               max_width=max(sp(32), available))
-        self._caption_text.configure(text=clean)
-        _set_image(self._caption_text, ink)
-        self._show_card(self._caption_win)
+            self._caption_win, self._caption_text = self._subtitle_window("waveform")
+        self._set_subtitle(self._caption_win, self._caption_text, clean)
         self._caption_expiry = time.monotonic() + ttl_ms / 1000
+
+    def _clear_heard(self):
+        if self._heard_win:
+            self._heard_win.destroy()
+            self._heard_win = None
+
+    def _show_heard(self, text):
+        """What the user says has its own window: it must not take the place of an answer that is being read."""
+        if not self._heard_win:
+            self._heard_win, self._heard_text = self._subtitle_window("mic")
+        # Only the end of a long speech: this is redrawn while the user talks, and Tk needs 0.4 s for 300 characters
+        self._set_subtitle(self._heard_win, self._heard_text, text if len(text) <= 140 else "…" + text[-139:])
+        self._heard_expiry = time.monotonic() + 7
+
+    def _subtitle_window(self, icon):
+        """A click-through window for a subtitle, and the label that `_set_subtitle` fills."""
+        sp = self._sp
+        win = self._floating_window()
+        # Only the mapped HWND is stable. Apply the color key before the glass
+        # layer sets its alpha, never on subsequent subtitle updates.
+        if sys.platform == "win32":
+            win.bind("<Map>", lambda e: self._set_click_through(self._hwnd_of(win))
+                     if e.widget is win else None)
+        inner = self._panel(win, radius=22, surface="caption_bg", inset=16, top=11)
+        glyph = self._label(inner)
+        glyph.pack(side="left", padx=(0, sp(10)))
+        _set_image(glyph, theme.render_icon(icon, sp(22), self.p["cyan_text"]))
+        label = self._label(inner, size=16, justify="left")
+        label.pack(side="left")
+        return win, label
+
+    def _set_subtitle(self, win, label, text):
+        sp = self._sp
+        available = self._bar_w - 2 * sp(16) - sp(22) - sp(10)
+        ink = theme.typography(text, sp(16), self.p["fg"], appearance=self._appearance,
+                               max_width=max(sp(32), available))
+        label.configure(text=text)
+        _set_image(label, ink)
+        self._show_card(win)
 
     def _render_rich_cursor_step(self):
         if not self.virtual_cursor_enabled or self._cursor_expiry <= 0:
@@ -1851,6 +1874,11 @@ class RichWindowsUIMixin:
             self._clear_rich_caption()
             if remaining > 0:
                 self._show_rich_caption(text, ttl_ms=remaining * 1000)
+        if self._heard_win:
+            text, expiry = self._heard_text["text"], self._heard_expiry
+            self._clear_heard()
+            self._show_heard(text)
+            self._heard_expiry = expiry
 
     def set_ui_language(self, pref):
         self.ui_language_pref = pref

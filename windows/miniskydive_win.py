@@ -415,7 +415,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
         self.show_in_recordings = bool(saved_init.get("show_in_recordings", True))
         self.show_thoughts = bool(saved_init.get("show_thoughts", True))
-        self._caption_yields = False  # True while the caption or card shows only a thought or what was heard
+        self._caption_yields = False  # True while the caption is only a thought (or, in the plain UI, what was heard)
         if not self.show_in_recordings and sys.platform == "win32":
             show_overlays_to_recorders(False)
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
@@ -629,6 +629,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink(keep_pinned=True)
+        self._clear_caption()
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
 
     def _wake_live_event(self) -> None:
@@ -977,19 +978,26 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._text_layers = [(layer, box) for layer, box in self._text_layers if keep(layer)]
 
     def clear_ink(self, keep_pinned: bool = False) -> None:
-        """Wipe the overlay. `keep_pinned` spares what the user asked to keep on screen (ttl=forever)."""
+        """Wipe the overlay. `keep_pinned` spares what the user asked to keep on screen (ttl=forever), and the caption:
+        every new request sends it, while the last answer may still be being read."""
         self._clear_layers(keep_pinned)
         self._ink_items = [item for item in self._ink_items if keep_pinned and item[1] == math.inf]
-        pinned = {cid for ids, _expiry in self._ink_items for cid in ids}
+        if not keep_pinned:
+            self._clear_caption()
+        pinned = {cid for ids, _expiry in self._ink_items for cid in ids}.union(self._caption_ids)
         for cid in self.canvas.find_all():
             if cid not in pinned:
                 self.canvas.delete(cid)
+        self._cursor_item_ids.clear()
+        self._cursor_expiry = 0.0
+
+    def _clear_caption(self) -> None:
+        for cid in self._caption_ids:
+            self.canvas.delete(cid)
         self._caption_ids.clear()
         self._caption_expiry = 0.0
         if getattr(self, "_rich_ui", False):
             self._clear_rich_caption()
-        self._cursor_item_ids.clear()
-        self._cursor_expiry = 0.0
 
     def _clear_virtual_cursor(self) -> None:
         if self._cursor_item_ids:
@@ -1299,6 +1307,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
                     self._show_caption(say_txt, 7000)
+            elif kind == "heard":
+                if getattr(self, "_rich_ui", False):
+                    self._show_heard(payload)
+                else:
+                    self._show_caption(f"🎙 {payload}", 7000)
             elif kind == "thought":
                 self._show_thought(str(payload))
             elif kind == "voice_enroll":
@@ -1349,11 +1362,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self._clear_virtual_cursor()
 
         if (self._caption_ids or getattr(self, "_caption_win", None) is not None) and now >= self._caption_expiry:
-            for cid in self._caption_ids:
-                self.canvas.delete(cid)
-            self._caption_ids.clear()
-            if getattr(self, "_rich_ui", False):
-                self._clear_rich_caption()
+            self._clear_caption()
 
         if getattr(self, "_rich_ui", False):
             self._tick_rich_waveform()
@@ -1361,6 +1370,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             reply_win = getattr(self, "_reply_win", None)
             if reply_win is not None and now >= getattr(self, "_reply_expiry", 0.0):
                 self._clear_reply()
+            if getattr(self, "_heard_win", None) is not None and now >= self._heard_expiry:
+                self._clear_heard()
 
         if sys.platform != "win32":
             self._refresh_overlay_platform_mask()
@@ -1678,7 +1689,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif etype == "live.transcript":
                                 t_txt = str(d.get("text") or "").strip()
                                 if t_txt:
-                                    self.ui_queue.put(("say", f"🎙 {t_txt}"))
+                                    self.ui_queue.put(("heard", t_txt))
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
