@@ -1121,7 +1121,7 @@ def _render_scene(w: int = 800, h: int = 500, bg=(20, 26, 38), box=None, box_col
 
 
 def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tmp_path):
-    """30 consecutive silent `proactive_watch -> noop` polls under a tight 9K context budget must:
+    """30 consecutive silent `proactive_watch -> noop` polls under a tight 10K context budget must:
     1) add ZERO turns to rolling memory,
     2) trigger ZERO evictions (`prefix_epoch == 0`),
     3) preserve 100% KV-cache prefix hit and the user's earliest outer instruction verbatim.
@@ -1154,7 +1154,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
-            context=ContextConfig(max_tokens=9216, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
+            context=ContextConfig(max_tokens=10240, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
             agent=AgentConfig(
                 dry_run=True,
                 reflect_mode="smart",
@@ -1178,7 +1178,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
         assert st_before["prefix_epoch"] == 0
         committed_prefix = rt.memory.messages()
 
-        # 2. 30 consecutive screen changes that produce `noop` (~30,000 tokens if polluted -> would evict 9K window!)
+        # 2. 30 consecutive screen changes that produce `noop` (~30,000 tokens if polluted -> would evict 10K window!)
         for i in range(1, 31):
             fr = ScreenFrame(
                 jpeg_bytes=_render_scene(bg=(20 + i, 26, 38), box=[100 + i * 5, 100, 220 + i * 5, 180]),
@@ -1483,12 +1483,14 @@ def test_realtime_dynamic_game_fast_burst_motion_and_interrupt(tmp_path):
 """The task summary returned by `submit_text` should match the `task.completed` event fields."""
 import asyncio
 import io
+import itertools
 import json
 
 from PIL import Image
 
+from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent.prompts import build_system_prompt
-from skydive_agent.agent.runtime import _FAST_OUTPUT, SkyDiveRuntime
+from skydive_agent.agent.runtime import _DEEP_OUTPUT, _FAST_OUTPUT, SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, LLMConfig, VADConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
@@ -1615,6 +1617,86 @@ def test_every_game_move_is_chosen_by_the_planner(tmp_path):
     assert "latest one in the conversation above is current" in llm.asked[0]  # `escalate` takes no screenshot
     for prompt in (*(build_system_prompt(t) for t in ("macos", "windows", "linux", "android")), _FAST_OUTPUT):
         assert "turn-based game or puzzle" in prompt and "`escalate \"my turn" in prompt
+
+
+def _run_keys(tmp_path, turns, screens, executor=None, **agent):
+    """`screens(n)`: where the game character stands after the nth screenshot."""
+    async def _run():
+        cfg = AppConfig(
+            vad=VADConfig(backend="energy"),
+            context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
+            agent=AgentConfig(dry_run=False, **{"post_action_settle_ms": 0, **agent}),
+        )
+        shots = itertools.count()
+
+        def screen(seq):
+            im = Image.new("RGB", (1280, 720), (30, 36, 48))
+            x = screens(next(shots))
+            im.paste((230, 200, 40), (x, 600, x + 32, 632))  # as small as a character gets
+            im.save(buf := io.BytesIO(), format="JPEG", quality=65)
+            return ScreenFrame(buf.getvalue(), 1280, 720, seq=seq)
+
+        rt = SkyDiveRuntime(cfg, llm=(llm := _WorkLeftLLM(turns)), asr=MockASR(), executor=executor or DryRunExecutor(),
+                            history=HistoryStore(tmp_path, session_id="keys"), frame_provider=screen)
+        llm.rt = rt
+        res = await rt.submit_text("팝콘을 받아줘", wait=True)
+        await rt.aclose()
+        return res, llm
+
+    return asyncio.run(_run())
+
+
+def test_the_same_key_again_is_a_loop_only_if_the_screen_stays_the_same(tmp_path):
+    def checks(name, turns, screens):
+        return _run_keys(tmp_path / name, turns, screens)[1].checks
+
+    moves, still = (lambda n: 40 + n * 30), (lambda n: 40)
+    assert checks("moves", ["press right\n"] * 8, moves) == [9]  # only once all is done
+    assert checks("still", ["press right\n"] * 4, still) == [2, 4, 5]
+    assert checks("held-still", ["press right 20\n"] * 4, still) == [2, 4, 5]
+    # There and back again gets nowhere, although every press changes the screen
+    assert checks("swing", ["press left\n", "press right\n"] * 2, lambda n: 40 + n % 2 * 300) == [4, 5]
+    assert checks("toggle", ["press space\n"] * 4, lambda n: 40 + n % 2 * 300) == [4, 5]
+    # Keys that do not get through (the game runs as administrator) are no progress, although the game goes on
+
+    async def refuse(cmd, frame):
+        return ActionResult(command=cmd, ok=False, error="Windows UIPI")
+
+    refused = CallbackExecutor(refuse)
+    assert _run_keys(tmp_path / "refused", ["press right 20\n"] * 4, moves, refused)[1].checks == [2, 4, 5]
+    changing = [f"press right {n}\n" for n in range(20, 50)]
+    assert _run_keys(tmp_path / "refused-12", changing, moves, refused)[1].checks == [12, 24, 31]
+    # A click repeats because it missed, whatever else moves on the screen
+    assert checks("click", ["click 10 10\n"] * 4, moves) == [2, 4, 5]
+    assert checks("click-key", ["click 10 10\n", "press down\n"] * 2, moves) == [4, 5]
+
+
+def test_a_real_time_game_takes_several_keys_a_turn_and_is_seldom_interrupted(tmp_path):
+    turn = "press right 20\npress space\npress left+space 10\n"
+    res, llm = _run_keys(tmp_path / "game", [turn] * 80, lambda n: 40 + n * 13 % 1200)
+    assert [a["raw"] for a in res["steps"][0]["actions"]] == turn.splitlines()
+    assert llm.checks == [36, 72, 81]  # not every 12 steps, but it never plays on unchecked for ever
+    # Ordinary keyboard work is checked as before
+    res, llm = _run_keys(tmp_path / "work", ["press down\n"] * 30, lambda n: 40 + n * 13 % 1200)
+    assert llm.checks == [12, 24, 31]
+
+
+def test_held_keys_are_followed_by_the_next_screenshot_without_a_pause(tmp_path):
+    def took(name, turn):
+        start = time.perf_counter()
+        _run_keys(tmp_path / name, [turn], lambda n: 40 + n * 30, post_action_settle_ms=1000)
+        return time.perf_counter() - start
+
+    assert took("held", "press right 20\n") < 1
+    assert took("tap", "press right\n") >= 1 and took("tap-wait", "press right\nwait 60\n") >= 1
+
+
+def test_the_prompts_leave_real_time_games_to_the_fast_model():
+    for target in ("macos", "windows", "linux", "android"):
+        prompt = build_system_prompt(target)
+        assert "Real-time games are yours" in prompt and "__KEY_HOLD__" not in prompt
+        assert ("press KEY [MS]" in prompt) == (target == "windows")  # the others would only tap
+    assert all("real-time game up to 5 `press` lines" in rule for rule in (_FAST_OUTPUT, _DEEP_OUTPUT))
 
 
 def test_in_deep_mode_the_planner_picks_every_action_itself(tmp_path):

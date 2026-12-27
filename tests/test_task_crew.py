@@ -579,6 +579,8 @@ def test_the_users_screen_is_shared_window_by_window(monkeypatch):
         await room.close(names["b"])
         assert desk.rect("b") is None
         assert (await room.use("b", _cmd("click", x=305, y=5), now(), do)).error == _USERS and room._owner[mine] is None
+        for keys in (_cmd("press", keys=["a"]), _cmd("rhythm", map="a song")):  # they go to the window in front
+            assert (await room.use("b", keys, now(), do)).error in (_TAKEN, _USERS)
 
         async def bring_up(cmd, frame):
             desk.front(mine)

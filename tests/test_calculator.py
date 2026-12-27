@@ -293,7 +293,7 @@ def test_keys_go_only_to_the_calculator_of_windows(monkeypatch):
     monkeypatch.setattr(windows_executor, "_get_uipi_dlls", lambda: (None, None, user32, None, False))
     monkeypatch.setattr(windows_executor, "get_process_integrity_info", lambda pid: (None, False, 0, names[pid]))
     executor, sent = windows_executor.WindowsExecutor(), []
-    monkeypatch.setattr(executor, "_exec_win32_sync", lambda cmd, _frame: sent.append(cmd.raw))
+    monkeypatch.setattr(executor, "_exec_win32_sync", lambda cmd, _frame, _let_go: sent.append(cmd.raw))
     executor.type_in_calculator("1+", clear=True)
     executor.type_in_calculator("2=", clear=False)
     assert sent == ["press esc", 'type "1+"', 'type "2="']

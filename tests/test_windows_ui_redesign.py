@@ -1384,7 +1384,7 @@ def test_speech_leaves_the_answer_on_screen(monkeypatch, in_card, bar_top):
     client._ink_items, client._ink_layers, client._text_layers = [], [], []
     client._caption_ids, client._cursor_item_ids = [], []
     client._caption_expiry = client._cursor_expiry = client._reply_expiry = 0.0
-    client.ui_queue, client.stop_flag, client._post_net = queue.Queue(), threading.Event(), Mock()
+    client.ui_queue, client.stop_flag, client._post_net, client.executor = queue.Queue(), threading.Event(), Mock(), Mock()
     client._floating_window = window
     for name in ("_panel", "_card_header", "_font", "_tick_rich_waveform", "_follow_pointer"):
         setattr(client, name, MagicMock())

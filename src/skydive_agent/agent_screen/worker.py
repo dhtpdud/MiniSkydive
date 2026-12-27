@@ -353,7 +353,7 @@ class Room:
             bounds, space = self.desk.bounds(), self.hands.coord_space
             return {self.desk.at(*win.map_windows_coords(x, y, frame=frame, primary_bounds=bounds, coord_space=space))
                     for x, y in spots}
-        return {self.desk.foreground()} if cmd.verb in ("type", "press", "hotkey") else set()
+        return {self.desk.foreground()} if cmd.verb in ("type", "press", "hotkey", "rhythm") else set()
 
     def _refusal(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
         """Why `cmd` would hit somebody else's window. None = it would not."""

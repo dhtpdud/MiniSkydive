@@ -443,7 +443,7 @@ from PIL import Image
 
 from skydive_agent.actions import esc_monitor as esc_mod
 from skydive_agent.actions.esc_monitor import GlobalEscMonitor
-from skydive_agent.actions.parser import parse_action_line
+from skydive_agent.actions.parser import LineActionParser, hold_ms, parse_action_line
 from skydive_agent.actions import windows_executor as win_mod
 from skydive_agent.actions.windows_executor import (
     INPUT_KEYBOARD,
@@ -811,6 +811,82 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
     asyncio.run(run_esc_test())
 
 
+def test_press_takes_a_time_to_hold_the_keys():
+    def args(line):
+        return parse_action_line(line).args
+
+    assert args("press right") == args("press right x3") == {"keys": ["right"]}
+    assert args("press ctrl + c") == {"keys": ["ctrl"]}  # as before
+    assert args("press right 800") == args("press right 800ms") == {"keys": ["right"], "ms": 800}
+    assert args("press right+space 300") == {"keys": ["right", "space"], "ms": 300}
+    for ms, held in ((800, 800), ("800", 800), (99_999, 3000), (-5, 0), ("long", 0), (None, 0), (float("inf"), 0)):
+        assert hold_ms({"ms": ms}) == held  # a JSON line is not checked by the parser
+    dsml = '<｜DSML｜invoke name="press">\n<｜DSML｜parameter name="keys">right</｜DSML｜parameter>\n<｜DSML｜parameter name="ms">800</｜DSML｜parameter>\n</｜DSML｜invoke>\n'
+    assert [c.args for c in LineActionParser().feed(dsml)] == [{"keys": ["right"], "ms": 800}]
+
+
+def test_a_held_key_stays_down_for_its_time_and_always_comes_up(monkeypatch):
+    fake = _FakeWin32Env(640, 360)
+    monkeypatch.setattr(win_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", fake.windll, raising=False)
+    monkeypatch.setattr(win_mod, "check_windows_uipi_target", lambda *_a: (True, ""))
+    ex = WindowsExecutor(app_open_wait_ms=0, coord_space="pixel")
+    keys: list[tuple[int, bool, float]] = []  # which, up, when
+    broken: set[tuple[int, bool]] = set()
+
+    def send(items):
+        for item in items:
+            key = (item.u.ki.wVk, bool(item.u.ki.dwFlags & KEYEVENTF_KEYUP))
+            keys.append((*key, time.perf_counter()))
+            if key in broken:
+                raise RuntimeError("SendInput returned 0")
+
+    monkeypatch.setattr(ex, "_send_inputs", send)
+    right, space = 0x27, 0x20
+
+    async def press(line, after_s=None, end=None):
+        keys.clear()
+        task = asyncio.create_task(ex.execute(parse_action_line(line), None))
+        if end is not None:
+            await asyncio.sleep(after_s)
+            end(task)
+        res = (await asyncio.gather(task, return_exceptions=True))[0]
+        await asyncio.sleep(0.05)  # a cancelled call leaves its thread to let go
+        return res, keys[-1][2] - keys[0][2]
+
+    async def run():
+        res, held = await press("press right")
+        assert res.ok and [k[:2] for k in keys] == [(right, False), (right, True)] and held < 0.1
+
+        res, held = await press("press right+space 700")
+        assert res.ok and 0.68 <= held < 0.95
+        assert [k[:2] for k in keys[:2]] == [(right, False), (space, False)]
+        assert [k[:2] for k in keys[-2:]] == [(space, True), (right, True)]
+        repeats = keys[2:-2]
+        assert len(repeats) >= 4 and {k[:2] for k in repeats} == {(space, False)}  # as on a real keyboard
+        assert repeats[0][2] - keys[1][2] >= 0.38
+
+        res, held = await press("press esc 500")  # must not look like the user's Esc, which stops the task
+        assert res.ok and held < 0.1
+
+        res, held = await press("press right 3000", 0.15, lambda task: task.cancel())
+        assert isinstance(res, asyncio.CancelledError) and held < 0.6 and keys[-1][:2] == (right, True)
+        res, held = await press("press right 3000", 0.15, lambda _task: ex.let_go())
+        assert res.ok and held < 0.6 and keys[-1][:2] == (right, True)
+        res, held = await press("press right 150")  # the next one is not cut short by it
+        assert res.ok and held >= 0.13
+
+        broken.add((space, True))
+        res, _held = await press("press right+space 100")
+        assert not res.ok and keys[-1][:2] == (right, True)
+        broken.clear()
+        broken.add((space, False))
+        res, _held = await press("press right+space 100")
+        assert not res.ok and keys[-1][:2] == (right, True)
+
+    asyncio.run(run())
+
+
 def test_windows_scroll_direction_and_pixel_ticks(monkeypatch):
     """Protocol convention: DY>0 scrolls DOWN, DY<0 scrolls UP, DX>0 scrolls RIGHT (pixels).
 
@@ -901,6 +977,8 @@ def test_the_clients_esc_for_the_model_does_not_stop_the_task_but_the_users_does
         try:
             assert await stops("press esc", 1) == 0
             assert await stops("hotkey ctrl+shift+escape", 1) == 0
+            session.client_capabilities = {"key_hold"}
+            assert await stops("press esc 500", 1) == 0
             assert await stops("press esc", 6) == 1  # no command holds it this long: the user's, at the same moment
             assert await stops("press enter", 1) == 1
             stop.reset_mock()
@@ -1164,7 +1242,7 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         assert win_client.max_edge == 1600, "Windows client must follow /v1/config capture.max_edge"
         assert win_client.jpeg_quality == 82, "Windows client must follow /v1/config capture.jpeg_quality"
         assert sessions[0].live_on is True, "Windows client must auto-send live.start on connect so voice works immediately"
-        assert "fresh_frame" in sessions[0].client_capabilities
+        assert {"fresh_frame", "key_hold", "rhythm"} <= sessions[0].client_capabilities
         while "plain" not in mics and time.monotonic() < t_wait:
             time.sleep(0.05)
         assert mics[:3] == ["echo-free", "closed", "plain"]
@@ -1210,6 +1288,28 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client._caption_expiry = time.monotonic() - 0.1
         win_client._ui_tick()
         assert len(tk_rec.created_items) == 0, f"Expired overlay items leaked: {tk_rec.created_items}"
+
+        # A song goes on for minutes: the brain must be able to stop it, and other messages must still get through
+        playing, stopped = threading.Event(), threading.Event()
+
+        def play(args, _point, let_go):
+            playing.set()
+            assert args["lanes"] == [["d", 400]] and let_go.wait(5.0)
+            stopped.set()
+
+        win_client.executor._play_rhythm = play
+        song = parse_action_line("rhythm 100 900 d=400")
+
+        async def play_and_cancel():
+            task = asyncio.create_task(sessions[0]._wire_executor.execute(song, None))
+            while not playing.is_set():
+                await asyncio.sleep(0.01)
+            assert await sessions[0]._capture_fresh_frame(0) is not None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(play_and_cancel(), server.servers[0].get_loop()).result(5.0)
+        assert stopped.wait(1.0)
 
         # 5. Test Settings Dialog (`⚙`) GET + Save & Apply POST round-trip against live server!
         win_client._open_settings_dialog()

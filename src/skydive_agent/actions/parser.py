@@ -102,6 +102,42 @@ def text_style(key: str, raw: object) -> object | None:
     return _ON_OFF.get(value.lower()) if color is None and key in ("outline", "shadow", "glow") else color
 
 
+MAX_HOLD_MS = 3000  # Nothing on the screen is looked at meanwhile, and only the app's Stop button ends a hold early
+
+
+def hold_ms(args: dict) -> int:
+    """How long `press KEY MS` keeps the keys down. 0 = only a tap."""
+    try:
+        return max(0, min(MAX_HOLD_MS, int(args.get("ms") or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _parse_rhythm(text: str, line: str) -> ActionCommand:
+    """`rhythm FROM_Y LINE_Y KEY=X ... [offset=MS]` or `rhythm osu "TITLE [DIFFICULTY]" [offset=MS]`"""
+    words = text.split()
+    if words[0].lower() == "osu":
+        late = re.search(r"\s+offset=(\S+)$", text)
+        name = text[: late.start() if late else None].strip()[3:].strip(" \"'")
+        if not name:
+            raise ValueError("rhythm osu needs the name of the map")
+        return ActionCommand(verb="rhythm", args={"map": name, "offset": _offset(late[1]) if late else 0}, raw=line)
+    offset, lanes = 0, []
+    for word in words[2:]:
+        key, _, value = word.rpartition("=")
+        if key.lower() == "offset":
+            offset = _offset(value)
+        else:
+            lanes.append([key.lower(), _clamp(value)])
+    if not lanes or not all(key for key, _ in lanes):
+        raise ValueError("rhythm needs KEY=X for every lane")
+    return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset}, raw=line)
+
+
+def _offset(raw: str) -> int:
+    return max(-500, min(500, int(float(raw))))
+
+
 def _clamp(raw: str) -> int:
     cleaned = raw.strip().strip("(),[]")
     return max(0, min(10_000, int(round(float(cleaned)))))
@@ -339,6 +375,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return _parse_overlay(overlay_verb, parts[1] if len(parts) == 2 else "", line, tool)
         except (ValueError, OverflowError):
             return None
+    if first_verb == "rhythm":  # Not through shlex: a lane's key may be a quote or a semicolon
+        try:
+            return _parse_rhythm(parts[1] if len(parts) == 2 else "", line)
+        except (ValueError, IndexError, OverflowError):
+            return None
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:
         try:
             if (sampled := _sample_overlay_shape(first_verb, parts[1], line)) is not None:
@@ -442,8 +483,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 raw=line,
             )
         if verb in ("press", "hotkey") and len(rest) >= 1:
-            keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
-            return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
+            args = {"keys": [k.strip().lower() for k in rest[0].split("+") if k.strip()]}
+            if len(rest) >= 2 and (m := re.fullmatch(r"(\d{1,6})(?:ms)?", rest[1].lower())):
+                args["ms"] = int(m[1])
+            return ActionCommand(verb=verb, args=args, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
         if verb in ("noop", "standby"):
@@ -497,7 +540,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     if v in ("press", "hotkey"):
         val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
         if val:
-            return f"{v} {val}"
+            return f"{v} {val} {params.get('ms', '')}"
     if v == "wait":
         val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
         return f"wait {val}"

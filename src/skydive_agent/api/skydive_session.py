@@ -11,6 +11,7 @@ Quartz/AX Executor + floating Buddy/HUD overlay) directly to `SkyDiveRuntime`:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import math
@@ -36,7 +37,8 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, is_resting, match_instant_clear, match_instant_partial_prep
+from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_resting, match_instant_clear, match_instant_partial_prep
+from ..actions.rhythm import MAX_PLAY_S
 from ..agent.prompts import TASKS_PROMPT
 from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
@@ -203,11 +205,13 @@ def translate_command_to_skydive(
     display_id: int = 0,
     coord_space: str = "normalized",
     model_frame: ScreenFrame | None = None,
+    key_hold: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Translate an ActionCommand into MiniSkydive Swift CommandParser grammar.
 
     Returns `(wire_line, target_dict)`. `wire_line` is `None` for verbs that should be
     handled locally on the brain side (e.g. `open_app`, `noop`).
+    `key_hold`: the client knows `press KEY MS`. The macOS app would take `right 800` for the name of a key.
     """
     verb = cmd.verb.lower()
     args = cmd.args
@@ -286,7 +290,14 @@ def translate_command_to_skydive(
         keys = [str(k).strip().lower() for k in args.get("keys", []) if str(k).strip()]
         if not keys:
             return None, None
-        return f"press {'+'.join(keys)}", None
+        ms = hold_ms(args) if key_hold else 0
+        return f"press {'+'.join(keys)}" + (f" {ms}" if ms else ""), None
+    if verb == "rhythm" and "map" in args:
+        return f'rhythm osu "{args["map"]}" offset={int(args.get("offset") or 0)}', None
+    if verb == "rhythm":
+        (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
+        lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])
+        return f"rhythm {start} {line} {lanes} offset={int(args.get('offset') or 0)}", None
     if verb == "wait":
         ms = max(0, min(10_000, int(args.get("ms", 200))))
         return f"wait {ms}", None
@@ -504,13 +515,19 @@ class _SkydiveWireExecutor:
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
         # execute touch/GUI/keyboard/wait actions directly via the resolved target executor.
         target_kind = self._session._resolved_target()
+        if verb == "rhythm" and not (
+            target_kind == "windows"
+            if self._session.latest_app_frame is None
+            else target_kind != "android" and "rhythm" in self._session.client_capabilities
+        ):
+            return ActionResult(command=cmd, ok=False, error="this device cannot play lanes by itself: use `press`")
         if (target_kind == "android" or self._session.latest_app_frame is None) and (
             verb == "done"
             or (
                 self._session.mode != "dry-run"
                 and verb in (
                     "move", "click", "double_click", "right_click", "drag", "scroll",
-                    "type", "press", "hotkey", "wait",
+                    "type", "press", "hotkey", "rhythm", "wait",
                 )
             )
         ):
@@ -536,6 +553,7 @@ class _SkydiveWireExecutor:
             display_id=self._session.display_id,
             coord_space=self._runtime.cfg.agent.coord_space,
             model_frame=frame,
+            key_hold="key_hold" in self._session.client_capabilities,
         )
         if wire_line is None:
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
@@ -578,11 +596,11 @@ class _SkydiveWireExecutor:
                     display=self._session.display_id,
                 )
 
-        sends_esc = verb in ("press", "hotkey") and not {"esc", "escape"}.isdisjoint(wire_line[6:].split("+"))
+        sends_esc = verb in ("press", "hotkey") and not {"esc", "escape"}.isdisjoint(wire_line.split()[1].split("+"))
         if sends_esc:
             expect_client_esc(30.0)
         t_dispatch = time.perf_counter()
-        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0)
+        reply = await self._session.request_cmd(cmd_id, item, timeout=30.0 + (MAX_PLAY_S if verb == "rhythm" else 0.0))
         ack_ms = round((time.perf_counter() - t_dispatch) * 1000.0, 1)
         if sends_esc:
             expect_client_esc(0.05)
@@ -1131,7 +1149,12 @@ class SkydiveAppSession:
             self._pending.pop(key, None)
 
     async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
-        return await self._ask_client(cmd_id, "computer.commands", timeout=timeout, cmds=[item], frame_seq=item.get("frame_seq"))
+        try:
+            return await self._ask_client(cmd_id, "computer.commands", timeout=timeout, cmds=[item], frame_seq=item.get("frame_seq"))
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):  # the connection may be what ended
+                await self.emit("computer.commands.cancel", cmd_id=cmd_id)  # or a long `press` or a song would play on
+            raise
 
     async def app_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """One command of `skydive-agent app` for the running app: what the user could do in its window."""

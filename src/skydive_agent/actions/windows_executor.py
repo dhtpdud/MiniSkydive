@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import json
 import math
 import os
 import queue
@@ -24,6 +25,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import Future
+from contextlib import suppress
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +34,7 @@ from typing import Any, Callable
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .parser import hold_ms
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
@@ -70,6 +73,10 @@ DIB_RGB_COLORS = 0
 BI_RGB = 0
 
 WHEEL_DELTA = 120
+
+# A key that is held down repeats, like on a real keyboard
+KEY_REPEAT_DELAY_S = 0.4
+KEY_REPEAT_EVERY_S = 0.035
 
 WINDOWS_VK: dict[str, int] = {
     "backspace": 0x08,
@@ -1126,6 +1133,12 @@ class WindowsExecutor:
     def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self._running: set[threading.Event] = set()
+
+    def let_go(self) -> None:
+        """End a `press KEY MS` or `rhythm` that is still going on. All its keys come up."""
+        for let_go in list(self._running):
+            let_go.set()
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -1202,7 +1215,66 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def _hold(self, vk: int, ms: int, let_go: threading.Event) -> None:
+        """Wait while the keys are down. `vk`, the last of them, repeats: some games move only on every repeat."""
+        end = time.perf_counter() + ms / 1000.0
+        pause = KEY_REPEAT_DELAY_S
+        while not let_go.wait(max(0.0, min(pause, end - time.perf_counter()))) and time.perf_counter() < end:
+            self._send_inputs([self._vk_input(vk, up=False)])
+            pause = KEY_REPEAT_EVERY_S
+
+    def _play_rhythm(self, args: dict[str, Any], point: Callable[[Any, Any], tuple[int, int]], let_go: threading.Event) -> None:
+        """Play a song in a process of its own: next to the app's drawing and listening the keys would come too late."""
+        song: dict[str, Any] = {
+            "offset": float(args.get("offset") or 0),
+            "game": ctypes.windll.user32.GetForegroundWindow(),  # type: ignore[attr-defined]
+        }
+        if "map" in args:
+            song["map"] = args["map"]
+        else:
+            vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
+            if None in vks:
+                raise RuntimeError(f"unknown key {args['lanes'][vks.index(None)][0]!r}")
+            song |= {
+                "xs": [point(x, args["from"])[0] for _, x in args["lanes"]],
+                "from": point(0, args["from"])[1],
+                "line": point(0, args["line"])[1],
+                "vks": vks,
+            }
+        if getattr(sys, "frozen", False):  # A one-file build has no Python to start
+            from .windows_rhythm import play
+
+            play(song, let_go)
+            return
+        player = subprocess.Popen(
+            [sys.executable, "-m", "skydive_agent.actions.windows_rhythm"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            cwd=Path(__file__).parents[2],  # `-m` looks there first, however this app itself was started
+            creationflags=0x08000000 | 0x00008000,  # CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
+        )
+        assert player.stdin and player.stdout
+        try:
+            player.stdin.write(json.dumps(song) + "\n")
+            player.stdin.flush()
+            while player.poll() is None and not let_go.wait(0.02) and threading.main_thread().is_alive():
+                pass
+        finally:
+            with suppress(OSError):
+                player.stdin.close()  # it lets go of the keys and ends, as it also does when this app is gone
+            try:
+                player.wait(5.0)
+            except subprocess.TimeoutExpired:
+                player.kill()
+        said = player.stdout.read().strip()
+        player.stdout.close()
+        if said != "done":
+            raise RuntimeError(said or f"the player did not start (exit code {player.returncode})")
+
+    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None, let_go: threading.Event) -> None:
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         pbounds = get_windows_primary_bounds()
@@ -1219,6 +1291,11 @@ class WindowsExecutor:
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             self._move_abs(px, py)
+            return
+
+        if verb == "rhythm":
+            _guard_uipi(None, None)
+            self._play_rhythm(cmd.args, _pt, let_go)
             return
 
         if verb in ("click", "right_click", "double_click"):
@@ -1363,9 +1440,17 @@ class WindowsExecutor:
                     self._send_inputs([self._vk_input(vk, up=False)])
                     pressed.append(vk)
                     time.sleep(0.006)
+                if pressed and 0x1B not in pressed:  # `GlobalEscMonitor` would take an Esc held that long for the user's
+                    self._hold(pressed[-1], hold_ms(cmd.args), let_go)
             finally:
+                stuck: Exception | None = None
                 for vk in reversed(pressed):
-                    self._send_inputs([self._vk_input(vk, up=True)])
+                    try:
+                        self._send_inputs([self._vk_input(vk, up=True)])
+                    except RuntimeError as exc:
+                        stuck = exc  # The other keys must still come up
+                if stuck is not None:
+                    raise stuck
             return
 
     @staticmethod
@@ -1376,8 +1461,8 @@ class WindowsExecutor:
         if not self.calculator_in_front():
             raise RuntimeError("the calculator is no longer in front")
         if clear:
-            self._exec_win32_sync(ActionCommand(verb="press", args={"keys": ["esc"]}, raw="press esc"), None)
-        self._exec_win32_sync(ActionCommand(verb="type", args={"text": text}, raw=f'type "{text}"'), None)
+            self._exec_win32_sync(ActionCommand(verb="press", args={"keys": ["esc"]}, raw="press esc"), None, threading.Event())
+        self._exec_win32_sync(ActionCommand(verb="type", args={"text": text}, raw=f'type "{text}"'), None, threading.Event())
 
     async def _open_app(self, raw_name: str) -> None:
         cleaned = raw_name.strip().strip('"').strip("'")
@@ -1446,7 +1531,15 @@ class WindowsExecutor:
             if verb == "open_url":
                 await self._open_url(str(cmd.args.get("text", "")))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            # One per call, so that the next call cannot take back the end of a hold. The wait for it is in the thread,
+            # which Python lets finish before it exits: the keys come up even if the app is closed meanwhile.
+            let_go = threading.Event()
+            self._running.add(let_go)
+            try:
+                await asyncio.to_thread(self._exec_win32_sync, cmd, frame, let_go)
+            finally:
+                let_go.set()
+                self._running.discard(let_go)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:
             return ActionResult(

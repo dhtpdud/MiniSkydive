@@ -109,6 +109,7 @@ def _client(**extra):
     client._rich_ui, client.dpi_scale, client.screen_w, client.screen_h = False, 1.0, 1000, 500
     client._ink_items, client._text_layers, client._caption_ids, client._cursor_item_ids = [], [], [], []
     client._ink_layers = []
+    client.executor = Mock()
     client.canvas = Mock()
     client.canvas.bbox.return_value = (0, 0, 100, 20)
     client.canvas.create_text.return_value, client.canvas.create_rectangle.return_value = 1, 2
@@ -145,6 +146,13 @@ def test_canvas_fallback_honors_color_background_and_size():
     client.canvas.create_rectangle.assert_not_called()
     client._apply_ink({"shape": "label", "color": "navy", "params": {"text": "hi", "nx": 0, "ny": 0, "bg": True}})
     assert client.canvas.create_rectangle.call_args.kwargs["fill"] == "#F8FAFC"  # dark text gets a light plate
+
+
+def test_stop_tells_the_brain_before_it_lets_go_of_a_held_key():
+    calls = Mock()
+    client = _client(_post_net=calls.post, executor=calls.executor, clear_ink=calls.clear_ink)
+    client._on_stop_clicked()
+    assert [call[0] for call in calls.mock_calls] == ["post", "executor.let_go", "clear_ink"]
 
 
 def test_a_repeated_label_replaces_the_old_one(monkeypatch):

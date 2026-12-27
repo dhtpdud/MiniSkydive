@@ -34,6 +34,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import (
     LineActionParser,
+    hold_ms,
     known_app,
     match_instant_clear,
     match_instant_partial_prep,
@@ -62,6 +63,7 @@ _NOTE_VERBS = frozenset({"remember", "forget", "move_old"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
+_KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -78,15 +80,16 @@ _NO_GUI_OUTPUT = (
     "or `standby` + `done \"resting\"` when the user wants you to stop or rest, "
     "or `remember`/`forget` lines + `done \"saved\"` when that is all the user asks for, "
 )
+_GAME_KEYS = "in a real-time game up to 5 `press` lines"  # The worker already runs every line of a reply in turn
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command (with `standby` on the line before it if sound will play), "
+    f"Emit exactly one GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}), "
     + _NO_GUI_OUTPUT
     + "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you "
     "(never output `noop` to a direct user request). No thinking or prose."
 )
 _DEEP_OUTPUT = (
     "Think first, then emit exactly one GUI command (with `standby` on the line before it if sound will play, "
-    "and `wait MS` on the line after it if its result takes time), "
+    f"and `wait MS` on the line after it if its result takes time; {_GAME_KEYS}), "
     + _NO_GUI_OUTPUT
     + "or only `escalate \"what to inspect\"` when you need a shell command or the archived memory "
     "(never output `noop` to a direct user request). No prose."
@@ -101,12 +104,23 @@ _CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the re
 _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
 _CLICK_QUIET_S = 0.04  # How long it must hold still
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
+_KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
     """Share (0..1) of the pixels that clearly differ between two grayscale images."""
     diff = ImageChops.difference(a, b).histogram()
     return sum(diff[17:]) / sum(diff)
+
+
+def _looks_different(a: ScreenFrame, b: ScreenFrame) -> bool:
+    if a.jpeg_bytes == b.jpeg_bytes:
+        return False
+    try:
+        with Image.open(io.BytesIO(a.jpeg_bytes)) as im_a, Image.open(io.BytesIO(b.jpeg_bytes)) as im_b:
+            return im_a.size != im_b.size or _changed_share(im_a.convert("L"), im_b.convert("L")) >= _KEYS_MOVED
+    except OSError:  # a broken picture proves no progress
+        return False
 
 
 class SkyDiveRuntime:
@@ -1291,6 +1305,7 @@ class SkyDiveRuntime:
         pending_fast_summary = ""
         post_action_stale_note = ""
         recent_signatures: list[str] = []
+        recent_key_frames: list[ScreenFrame | None] = []  # the screen after each of them, None = it was not only keys
         consecutive_waits = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
@@ -1300,11 +1315,16 @@ class SkyDiveRuntime:
         heard: list[str] = []
         settled = ""  # how the request itself ended, while only what was heard since keeps the task going
 
-        def _detect_cycle(sigs: list[str]) -> int:
-            """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
+        def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
+            """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0.
+
+            Repeated keys only count if the screen is back to what it was one cycle ago: in a game or a list,
+            pressing the same key again gets somewhere.
+            """
             for k in (1, 2, 3):
                 if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
-                    return k
+                    if None in key_frames[-2 * k :] or not _looks_different(key_frames[-1 - k], key_frames[-1]):
+                        return k
             return 0
 
         try:
@@ -1769,12 +1789,16 @@ class SkyDiveRuntime:
                 had_gui_action = bool(gui_verbs)
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
+                # Keys that did not get through have moved nothing, whatever else moves on the screen
+                only_keys = bool(gui_verbs & _KEY_VERBS) and gui_verbs <= _KEY_VERBS | {"wait"} and all(r.ok for r in step_results)
+                playing = only_keys and any(r.command.verb in _KEY_VERBS and hold_ms(r.command.args) for r in step_results)
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
                     settled = ""
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
+                # Keys that were held down have already shown their result, and a game does not stand still meanwhile
+                if had_gui_action and not is_pure_wait and not playing and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     # On a screen that was already moving (video), a change does not show that the click worked.
                     # One streamed frame may be the previous click's result, so moving means two or more.
                     screen_moving = len(self._live_stream_frames) >= 2
@@ -1799,6 +1823,7 @@ class SkyDiveRuntime:
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
+                key_frame = post_frame if only_keys and post_frame_fresh else None
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1823,10 +1848,14 @@ class SkyDiveRuntime:
                     consecutive_waits = 0
                     if had_gui_action and step_signature:
                         recent_signatures.append(step_signature)
+                        recent_key_frames.append(key_frame)
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
-                    cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
+                            recent_key_frames = recent_key_frames[-8:]
+                    cycle_len = _detect_cycle(recent_signatures, recent_key_frames) if had_gui_action else 0
                     repeated_same_action = cycle_len > 0
+                    if playing:  # The game goes on while the planner thinks: ask it as seldom as while waiting
+                        burst_steps = min(burst_steps, max(1, self.cfg.agent.fast_burst_max_steps - 1))
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
                 # `standby` on its own announces the action that starts the sound, so go on and get that action.
@@ -1843,7 +1872,7 @@ class SkyDiveRuntime:
                     or repeated_same_action
                     # In deep mode the planner already sees every step
                     or (not deep and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
-                    # `wait` holds the burst cap back, so clicks between waits would never reach the planner
+                    # `wait` and games hold the burst cap back, so clicks between waits would never reach the planner
                     or (not deep and step - planned_at >= 3 * self.cfg.agent.fast_burst_max_steps)
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
@@ -2043,6 +2072,7 @@ class SkyDiveRuntime:
                     burst_steps = 0
                     planned_at = step
                     recent_signatures.clear()
+                    recent_key_frames.clear()
                     consecutive_waits = 0
                     from_reflect = True
                     if report.evicted_before_call:
