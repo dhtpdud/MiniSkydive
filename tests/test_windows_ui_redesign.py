@@ -362,6 +362,47 @@ def test_config_validation_and_secret_placeholders():
     assert "token" not in _save(client) and "api_keys" not in client._save_settings_fn.call_args.args[0]
 
 
+def test_chosen_outputs_reach_the_microphone_and_survive_a_restart(monkeypatch):
+    from unittest.mock import Mock
+
+    first, gone = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}", "{0.0.0.00000000}.{66666666-0000-0000-0000-000000000000}"
+    asked = []
+
+    def list_outputs(chosen):
+        asked.append(chosen)
+        return "Speakers", {first: "Speakers"}, {gone: "Headset"} if gone in chosen else {}
+
+    monkeypatch.setattr(ui_components, "list_outputs", list_outputs)
+    saved = {}
+
+    def drawn(client):
+        """The list as drawn now: what to click, by the text on it."""
+        client._sp, client._t = int, lambda key, **kw: ui_i18n.tr("en", key, **kw)
+        client._row, client._button, client._checkbox = Mock(), Mock(), Mock()
+        client._output_list(None, Mock())
+        _row, text, unfold = client._button.call_args.args
+        return {text: unfold, **{c.args[1]: (c.args[2], c.args[3]) for c in client._checkbox.call_args_list}}
+
+    client = _form_client(saved)
+    list(drawn(client).values())[0]()  # open the list
+    assert drawn(client)["Default output (now: Speakers)"][0] is True
+    drawn(client)["Speakers"][1](True)
+    assert "echo_outputs" not in _save(client)  # it concerns only this PC, not the brain
+    assert saved["echo_outputs"].split(",") == client.echo_outputs.split(",") == ["default", first]
+
+    saved["echo_outputs"] += "," + gone
+    client = _form_client(saved)
+    list(drawn(client).values())[0]()
+    assert asked[-1] == ["default", first, gone]
+    assert drawn(client)["Headset (not connected)"][0] is True
+    boxes = drawn(client)  # several clicks before the list is drawn again
+    for text in ("Default output (now: Speakers)", "Speakers", "Headset (not connected)"):
+        boxes[text][1](False)
+    _save(client)
+    assert saved["echo_outputs"] == client.echo_outputs == ""  # none, which is not the default
+    assert _form_client(saved)._form["echo_outputs"].get() == ""
+
+
 def test_ai_profiles_keep_their_own_server_key_model_and_effort():
     claude, groq = "https://api.anthropic.com:443", "https://api.groq.com:443"
     saved = {"url": "https://api.anthropic.com/v1", "model": "opus", "dialect": "openai", "effort": "high", "token": "sk-1",
@@ -916,7 +957,8 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client._settings_win = win = MagicMock(pages={}, nav_painters=dict.fromkeys(("api", "general", "shortcuts")))
     client._form = {k: MagicMock(get=MagicMock(return_value="")) for k in (
         "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
-        "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen")}
+        "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen",
+        "echo_outputs")}
     client._modes = [{"id": "m", "mode_name": "one"}]
     client._profiles, client._open, client._show_open, client._open_mode = [{"id": "a"}, {"id": "b"}], "a", "", ""
     client._clean_ascii_fn = str

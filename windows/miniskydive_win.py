@@ -50,6 +50,7 @@ from skydive_agent.types import ScreenFrame
 
 if __package__:
     from . import ui_ink, ui_text
+    from .echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
     from .ui_i18n import agent_window_texts, resolve_language, tr
@@ -60,6 +61,7 @@ else:
         sys.path.insert(0, _WIN_DIR)
     import ui_ink
     import ui_text
+    from echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
     from ui_i18n import agent_window_texts, resolve_language, tr
@@ -421,6 +423,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
         self.route_min_actions = saved_init.get("route_min_actions", 3)
         self.route_max_mb = saved_init.get("route_max_mb", 10)
+        self.echo_outputs = str(saved_init.get("echo_outputs", DEFAULT_OUTPUT))  # comma-separated ids
         self.tasks_history: list[dict[str, Any]] = []
         self._reply_expiry: float = 0.0
         self.session_id: str = ""
@@ -1609,18 +1612,25 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
                             opened_rate: int | None = None
                             last_exc: Exception | None = None
-                            for rate_try in candidate_rates:
+                            # First without what this PC plays: a video that says the wake word must not wake it
+                            for echo_free, rate_try in [(True, ECHO_FREE_RATE), *((False, rate) for rate in candidate_rates)]:
                                 if not self.live_on or self.stop_flag.is_set():
                                     break
                                 try:
                                     blk = max(256, int(round(rate_try * 0.04)))
-                                    with sd.RawInputStream(samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb):
+                                    mic = EchoCancelledMic(cb, lambda: self.echo_outputs.split(",")) if echo_free else sd.RawInputStream(
+                                        samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb,
+                                    )
+                                    with mic:
                                         opened_rate = rate_try
                                         warned_unavailable = False
                                         while self.live_on and not self.stop_flag.is_set():
                                             try:
                                                 pcm = await asyncio.wait_for(audio_q.get(), timeout=0.12)
                                             except TimeoutError:
+                                                if echo_free and mic.error is not None:
+                                                    opened_rate = None
+                                                    raise mic.error
                                                 continue
                                             if not self.live_on:
                                                 break
@@ -1634,6 +1644,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     raise
                                 except Exception as exc:
                                     last_exc = exc
+                                    # shortcut: the plain microphone then stays until listening is switched off and on
+                                    if echo_free and opened_rate is None and not warned_unavailable:
+                                        print(f"[WIN-AUDIO] No echo cancellation, so sound from the speakers counts as speech: {exc}", flush=True)
                             if opened_rate is None and self.live_on and not self.stop_flag.is_set():
                                 if not warned_unavailable:
                                     warned_unavailable = True
