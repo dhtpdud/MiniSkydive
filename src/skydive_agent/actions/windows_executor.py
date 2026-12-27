@@ -1088,33 +1088,6 @@ def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
     return None
 
 
-def _windows_shortcuts() -> Iterator[Path]:
-    """The `.lnk` files of the Start Menu and the desktop."""
-    for root in (
-        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
-    ):
-        if root.is_dir():
-            with suppress(OSError):
-                yield from root.rglob("*.lnk")
-
-
-def _find_windows_shortcut(name: str) -> str | None:
-    """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
-    target_low = name.strip().lower()
-    if not target_low:
-        return None
-    best_partial: str | None = None
-    for lnk in _windows_shortcuts():
-        stem = lnk.stem.lower()
-        if stem == target_low:
-            return str(lnk)
-        if best_partial is None and target_low in stem:
-            best_partial = str(lnk)
-    return best_partial
-
-
 # Programs that show the windows of others: started on their own they open nothing, or something else
 _HOSTS = {"applicationframehost.exe", "java.exe", "javaw.exe", "python.exe", "pythonw.exe", "mshta.exe", "wscript.exe",
           "rundll32.exe", "mmc.exe", "msedgewebview2.exe"}
@@ -1199,6 +1172,33 @@ def quick_open_target(args: dict[str, Any], frame: ScreenFrame | None, coord_spa
         f"no app in the Start menu is called exactly {what!r}. " + (f"There is: {', '.join(like)}. " if like else "")
         + "If its window is open, give a point in it instead: `quick_open \"NAME\" X Y`"
     )
+
+
+def _windows_shortcuts() -> Iterator[Path]:
+    """The `.lnk` files of the Start Menu and the desktop."""
+    for root in (
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+    ):
+        if root.is_dir():
+            with suppress(OSError):
+                yield from root.rglob("*.lnk")
+
+
+def _find_windows_shortcut(name: str) -> str | None:
+    """Search Windows Start Menu `.lnk` entries and common Program Files directories."""
+    target_low = name.strip().lower()
+    if not target_low:
+        return None
+    best_partial: str | None = None
+    for lnk in _windows_shortcuts():
+        stem = lnk.stem.lower()
+        if stem == target_low:
+            return str(lnk)
+        if best_partial is None and target_low in stem:
+            best_partial = str(lnk)
+    return best_partial
 
 
 def open_in_new_window(url: str) -> bool:
