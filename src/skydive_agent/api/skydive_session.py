@@ -1041,17 +1041,44 @@ class SkydiveAppSession:
             self._enroll = None
         await self.emit("voice.enroll.state", status=status, enrolled=self.speaker.enrolled)
 
-    async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
+    async def _ask_client(self, key: str, kind: str, *, timeout: float, **data: Any) -> dict[str, Any] | None:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
-        self._pending[cmd_id] = fut
+        self._pending[key] = fut
         try:
-            await self.emit("computer.commands", cmds=[item], frame_seq=item.get("frame_seq"))
+            await self.emit(kind, **data)
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
             return None
         finally:
-            self._pending.pop(cmd_id, None)
+            self._pending.pop(key, None)
+
+    async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
+        return await self._ask_client(cmd_id, "computer.commands", timeout=timeout, cmds=[item], frame_seq=item.get("frame_seq"))
+
+    async def app_command(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """One command of `skydive-agent app` for the running app: what the user could do in its window."""
+        as_event = {
+            "send": ("input.text.append", {"text": args.get("text")}),
+            "stop": ("computer.input.nack", {"scope": "user"}),
+            "listen": ("live.start" if args.get("on") else "live.stop", {}),
+        }
+        if name in as_event:
+            kind, data = as_event[name]
+            await self.handle_json(json.dumps({"type": kind, "data": data}))
+        elif name != "status":
+            if "app_control" not in self.client_capabilities:
+                return {"ok": False, "error": "This MiniSkydive app cannot do that yet. Only the Windows app can."}
+            key = "app_" + uuid.uuid4().hex
+            # A local model may first have to load from disk.
+            timeout = 300.0 if name == "probe" else 20.0
+            answer = await self._ask_client(key, "app.command", timeout=timeout, request_id=key, name=name, args=args)
+            return answer or {"ok": False, "error": "The MiniSkydive app did not answer."}
+        task = self._tasks.get(self._active_task_id or "") or {}
+        return {
+            "ok": True, "listening": self.live_on, "awake": self._awake, "status": self.status_label,
+            "task": task.get("title") if task.get("state") == "active" else None,
+        }
 
     def _resolve(self, key: str, value: Any) -> None:
         fut = self._pending.get(key)
@@ -1600,7 +1627,6 @@ class SkydiveAppSession:
             self.runtime.cfg.agent.dry_run = self.mode == "dry-run"
             if self.mode == "dry-run":
                 self.runtime.cfg.agent.allow_slow_bash = False
-            self.runtime.sync_target_prompt()  # helper agents only while it may act
             if displays and isinstance(displays[0], dict) and isinstance(displays[0].get("id"), int):
                 self.display_id = displays[0]["id"]
             target = d.get("target_app")
@@ -1608,6 +1634,8 @@ class SkydiveAppSession:
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.runtime.app_control = "app_control" in self.client_capabilities
+            self.runtime.sync_target_prompt()  # helper agents only while it may act
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:
@@ -1728,6 +1756,10 @@ class SkydiveAppSession:
             for r in d.get("results") or []:
                 if isinstance(r, dict) and isinstance(r.get("cmd_id"), str):
                     self._resolve(r["cmd_id"], r)
+            return
+
+        if etype == "app.result":
+            self._resolve(str(d.pop("request_id", "")), d)
             return
 
         if etype == "confirm.reply":

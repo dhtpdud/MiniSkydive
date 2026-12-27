@@ -1,0 +1,246 @@
+"""`skydive-agent app`: the running app from the command line."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import queue
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from skydive_agent import app_cli, cli
+from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.api.server import create_app
+from skydive_agent.config import AppConfig
+from starlette.testclient import TestClient
+from tests.test_api_and_session import StubDualModeLLM
+from tests.test_windows_ui_redesign import CLAUDE, GROQ, _backup_client, _two_profiles
+
+
+@pytest.fixture
+def app(monkeypatch, tmp_path, capsys):
+    """Runs a command line against a Windows app that holds two profiles, without a window or a brain."""
+    saved = _two_profiles()
+    client = _backup_client(monkeypatch, tmp_path / "unused", saved)
+    client._settings_win = client._active_drawer = client._form = None
+    client._redraw_rich_bar = Mock()
+    client._post_config.side_effect = lambda payload, target=None, callback=None: callback and client.ui_queue.put(
+        ("ui_callback", lambda: callback(True)))
+    client.ui_queue = queue.Queue()
+
+    def ask(_port, command, **args):
+        answers = []
+        client._app_command(command, json.loads(json.dumps(args)), answers.append)
+        while not answers:
+            client.ui_queue.get(timeout=5)[1]()
+        assert len(answers) == 1
+        result = json.loads(json.dumps(answers[0]))
+        return result if result.pop("ok") else app_cli._fail(result["error"])
+
+    monkeypatch.setattr(app_cli, "_ask", ask)
+
+    def run(*line):
+        cli.main(["app", *line])
+        text = capsys.readouterr().out
+        assert "sk-" not in text  # no key ever leaves the app
+        return json.loads(text)
+
+    run.saved, run.client = saved, client
+    return run
+
+
+def test_a_profile_is_made_changed_and_used_by_an_agent(app):
+    assert [(p["name"], p["has_key"]) for p in app("profile", "list")] == [("오푸스", True), ("빠름", True)]
+    made = app("profile", "add", "소넷", "--provider", "anthropic", "--model", "sonnet", "--effort", "high")
+    # The key of the same server is used for it, without ever being shown
+    assert made == {"name": "소넷", "url": "https://api.anthropic.com/v1", "model": "sonnet", "dialect": "openai", "effort": "high",
+                    "web_search": False, "instructions": "", "has_key": True}
+    assert app("agent", "add", "조사", "--acting", "소넷", "--use-for", "찾아보기")["method"] == "solo"
+    assert app("agent", "use", "조사")["in_use"] is True
+    payload = app.client._post_config.call_args.args[0]
+    assert (payload["agent_mode"], payload["model"], payload["token"]) == ("deep", "sonnet", "sk-claude")
+    agent = app("agent", "set", "조사", "--planner", "오푸스", "--name", "연구")
+    assert (agent["name"], agent["method"], agent["acting"], agent["planner"]) == ("연구", "duo", "소넷", "오푸스")
+    assert app("agent", "set", "연구", "--method", "solo")["planner"] == ""
+    assert [m["mode_name"] for m in app.saved["modes"]] == ["Normal", "Deep", "연구"]
+    assert app.saved["common_instructions"] == "" and app.saved["modes"][0]["common_instructions"] == "먼저 물어봐."
+
+
+def test_a_profile_moved_to_another_server_does_not_take_its_key_along(app):
+    assert app("profile", "set", "오푸스", "--url", "https://elsewhere.example/v1")["has_key"] is False
+    payload = app.client._post_config.call_args.args[0]
+    assert payload["url"] == "https://elsewhere.example/v1" and payload["token"] == ""
+
+
+def test_a_key_is_read_from_standard_input_and_only_stored(app, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("sk-new\n"))
+    assert app("profile", "add", "라우터", "--provider", "OpenRouter", "--model", "m", "--key")["has_key"] is True
+    assert "sk-new" in app.saved["api_keys"].values() and "sk-new" not in json.dumps(app.saved["profiles"])
+    ident = app.saved["profiles"][-1]["id"]
+    assert app("profile", "delete", "라우터") == {"deleted": "라우터"}
+    assert not any(k.startswith(ident) or "openrouter" in k for k in app.saved["api_keys"])
+    assert "sk-groq" in app.saved["api_keys"].values()
+
+
+def test_settings_are_shown_and_changed_by_name(app):
+    before = app("settings")
+    assert before["wake_enabled"] is True and before["theme"] == "auto" and "fast_profile" not in before
+    assert app("settings", "set", "theme", "dark") == {"theme": "dark"} and app.saved["theme"] == app.client.theme_pref == "dark"
+    assert app("settings", "set", "wake_enabled", "off") == {"wake_enabled": False} and not app.saved["voice"]["wake_enabled"]
+    assert app("settings", "set", "keep_requests", "on") == {"keep_requests": True}
+    assert app("settings", "set", "route_max_mb", "5") == {"route_max_mb": 5}
+    assert app("settings", "set", "wake_words", "자비스, 헤이") == {"wake_words": "자비스, 헤이"}
+    changed = {"theme": "dark", "wake_enabled": False, "keep_requests": True, "route_max_mb": 5, "wake_words": "자비스, 헤이"}
+    assert app("settings") == {**before, **changed}
+    assert app.saved["profiles"] == _two_profiles()["profiles"]
+
+
+@pytest.mark.parametrize(("line", "error"), [
+    ("settings set nothing 1", "no setting 'nothing'. There is: "), ("settings set fast_profile aa", "no setting"),
+    ("settings set theme pink", "auto, light, dark, glass"), ("settings set wake_enabled maybe", "on or off"),
+    ("settings set route_max_mb 99", "1 to 20"), ("settings set wake_idle soon", "wake_idle"),
+    ("settings set capture_max_edge 5", "640"), ("profile set nobody --model x", "There is: 오푸스, 빠름"),
+    ("profile add 빠름 --url http://x", "taken"), ("profile add new", "--provider or --url"),
+    ("profile add new --provider claude", "not one of"), ("profile delete 빠름", "used by: Normal"),
+    ("profile set 빠름 --model=", "Choose a model"), ("agent delete Normal", "in use"),
+    ("agent set Normal --method solo --planner 오푸스", "no planner"), ("agent add x --acting nobody", "There is: "),
+])
+def test_what_does_not_fit_changes_nothing(app, line, error):
+    before = json.dumps(app.saved, sort_keys=True)
+    with pytest.raises(SystemExit) as refused:
+        app(*line.split())
+    assert error in str(refused.value)
+    changed = {k: v for k, v in app.saved.items() if json.loads(before).get(k) != v}
+    assert not changed.keys() & {"profiles", "modes", "api_keys", "voice", "url", "token"}
+    assert app("profile", "list")  # and the next command is served
+
+
+def test_open_settings_and_changes_made_meanwhile_are_never_overwritten(app, monkeypatch):
+    app.client._active_drawer = "api"  # the user may be typing there
+    with pytest.raises(SystemExit, match="open in the app"):
+        app("settings", "set", "theme", "dark")
+    app.client._active_drawer = None
+
+    # Opened, and just being saved, while a command was getting ready: it answers, and does not block the next one
+    answers = []
+    app.client._app_command("settings.put", {}, answers.append)
+    app.client._active_drawer, app.client._saving = "api", True
+    app.client.ui_queue.get(timeout=5)[1]()
+    while not answers:
+        app.client.ui_queue.get(timeout=5)[1]()
+    assert "meanwhile" in answers[0]["error"] and app.client._form is not None
+    app.client._active_drawer, app.client._saving = None, False
+    assert app("settings")["theme"] == "auto"
+
+    edit = app_cli._set_setting
+    monkeypatch.setattr(app_cli, "_set_setting", lambda *a: (edit(*a), app.saved.update(asr_model="other")))
+    with pytest.raises(SystemExit, match="in the meantime"):
+        app("settings", "set", "theme", "dark")
+    assert "theme" not in app.saved
+
+
+@pytest.mark.parametrize("older", [{}, {"url": CLAUDE, "model": "opus", "dialect": "openai", "token": "sk-claude"}])
+def test_it_works_before_anything_was_saved_and_with_what_an_older_version_saved(app, older):
+    app.saved.clear(), app.saved.update(older)
+    assert app("settings", "set", "theme", "dark") == {"theme": "dark"}
+    assert app("profile", "add", "둘", "--provider", "anthropic")["has_key"] is bool(older)
+    assert len(app("profile", "list")) == 2 and len({p["id"] for p in app.saved["profiles"]}) == 2
+
+
+def test_long_instructions_are_marked_as_cut_unless_asked_for(app):
+    app("agent", "set", "Normal", "--instructions", "가" * 500)
+    assert "cut: 500" in app("agent", "list")[0]["instructions"]
+    assert app("agent", "list", "Normal")[0]["instructions"] == "가" * 500
+
+
+def test_a_connection_test_goes_out_with_the_saved_key(app):
+    asked = app.client._ask_brain = Mock(return_value={"ok": True, "models": ["a"]})
+    assert app("profile", "models", "빠름") == {"models": ["a"]}
+    kind, draft = asked.call_args.args
+    assert kind == "models" and (draft["url"], draft["token"]) == (GROQ, "sk-groq") != (CLAUDE, "sk-claude")
+
+
+def _brain(tmp_path):
+    cfg = AppConfig()
+    cfg.context.runs_dir, cfg.vad.backend, cfg.asr.mode, cfg.server.port = str(tmp_path), "energy", "mock", 8123
+    return SkyDiveRuntime(cfg, llm=StubDualModeLLM())
+
+
+def test_the_brain_passes_commands_to_the_app_and_never_to_the_console_page(tmp_path):
+    with TestClient(create_app(runtime=_brain(tmp_path)), client=("127.0.0.1", 5)) as http:
+        post = lambda command, **args: http.post("/v1/app", json={"command": command, "args": args})  # noqa: E731
+        assert post("status").status_code == 409
+
+        def connect(ws, *capabilities):
+            ws.send_json({"type": "session.create", "data": {"mode": "dry-run", "capabilities": list(capabilities)}})
+            while ws.receive_json()["type"] != "computer.label.updated":
+                pass
+
+        with http.websocket_connect("/v1/session") as app, http.websocket_connect("/v1/session") as console:
+            connect(app, "app_control")
+            connect(console)
+            can = [s.runtime.app_control for s in http.app.state.sessions._app_sessions.values()]
+            assert can == [True, False]
+            assert http.post("/v1/app", json={"command": "status"}, headers={"Origin": "https://evil.example"}).status_code == 403
+            assert post("listen", on=False).json()["listening"] is False
+            assert app.receive_json()["type"] == "live.state"
+            assert post("listen", on=True).json()["listening"] is True
+
+            answers = []
+            asking = threading.Thread(target=lambda: answers.append(post("settings.get", a=1)))
+            asking.start()
+            while (event := app.receive_json())["type"] != "app.command":
+                pass
+            assert (event["data"]["name"], event["data"]["args"]) == ("settings.get", {"a": 1})
+            app.send_json({"type": "app.result", "data": {"request_id": event["data"]["request_id"], "ok": True, "document": {}}})
+            asking.join(5)
+            assert answers[0].json() == {"ok": True, "document": {}}
+
+            assert post("send", text="메모장 열어줘").json()["ok"]
+            while (event := app.receive_json())["type"] != "task.updated":
+                pass
+            assert event["data"]["title"] == "메모장 열어줘"
+            post("stop")
+            while event["type"] != "task.updated" or event["data"]["state"] == "active":
+                event = app.receive_json()
+            assert post("status").json()["task"] is None
+
+    with TestClient(create_app(runtime=_brain(tmp_path)), client=("192.168.0.9", 5)) as lan:
+        assert lan.post("/v1/app", json={"command": "quit"}).status_code == 403
+
+
+def test_only_the_ai_of_an_app_that_can_do_it_knows_the_command(tmp_path):
+    rt = _brain(tmp_path)
+    plain = rt.memory.system_prompt
+    assert "skydive-agent app" not in plain and "__APP" not in plain
+    rt.app_control = True
+    rt.sync_target_prompt()
+    told = rt.memory.system_prompt
+    assert "run_bash skydive-agent app" in told and 'escalate "change MiniSkydive' in told and "__APP" not in told
+    rt.cfg.agent.allow_slow_bash = False
+    rt.sync_target_prompt()
+    assert rt.memory.system_prompt == plain
+
+    from skydive_agent.agent.prompts import modes_prompt
+    from skydive_agent.config import ModeProfile
+
+    rt.cfg.agent.modes = [ModeProfile("Normal", "normal", "aa")]
+    modes = modes_prompt(rt.cfg.agent)
+    assert "only the user can do" in build_system_prompt("windows", agents=2, modes=modes)
+    assert "only the user can do" not in build_system_prompt("windows", agents=2, modes=modes, app_control=True)
+
+    show = "echo %SKYDIVE_DS_PORT% %PATH%" if sys.platform == "win32" else "echo $SKYDIVE_DS_PORT $PATH"
+    out = asyncio.run(rt._run_bash(show)).stdout
+    assert out.startswith("8123 ") and out.strip().endswith(str(Path(sys.executable).parent))
+
+
+def test_without_a_running_app_it_says_so(monkeypatch):
+    with pytest.raises(SystemExit, match="not running"):
+        cli.main(["app", "--port", "1", "status"])

@@ -81,3 +81,27 @@ windows\start_windows.bat
 - 那里的浏览器是独立的，没有登录您的帐户。
 - 关闭该屏幕会关闭其中的所有程序，未保存的内容将丢失。MiniSkydive 退出时它也会关闭。
 - 如果正确的密码被拒绝，可能是这台电脑只记得旧密码。请在终端中运行一次 `runas /user:"MicrosoftAccount\您的邮箱" winver`，然后重试。
+
+## 用命令行控制应用
+
+MiniSkydive 运行时，可以在安装目录的终端或脚本中用 `skydive-agent app` 控制它：
+
+```powershell
+.venv\Scripts\skydive-agent.exe app status
+.venv\Scripts\skydive-agent.exe app listen off
+.venv\Scripts\skydive-agent.exe app send "Open Notepad"
+.venv\Scripts\skydive-agent.exe app stop
+.venv\Scripts\skydive-agent.exe app settings
+.venv\Scripts\skydive-agent.exe app settings set theme dark
+.venv\Scripts\skydive-agent.exe app profile add "Claude" --provider "Anthropic Claude" --model claude-opus-5-6 --key
+.venv\Scripts\skydive-agent.exe app profile test "Claude"
+.venv\Scripts\skydive-agent.exe app agent add "Research" --acting "Claude" --use-for "Looking things up"
+.venv\Scripts\skydive-agent.exe app agent use "Research"
+.venv\Scripts\skydive-agent.exe app open settings
+```
+
+`profile` 和 `agent` 还支持 `list`、`set` 和 `delete`，`--help` 会说明每个命令。结果都是 JSON；被拒绝时退出码为 1。更改的检查和保存方式与设置窗口相同；设置窗口或 API 抽屉打开时会拒绝更改。
+
+**也可以直接让 AI 来做**：“新建一个 OpenRouter 配置”“换成深色主题”“以后用 Research 智能体”。它使用同样的命令，并且只在你要求时才使用。AI 看不到 API 密钥：新配置会使用你为同一服务器保存的密钥，否则 AI 会打开设置让你自己输入。`--key` 会在终端中询问密钥且不显示。实时模型不能运行命令，因此做不到这一点。
+
+这些命令只在本机发送到 `POST /v1/app`。与其他本地 API 一样，它没有登录，因此本机上运行的任何程序都可以使用。macOS 和 Linux 应用只支持 `status`、`listen`、`send` 和 `stop`。

@@ -1,4 +1,4 @@
-"""CLI entrypoint for skydive-agent (`serve` | `asr-serve` | `mic` | `smoke`)."""
+"""CLI entrypoint for skydive-agent (`serve` | `asr-serve` | `mic` | `smoke` | `app`)."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import json
 import os
 import sys
 
+from . import app_cli
 from .config import load_config
 
 
@@ -76,7 +77,13 @@ def main(argv: list[str] | None = None) -> None:
     sm.add_argument("--text", default="Click the Search Box and type hello world")
     sm.add_argument("--max-steps", type=int, default=2)
 
+    app_cli.add_parser(sub)
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "app":
+        app_cli.run(args)
+        return
 
     if args.cmd == "serve":
         from pathlib import Path

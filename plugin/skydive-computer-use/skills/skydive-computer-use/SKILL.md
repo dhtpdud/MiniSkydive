@@ -28,6 +28,10 @@ Use the `skydive-computer-use` MCP server to see and operate **macOS**, **Window
 5. **Stream drawings together**: When sketching on an active canvas/whiteboard, you may send multiple `circle`, `ellipse`, and `stroke` lines in a single `computer_action` call for smooth rendering.
 6. **Confirm destructive actions**: Before deleting files, sending external messages/emails, submitting payments, or executing irreversible clicks, ask the user for explicit confirmation.
 
+## MiniSkydive's Own Settings
+
+If the user asks to change the MiniSkydive app itself (settings, model profiles, agents, listening), do not click through its window. Run `skydive-agent app --help` in a shell (Windows: `.venv\Scripts\skydive-agent.exe` in its install folder), e.g. `skydive-agent app profile list`. It never shows API keys: have the user type a new one into the window that `skydive-agent app open settings` opens.
+
 ## Platform Permissions
 
 - **macOS**: Grant **Screen Recording** and **Accessibility** under *System Settings → Privacy & Security*.

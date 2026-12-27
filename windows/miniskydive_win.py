@@ -1492,7 +1492,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", *(["app_control"] if self._rich_ui else [])],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1689,6 +1689,12 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":
                                 self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
+                            elif etype == "app.command":
+                                def reply(result: dict[str, Any], request_id: Any = d.get("request_id")) -> None:
+                                    self._post_net("json", {"type": "app.result", "data": {**result, "request_id": request_id}})
+
+                                self.ui_queue.put(("ui_callback", lambda d=d, reply=reply: self._app_command(
+                                    d.get("name"), d.get("args") or {}, reply)))
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")

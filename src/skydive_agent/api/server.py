@@ -555,6 +555,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         await target.stop_current(reason="api_stop")
         return JSONResponse({"ok": True, "session_id": target.session_id, "status": target.status()})
 
+    async def app_command(req: Request) -> JSONResponse:
+        """`skydive-agent app`: what the user could do in the window of the running app."""
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        body = await req.json()
+        args = body.get("args")
+        # The newest first; the console page is a client as well, but not the app
+        apps = sorted(reversed(sessions._app_sessions.values()), key=lambda s: "app_control" not in s.client_capabilities)
+        if not apps:
+            return JSONResponse({"ok": False, "error": "The MiniSkydive app is not connected."}, status_code=409)
+        result = await apps[0].app_command(str(body.get("command")), args if isinstance(args, dict) else {})
+        return JSONResponse(result, status_code=200 if result.get("ok") else 409)
+
     async def stream_ws(ws: WebSocket) -> None:
         await ws.accept()
         target = sessions.get(_extract_session_id(ws))
@@ -753,6 +766,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/input/text", input_text, methods=["POST"]),
             Route("/v1/input/audio", input_audio, methods=["POST"]),
             Route("/v1/control/stop", control_stop, methods=["POST"]),
+            Route("/v1/app", app_command, methods=["POST"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
             WebSocketRoute("/v1/agent-screen/worker", agent_screen.serve),
