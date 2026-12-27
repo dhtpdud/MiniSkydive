@@ -339,6 +339,17 @@ def test_only_speech_that_follows_closely_continues_a_command(tmp_path):
         await _say(session, "어제 드라마 봤어?")
         assert started[-1] == "어제 드라마 봤어?"
 
+        # ... unless its first part was taken for one that breaks off: then the rest may take its time
+        session._voice_ended_at -= 3.0
+        await _say(session, "내가 내년 4월쯤에")
+        session._voice_began_at, session._voice_ended_at = session._voice_began_at - 20.0, session._voice_ended_at - 4.0
+        session.runtime.awaits_rest = True
+        await _say(session, "여행 코스를 짜줄래?")
+        assert started[-1] == "내가 내년 4월쯤에 여행 코스를 짜줄래?"
+        session._voice_ended_at -= 10.0
+        await _say(session, "메모장 열어줘.")
+        assert started[-1] == "메모장 열어줘."
+
     asyncio.run(run())
 
 

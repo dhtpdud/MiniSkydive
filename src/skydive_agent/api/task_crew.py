@@ -108,6 +108,11 @@ class TaskCrew:
         return bool(self._unheard) or self.manager is not None and self.manager.busy
 
     @property
+    def awaits_rest(self) -> bool:
+        """Whether the task manager waits for the user to finish their sentence."""
+        return self.manager is not None and self.manager.awaits_rest
+
+    @property
     def working(self) -> bool:
         """Whether anybody but the default agent is at work."""
         return self.deciding or any(lead.working for lead in self._leads)
@@ -359,8 +364,7 @@ class TaskCrew:
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         if sure or whole:  # they went on speaking, so it was more than a noise
-            self.session.runtime.history.log_user_input(text, source="task manager")
-            self._news.append(f'- The user said: "{text}"')
+            self.heard(text)
         if self.manager is not None:
             self.manager.hear(text, sure=sure, whole=whole)
             return
@@ -368,12 +372,18 @@ class TaskCrew:
         if self._appointing is None or self._appointing.done():
             self._appointing = asyncio.create_task(self._appoint())
 
+    def heard(self, text: str) -> None:
+        """This was said to MiniSkydive."""
+        self.session.runtime.history.log_user_input(text, source="task manager")
+        self._news.append(f'- The user said: "{text}"')
+
     async def _appoint(self) -> None:
         owner = self.session.runtime
         try:
             mode = await choose_manager(owner)
             self.manager = TaskManager(self, owner, mode)
             print(f"[MANAGER] Appointed ({'as the default agent' if mode is None else 'another agent'})", flush=True)
+            owner.history.log_task_manager(f"Appointed: {mode.name if mode else 'one like the default agent'}")
             for text, sure, whole in self._unheard:
                 self.manager.hear(text, sure=sure, whole=whole)
         except Exception as exc:

@@ -31,11 +31,14 @@ _LOADING_S = 30.0  # Until a program has replaced its splash screen
 _REDRAW_S = 0.3  # Until a moved window is where it belongs in the screenshots
 _HELD_S = 2.0  # So long everybody waits for a window that is about to come up. Then the others go on
 _DOUBT_S = 4.0  # So long a window that may be the user's own waits for one that is surely what was opened
+_LATE_S = 2.0  # So long after a click or a key press, a new window of the same program may come from it (`Ctrl+N` in Word)
 _CLOSING_S = 2.0  # Until a window that closes without a question is gone
 _WORK = 40  # So many characters typed into a window are work that must not be lost, and not just a search
 _TAKEN = "that window belongs to another task that runs at the same time; work in your own, or open one with open_url or open_app"
 _USERS = "that window is the user's and was open before your task; if your task needs it, bring it to the front with open_app"
 _MOVED = "your window was moved or resized after this screenshot, so nothing was done; look at the new one and do it there"
+
+_LEAVES = "this shortcut would leave your window, and other tasks share the screen; go on in your own, open_url and open_app bring you what you need"
 
 _GONE = ("your window is not there any more, so nothing was done; look at the new screenshot, and go on in the window that has "
          "taken its place, or open what you need with open_url or open_app")
@@ -111,8 +114,8 @@ class UsersDesk(Desk):
         return (self._k.GetTickCount() - last[1]) % 2**32 < _TYPING_S * 1000
 
     def user_clicks(self) -> bool:
-        """Whether a mouse button, Alt or the Windows key is down, or has been since the last call: they may go to another window."""
-        return any([self._u.GetAsyncKeyState(key) & 0x8001 for key in (0x01, 0x02, 0x12, 0x5B, 0x5C)])
+        """Whether a mouse button, Ctrl, Alt or the Windows key is down, or has been since the last call: they may go to another window."""
+        return any([self._u.GetAsyncKeyState(key) & 0x8001 for key in (0x01, 0x02, 0x11, 0x12, 0x5B, 0x5C)])
 
     def area(self) -> Rect:
         """The primary display without the taskbar."""
@@ -155,6 +158,7 @@ class UsersRoom(Room):
         self._awaited_by = ActionCommand("noop", {}, "")  # ... and how
         self._launched: tuple[str, float, ActionCommand] = "", -math.inf, ActionCommand("noop", {}, "")  # ... and who did so without waiting for it
         self._clicked = False  # by the user, since something was opened
+        self._acted: dict[str, float] = {}  # when each lead has last clicked or typed something
         self._unplaced: list[int] = []  # new windows that have a place to go to
         self._lock = threading.Lock()  # around `_owner`, for a lead that works without taking turns
         self._ids: dict[int, str] = {}  # what the task manager calls the windows
@@ -266,6 +270,8 @@ class UsersRoom(Room):
                 # Unless somebody else has just opened it from a window of theirs
                 theirs = x.handle == front and agent in self._others(x) and not self._likely(x, self._awaited_by)
                 self._owner[x.handle] = agent if theirs else self._awaited
+            elif agent is None and real and x.handle == front and (doer := self._doer(x, now)):
+                self._owner[x.handle] = doer
             elif any(self._owner.get(h) not in (None, agent) for h in alike):  # nobody takes it until it is clear whose it is
                 self._owner[x.handle] = None
                 self._users.add(x.handle)
@@ -318,8 +324,19 @@ class UsersRoom(Room):
                 return _GONE
             if any(h in self._owner and abs(self._seen.get(h, 0) - self._lost[agent]) > _OPEN_S for h in hit):
                 return _USERS  # and not what has taken the place of its own
+        if cmd.verb in ("press", "hotkey") and self._leaves(cmd):
+            return _LEAVES
         self._users -= hit  # it has no window yet, so this is the one its task is about
         return None
+
+    def _leaves(self, cmd: ActionCommand) -> bool:
+        """Whether these keys open or bring up another window than the one in front."""
+        names = [str(k) for k in cmd.args.get("keys", [])]
+        keys = {win.resolve_windows_vk(k, in_combo=len(names) > 1) for k in names}
+        if keys & {0x5B, 0x5C} or 0x12 in keys and keys & {0x09, 0x1B}:  # Windows, Alt+Tab, Alt+Esc
+            return True
+        front = self.desk.foreground()
+        return {0x11, 0x4E} <= keys and any(x.handle == front and self._is_browser(x) for x in self.desk.windows())  # Ctrl+N
 
     def seen_from(self, agent: str) -> float:
         """Only screenshots after this time show its window where it is now."""
@@ -331,6 +348,12 @@ class UsersRoom(Room):
 
     def _program(self, x: Any) -> str | int:
         return self.desk.program(x.pid) or x.pid
+
+    def _doer(self, x: Any, now: float) -> str | None:
+        """Whose click or key has brought up this new window. None = it is not certain, or it may be the user's doing."""
+        near = {a for a in self._others(x) if now - self._acted.get(a, -math.inf) < _LATE_S}
+        self._clicked |= (clicked := self.desk.user_clicks())
+        return near.pop() if len(near) == 1 and not clicked else None
 
     def _others(self, x: Any) -> set[str]:
         """Who else is at work in the program that this new window belongs to."""
@@ -400,6 +423,8 @@ class UsersRoom(Room):
                     return ActionResult(command=cmd, ok=False, error=refusal)
                 else:
                     done = await do(cmd, frame)
+                    self._acted[agent] = time.monotonic()
+                    self._clicked |= self.desk.user_clicks()  # or this click would pass for one of the user's in `_doer`
                     await asyncio.sleep(0.06)  # for a menu to open
                     await asyncio.to_thread(self._step_back, agent, cmd.verb)
                 if done.ok:
@@ -576,7 +601,8 @@ class UsersRoom(Room):
                 past = self._past.get(x.handle, _Past())
                 one = {"window": self._name(x.handle), "title": title[:80], "app": self.desk.program(x.pid),
                        "lead": self._owner.get(x.handle), "used by": past.agent,
-                       "place": "minimized" if x.minimized else self._percent(x.rect), "you may close it": x.handle in self._opened}
+                       "place": "minimized" if x.minimized else self._percent(x.rect),
+                       "where": "nowhere to be seen" if x.minimized else _where(self._percent(x.rect)), "you may close it": x.handle in self._opened}
                 if x.handle in covered:
                     one["covered by"] = self._name(covered[x.handle])
                 if past.pages:
@@ -600,7 +626,7 @@ class UsersRoom(Room):
                 self._past[handle] = _Past(pages=[what[:100]])
             return self._name(handle)
 
-    async def place(self, name: str, percent: list[float]) -> list[int]:
+    async def place(self, name: str, percent: list[float]) -> str:
         """`percent`: left, top, width and height, of the screen without the taskbar. Returns what it has become."""
         x, y, wide, high = (min(100.0, max(0.0, float(v))) for v in percent)
         if wide < 5 or high < 5:
@@ -617,7 +643,7 @@ class UsersRoom(Room):
             if (owner := self._owner.get(handle)) is not None and now != before:
                 self._moved[owner] = time.time()
             await asyncio.sleep(_REDRAW_S)
-            return self._percent(now)
+            return f"{self._percent(now)}, {_where(self._percent(now))}"
 
     async def close(self, name: str, *, sure: bool = False) -> None:
         """`sure`: also if work would be lost."""
@@ -671,6 +697,20 @@ class UsersRoom(Room):
             self._keep_until = 0.0
         with self._lock:
             self._leave(lambda a: a == agent)
+
+
+def _where(place: list[int]) -> str:
+    """In words, as the user would say it: a model that has to work it out from the numbers gets it wrong at times."""
+    def side(start: int, size: int, first: str, last: str) -> str:
+        middle = start + size / 2
+        return "" if size >= 75 else first if middle < 40 else last if middle > 60 else "middle"
+
+    across, down = side(place[0], place[2], "left", "right"), side(place[1], place[3], "upper", "lower")
+    if not across and not down:
+        return "all over the screen"
+    if across == down:
+        return "in the middle"
+    return "at the " + " ".join(filter(None, (down.replace("middle", ""), across or "part"))).strip()
 
 
 def _page(cmd: ActionCommand) -> str:

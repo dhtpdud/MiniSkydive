@@ -231,6 +231,7 @@ class SkyDiveRuntime:
         # Said during the user's task and not read by it yet; None = no such task is running
         self._heard_speech: list[str] | None = None
         self._added: list[str] = []  # by the user to the running task, and not read by it yet
+        self.awaits_rest = False  # its model takes the request for the beginning of a sentence, and has done nothing but `wait`
 
     @property
     def session_id(self) -> str:
@@ -1639,6 +1640,8 @@ class SkyDiveRuntime:
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
                         self._early_on_screen = self._early_on_screen or early_partial
+                        if not early_partial:  # also kept if the rest of the sentence ends this run
+                            self.awaits_rest = cmd.verb == "wait" and (self.awaits_rest or step == 1 and not step_results)
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])

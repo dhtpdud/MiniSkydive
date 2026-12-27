@@ -67,6 +67,8 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
 _CONTINUE_S = 2.0
 # ... but no sentence takes longer than this: what still follows then is talk going on around the task
 _SENTENCE_S = 12.0
+# ... unless whoever hears it waits for the rest of it: then a longer pause and more of them are possible
+_BROKEN_CONTINUE_S, _BROKEN_SENTENCE_S = 6.0, 40.0
 # ... except a calculation: "더하기 3" after a long look at the next figure can mean nothing else
 _CALCULATION_S = 30.0
 # After the wake word on its own, the command is awaited this long
@@ -775,6 +777,7 @@ class SkydiveAppSession:
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
         self._called_now: bool = False  # the utterance being spoken calls us so far; only its final text wakes us
         self._speech_started_at: float = 0.0
+        self._rest_awaited = False  # when this speech began
         self._calculator = CalculatorDictation(self)
         self._enroll: asyncio.Queue[bytes] | None = None  # set while the user is enrolling their voice
         self._enroll_task: asyncio.Task[Any] | None = None
@@ -1371,7 +1374,8 @@ class SkydiveAppSession:
         ):
             return text
         silence = started_at - self._voice_ended_at
-        if (silence > _CONTINUE_S or started_at - self._voice_began_at > _SENTENCE_S) and not (
+        pause, longest = (_BROKEN_CONTINUE_S, _BROKEN_SENTENCE_S) if self._rest_awaited else (_CONTINUE_S, _SENTENCE_S)
+        if (silence > pause or started_at - self._voice_began_at > longest) and not (
             silence <= _CALCULATION_S and self._calculator.goes_on(self._voice_goal, text)
         ):
             return text
@@ -1781,6 +1785,7 @@ class SkydiveAppSession:
                         continue
                     if ev.kind == "speech_start":
                         self._speech_started_at = time.monotonic()
+                        self._rest_awaited = self.runtime.awaits_rest or self.crew.awaits_rest
                         self._utterance_gen += 1
                         self._last_partial_text = ""
                         self._early_acted_count = 0
