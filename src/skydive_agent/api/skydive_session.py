@@ -41,11 +41,11 @@ from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_restin
 from ..actions.rhythm import MAX_PLAY_S
 from ..agent.manager import TaskManager
 from ..agent.prompts import TASKS_PROMPT
-from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OPENING_S, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
-from ..agent_screen.shared import open_page
+from ..agent_screen.shared import Alone, UsersDesk, open_page
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -385,6 +385,7 @@ class _SkydiveWireExecutor:
         self._lead = lead
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
+        self._alone: Alone | None = None  # since something was opened on Windows
 
     @property
     def _runtime(self) -> SkyDiveRuntime:
@@ -426,6 +427,10 @@ class _SkydiveWireExecutor:
     async def _open(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if self._session.crew.shares():
             return await open_page(cmd, self._local_executor().execute, in_front=self._session.crew.room.in_own_browser)
+        if self._session._resolved_target() == "windows" and sys.platform == "win32":
+            if self._alone is None:
+                self._alone = Alone(self._session.crew.room.desk if self._session.crew.room else UsersDesk())
+            return await self._alone.open(cmd, self._local_executor().execute)
         return await self._local_executor().execute(cmd, frame)
 
     async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -463,6 +468,14 @@ class _SkydiveWireExecutor:
 
         if verb not in ("wait", "done"):
             self._session._calculator.typed = ""  # this may change what the calculator holds
+            if self._alone is not None:
+                if verb in ("type", "press", "hotkey", "rhythm") and not self._session.crew.shares():
+                    try:
+                        await self._alone.before_typing(self._runtime.goal_at - _OPENING_S)  # it may have been opened mid-speech
+                    except RuntimeError as exc:
+                        return ActionResult(command=cmd, ok=False, error=f"nothing was typed: {exc}")
+                if verb != "type":  # it may go to another window
+                    self._alone.leave()
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)

@@ -23,6 +23,22 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "real_browser: starts a real Chrome or Edge, out of sight")
 
 
+class _Straight:
+    """In place of `Alone`: a test must not look for what it has opened among the developer's windows, nor bring one up."""
+
+    def __init__(self, desk):
+        pass
+
+    async def open(self, cmd, do):
+        return await do(cmd, None)
+
+    async def before_typing(self, since):
+        pass
+
+    def leave(self):
+        pass
+
+
 @pytest.fixture(autouse=True)
 def nothing_real(request, monkeypatch):
     """Only the tests that say so start a browser. None ever turns on the AI's own screen: that asks for administrator approval."""
@@ -30,6 +46,8 @@ def nothing_real(request, monkeypatch):
         raise AssertionError("a test must not turn on the AI's own screen")
 
     monkeypatch.setattr(AgentScreen, "start", no_screen)
+    monkeypatch.setattr("skydive_agent.api.skydive_session.Alone", _Straight)
+    monkeypatch.setattr("skydive_agent.api.skydive_session.UsersDesk", lambda: None)
     if "real_browser" not in request.keywords:
         def none():
             raise browser.BrowserError("a test must not start a browser")

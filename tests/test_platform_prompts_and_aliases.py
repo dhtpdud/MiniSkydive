@@ -269,6 +269,7 @@ def test_instant_app_tables_are_per_target_and_keep_scanning_past_unavailable_ap
 
 @pytest.mark.parametrize(("text", "opens"), [
     ("계산기 열고", "Calculator"), ("계산기 열고1터 한.", "Calculator"), ("음, 계산기를 좀 열어 줘", "Calculator"),
+    ("계상기 열고.", "Calculator"),  # what the local speech recognition makes of it at times
     ("그럼 메모장 하나 띄워줘", "Notepad"), ("인터넷 열고 그것 좀", "Google Chrome"), ("크롬 브라우저 켜 줘", "Google Chrome"),
     ("파일 탐색기 실행해 줘", "Explorer"), ("설정 창 열어 줘", "Settings"), ("유튜브 열어줘", "https://www.youtube.com"),
     # A name without the verb, or another thing than the app of that name
@@ -284,7 +285,7 @@ def test_korean_opens_the_app_named_right_before_the_verb(text, opens) -> None:
 
 
 def test_korean_app_names_are_the_same_apps() -> None:
-    for name, app in (("계산기", "calculator"), ("크롬", "google chrome"), ("메모장", "notepad"), ("탐색기", "explorer"), ("설정", "settings")):
+    for name, app in (("계산기", "calculator"), ("계상기", "calculator"), ("크롬", "google chrome"), ("메모장", "notepad"), ("탐색기", "explorer"), ("설정", "settings")):
         assert known_app(name, target="windows") == known_app(app, target="windows") == app
         assert WINDOWS_APP_ALIASES[name] == WINDOWS_APP_ALIASES[app]  # the model may use either name
     assert known_app(" KakaoTalk ", target="windows") == "kakaotalk"

@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 from PIL import Image
 
 from ..actions import windows_executor as win
+from ..actions.parser import known_app
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .worker import _BROWSERS, _OPEN_S, Desk, Room
 
@@ -31,6 +32,7 @@ _LOADING_S = 30.0  # Until a program has replaced its splash screen
 _REDRAW_S = 0.3  # Until a moved window is where it belongs in the screenshots
 _HELD_S = 2.0  # So long everybody waits for a window that is about to come up. Then the others go on
 _DOUBT_S = 4.0  # So long a window that may be the user's own waits for one that is surely what was opened
+_AGAIN_S = 1.5  # So long an app that is open already may take to show another window, before the one it has is brought up
 _NEW_S = 1.5  # Until `Ctrl+N` has brought up a new document. The others wait, or it would be nobody's
 _CLOSING_S = 2.0  # Until a window that closes without a question is gone
 _WORK = 40  # So many characters typed into a browser are work that must not be lost, and not just a search. In any other app all are
@@ -144,6 +146,83 @@ class UsersDesk(Desk):
 
     def close(self, handle: int) -> None:
         self._u.PostMessageW(handle, 0x0010, 0, 0)  # WM_CLOSE, so that an app can still ask about unsaved work
+
+
+class Alone:
+    """What a task that has the screen to itself has opened last, kept in front of the other windows.
+
+    Windows leaves it behind the window the user is in, since MiniSkydive opens it from the background, and that window
+    would get the keys. `UsersRoom` sees to it once several tasks run."""
+
+    def __init__(self, desk: Any) -> None:
+        self.desk = desk
+        self._coming: asyncio.Future[ActionResult] | None = None
+        self._window = 0  # 0 = the task has gone elsewhere since, or it is not known
+        self._before: set[int] = set()  # the windows that were there already
+        self._at = 0.0
+
+    async def open(self, cmd: ActionCommand, do: Do) -> ActionResult:
+        await self._arrived()  # or that would pass for what is opened now
+        self._at = time.monotonic()
+        self._coming = asyncio.ensure_future(self._open(cmd, do))
+        return await asyncio.shield(self._coming)  # a step that is stopped midway has opened it all the same
+
+    def leave(self) -> None:
+        self._window = 0
+
+    async def before_typing(self, since: float) -> None:
+        """Have the keys go to it, and to nothing that was there before it. RuntimeError: they would not.
+        `since`: what was opened earlier was for another request, and this one may be about the window the user is in."""
+        if self._at < since:
+            return
+        await self._arrived()
+        if not self._window:
+            return
+        there = {x.handle for x in await asyncio.to_thread(self.desk.windows)}
+        if self._window in there and self.desk.foreground() not in there - self._before:  # a dialog of its own may be in front
+            await self._bring_up()
+
+    async def _arrived(self) -> None:
+        if self._coming is not None:
+            await asyncio.wait([self._coming])
+
+    async def _open(self, cmd: ActionCommand, do: Do) -> ActionResult:
+        self.leave()
+        self._before, front = {x.handle for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
+        self.desk.user_clicks()  # those before this do not count
+        done = await do(cmd, None)
+        if done.ok and (window := await self._arrival(cmd, front)):
+            self._window = window
+            try:
+                await self._bring_up()
+            except RuntimeError as exc:
+                return ActionResult(command=cmd, ok=False, error=f"it is open, but {exc}: click its button in the taskbar")
+        return done
+
+    async def _arrival(self, cmd: ActionCommand, front: int) -> int:
+        """The window that `cmd` has opened or gone to, 0 = none that is known. `front`: what was in front."""
+        began, page = time.monotonic(), cmd.verb == "open_url" and bool(_page(cmd))
+        clicked = False
+        while (waited := time.monotonic() - began) < _OPEN_S:
+            there = [x for x in await asyncio.to_thread(self.desk.windows) if not x.popup and not x.parent and self.desk.title(x.handle)]
+            new = [x.handle for x in there if x.handle not in self._before]
+            named = [x.handle for x in there if (_is_browser(self.desk, x) if page else _is_named(self.desk, x.handle, x.pid, cmd))]
+            now = self.desk.foreground()
+            clicked |= self.desk.user_clicks()
+            if window := next((h for h in named if h in new), now if now in new else 0):
+                return window
+            if named and (page or waited > _AGAIN_S):  # a page mostly comes as another tab
+                return named[0]
+            if waited > _AGAIN_S and (new or now != front and not clicked):  # else the user has gone there
+                return new[0] if new else now
+            await asyncio.sleep(0.05)
+        return 0
+
+    async def _bring_up(self) -> None:
+        until = time.monotonic() + _OPEN_S
+        while self.desk.user_is_typing() and time.monotonic() < until:
+            await asyncio.sleep(0.3)
+        await asyncio.to_thread(self.desk.front, self._window)
 
 
 class UsersRoom(Room):
@@ -339,8 +418,7 @@ class UsersRoom(Room):
         return self._moved.get(agent, -math.inf) + _REDRAW_S
 
     def _is_browser(self, x: Any) -> bool:
-        browser = os.path.basename(win.users_browser()).lower()
-        return bool(browser) and not x.popup and not x.parent and self.desk.program(x.pid) == browser
+        return _is_browser(self.desk, x)
 
     def _program(self, x: Any) -> str | int:
         return self.desk.program(x.pid) or x.pid
@@ -354,10 +432,7 @@ class UsersRoom(Room):
         return self._is_browser(x) if _page(cmd) else self._is_named(x.handle, x.pid, cmd)
 
     def _is_named(self, handle: int, pid: int, cmd: ActionCommand) -> bool:
-        """Whether this window is by its name the app that `cmd` opens. A web page may have the name of an app in its title."""
-        name, program = str(cmd.args.get("text", "")).strip(" \"'").lower(), self.desk.program(pid).removesuffix(".exe")
-        return cmd.verb == "open_app" and bool(name) and (
-            self.desk.title(handle).lower().endswith(name) or bool(program) and (name in program or program in name))
+        return _is_named(self.desk, handle, pid, cmd)
 
     def _browser_of(self, agent: str | None, cmd: ActionCommand) -> int | None:
         """The window this lead has already for the page or the browser that it wants to open."""
@@ -462,6 +537,8 @@ class UsersRoom(Room):
             await self._user_has_typed()  # they may have begun while it came up
             async with turn():
                 if agent != _MANAGER:
+                    if handle:  # another window of its own may be in front
+                        await asyncio.to_thread(self.desk.front, handle)
                     await asyncio.to_thread(self._step_back, agent, "look")
                     await asyncio.to_thread(self._remember, agent, cmd)
             return done, handle
@@ -695,6 +772,25 @@ class UsersRoom(Room):
             self._keep_until = 0.0
         with self._lock:
             self._leave(lambda a: a == agent)
+
+
+def _is_browser(desk: Any, x: Any) -> bool:
+    browser = os.path.basename(win.users_browser()).lower()
+    return bool(browser) and not x.popup and not x.parent and desk.program(x.pid) == browser
+
+
+def _is_named(desk: Any, handle: int, pid: int, cmd: ActionCommand) -> bool:
+    """Whether this window is by its name the app that `cmd` opens. A web page may have the name of an app in its title."""
+    name = str(cmd.args.get("text", "")).strip(" \"'").lower()
+    if cmd.verb != "open_app" or not name:
+        return False
+    title, program = desk.title(handle).lower(), desk.program(pid).removesuffix(".exe")
+    file = win.WINDOWS_APP_ALIASES.get(name, name).lower().removesuffix(".exe")
+    return (
+        title.endswith(name)
+        or known_app(title, target="windows") == known_app(name, target="windows")  # "Calculator" is "계산기" here
+        or bool(program) and any(n in program or program in n for n in (name, file))
+    )
 
 
 def _keys(cmd: ActionCommand) -> set[int | None]:

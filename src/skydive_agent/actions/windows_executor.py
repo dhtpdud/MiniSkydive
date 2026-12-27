@@ -184,6 +184,7 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "calc": "calc.exe",
     "计算器": "calc.exe",
     "계산기": "calc.exe",
+    "계상기": "calc.exe",
     "paint": "mspaint.exe",
     "mspaint": "mspaint.exe",
     "画图": "mspaint.exe",

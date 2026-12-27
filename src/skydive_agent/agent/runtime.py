@@ -222,6 +222,7 @@ class SkyDiveRuntime:
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
+        self.goal_at = math.inf  # when the user asked for what is done now, inf = it did not come through `submit_text`
         self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
         self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
         self._last_visual_seq_seen: int = -1
@@ -933,6 +934,8 @@ class SkyDiveRuntime:
         self._heard_speech = []
         self._added.clear()
         self._current_goal = goal
+        if not continued:
+            self.goal_at = time.monotonic()
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
