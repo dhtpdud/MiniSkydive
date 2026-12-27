@@ -378,8 +378,8 @@ def test_chosen_outputs_reach_the_microphone_and_survive_a_restart(monkeypatch):
     def drawn(client):
         """The list as drawn now: what to click, by the text on it."""
         client._sp, client._t = int, lambda key, **kw: ui_i18n.tr("en", key, **kw)
-        client._row, client._button, client._checkbox = Mock(), Mock(), Mock()
-        client._output_list(None, Mock())
+        client._row, client._button, client._checkbox, client._warning = Mock(), Mock(), Mock(), Mock()
+        client._output_list(None)
         _row, text, unfold = client._button.call_args.args
         return {text: unfold, **{c.args[1]: (c.args[2], c.args[3]) for c in client._checkbox.call_args_list}}
 
