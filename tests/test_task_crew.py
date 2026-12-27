@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive_agent.agent_screen.shared import _GONE, _LEAVES, _MOVED, _TAKEN, _USERS, UsersRoom, _where, open_page
+from skydive_agent.agent_screen.shared import _GONE, _LEAVES, _MOVED, _TAKEN, _USERS, UsersRoom, _Past, _where, open_page
 from skydive_agent.agent_screen.worker import Window
 from skydive_agent.agent import manager
 from skydive_agent.api import task_crew
@@ -1429,3 +1429,26 @@ def _type_into(desk):
         return ActionResult(cmd)
 
     return do
+
+
+def test_written_work_is_closed_only_after_the_user_was_asked(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        close = {"op": "close", "window": "word", "sure": True}
+        world.answers = {
+            "세 줄": [[{"op": "open", "what": "Word", "as": "word"}]],
+            "창 지워": [[close], [{"op": "say", "text": "적은 글이 사라지는데 닫을까요?"}]],
+            "응": [[close]]}
+        await world.say("워드에 세 줄 적어줘")
+        await world.until(lambda: not world.crew.deciding and world.desk.rect("Word"))
+        handle = next(h for h, title in world.desk.titles.items() if title == "Word")
+        world.crew.room._past[handle] = _Past(typed=10)
+        await world.say("워드 검한 거 창 지워")
+        await world.until(lambda: "적은 글이 사라지는데 닫을까요?" in world.said() and not world.crew.deciding)
+        assert world.desk.rect("Word")
+        await world.say("응")
+        await world.until(lambda: not world.desk.rect("Word"))
+        await world.close()
+
+    asyncio.run(run())

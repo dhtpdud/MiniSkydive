@@ -33,7 +33,7 @@ _HELD_S = 2.0  # So long everybody waits for a window that is about to come up. 
 _DOUBT_S = 4.0  # So long a window that may be the user's own waits for one that is surely what was opened
 _LATE_S = 2.0  # So long after a click or a key press, a new window of the same program may come from it (`Ctrl+N` in Word)
 _CLOSING_S = 2.0  # Until a window that closes without a question is gone
-_WORK = 40  # So many characters typed into a window are work that must not be lost, and not just a search
+_WORK = 40  # So many characters typed into a browser are work that must not be lost, and not just a search. In any other app all are
 _TAKEN = "that window belongs to another task that runs at the same time; work in your own, or open one with open_url or open_app"
 _USERS = "that window is the user's and was open before your task; if your task needs it, bring it to the front with open_app"
 _MOVED = "your window was moved or resized after this screenshot, so nothing was done; look at the new one and do it there"
@@ -607,7 +607,7 @@ class UsersRoom(Room):
                     one["covered by"] = self._name(covered[x.handle])
                 if past.pages:
                     one["pages opened in it"] = past.pages
-                if past.typed >= _WORK:
+                if self._holds_work(x.handle):
                     one["holds text typed for a task"] = True
                 shown.append(one)
             return shown
@@ -645,14 +645,19 @@ class UsersRoom(Room):
             await asyncio.sleep(_REDRAW_S)
             return f"{self._percent(now)}, {_where(self._percent(now))}"
 
+    def _holds_work(self, handle: int) -> bool:
+        browser = any(x.handle == handle and self._is_browser(x) for x in self.desk.windows())
+        return self._past.get(handle, _Past()).typed >= (_WORK if browser else 1)
+
     async def close(self, name: str, *, sure: bool = False) -> None:
         """`sure`: also if work would be lost."""
         async with self.turn(None):
             handle = self._find(name)
             if handle not in self._opened:
                 raise ValueError("it was not opened for a task, so only the user closes it")
-            if self._past.get(handle, _Past()).typed >= _WORK and not sure:
-                raise ValueError('text was typed into it for a task. If the user surely means this one, close it with "sure": true')
+            if self._holds_work(handle) and not sure:
+                raise ValueError("text that was typed for a task is in it and would be lost, so nothing was closed. Say which window it is and "
+                                 'what it holds, and ask the user with `say`. Only after their yes, close it with "sure": true')
             if handle not in self._closing or not self._question(handle):  # else it would ask once more, over the first question
                 self.desk.close(handle)
             self._closing.add(handle)  # or the next window of the same program would pass for what this one has become

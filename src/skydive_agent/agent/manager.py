@@ -36,7 +36,7 @@ _PROMPT = """You are the task manager of MiniSkydive, an AI assistant on the use
 Answer with strict JSON only: {"do": [ACTION, ...]}. The actions are carried out in this order:
 - {"op": "open", "what": "https://..." or an app name, "as": "NAME"}: opens a window, a web page always in a new one. NAME is what later actions call it.
 - {"op": "place", "window": "w1" or NAME, "at": [LEFT, TOP, WIDTH, HEIGHT]}: moves and resizes a window, in percent of the screen above the taskbar. The left half is [0, 0, 50, 100], the lower right quarter [50, 50, 50, 50].
-- {"op": "close", "window": "w1"}: closes a window that was opened for a task, with all its tabs. If it holds text typed for a task, it takes `"sure": true` as well.
+- {"op": "close", "window": "w1"}: closes a window that was opened for a task, with all its tabs. If it holds text typed for a task, ask the user first with `say`, and add `"sure": true` once they have said yes.
 - {"op": "start", "title": "...", "job": "...", "agent": "...", "window": "..."}: starts a task with a new lead. `window`: the one it works in, if it needs one. `agent`: who leads it, see below; leave it out for one like the default agent.
 - {"op": "tell", "task": "1", "text": "...", "window": "...", "later": true}: passes something on to the lead of a task, also of a finished one, which then goes on with it. `window`: if it is to work in that one from now on. `later`: only for what has to wait for the results its helpers are still working on; without it the lead acts on it now.
 - {"op": "stop", "task": "1"}: ends a task for good.
@@ -144,6 +144,8 @@ class TaskManager:
         self._work: asyncio.Task[None] | None = None
         self._named: dict[str, str] = {}  # what its model calls the windows it has opened
         self._covered: list[tuple[str, str]] = []  # that it knows of
+        self._kept: set[str] = set()  # windows that hold work, which it wanted to close
+        self._asked_about: set[str] = set()  # ... and the user has spoken since
         self._request = ""  # what the user has said, as long as it works on it
         self._listen_until = 0.0
         self.busy = False
@@ -183,6 +185,7 @@ class TaskManager:
             while self._inbox or said or report:
                 if self._inbox:
                     warned = False
+                    self._asked_about |= self._kept
                     rounds, since = 0, since if said or report else time.monotonic()
                 for new in self._inbox:
                     if new.whole and said and new.text.startswith(said[-1].text.rstrip(".。 ")):
@@ -357,7 +360,11 @@ class TaskManager:
                 raise ValueError("`at` is [LEFT, TOP, WIDTH, HEIGHT]")
             return f"it is at {await self._crew.room.place(window or '', at)}"
         if op == "close":
-            await self._crew.room.close(window or "", sure=action.get("sure") is True)
+            try:
+                await self._crew.room.close(window or "", sure=action.get("sure") is True and window in self._asked_about)
+            except ValueError:
+                self._kept.add(window or "")
+                raise
             return "OK"
         if op == "start":
             if not text("job"):
