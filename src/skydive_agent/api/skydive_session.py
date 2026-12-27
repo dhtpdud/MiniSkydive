@@ -45,7 +45,7 @@ from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDive
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
-from ..agent_screen.shared import open_page
+from ..agent_screen.shared import Alone, UsersDesk, open_page
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
@@ -385,6 +385,7 @@ class _SkydiveWireExecutor:
         self._lead = lead
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
+        self._alone: Alone | None = None  # since something was opened on Windows
 
     @property
     def _runtime(self) -> SkyDiveRuntime:
@@ -417,6 +418,10 @@ class _SkydiveWireExecutor:
         elif task := self._session.crew.task_of(self._lead):
             self._session.append_task_note(text, task.id)
 
+    def give_up(self) -> None:
+        if self._alone is not None:
+            self._alone.give_up()
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         crew = self._session.crew
         if crew.room is None or self._session._resolved_target() != "windows" or cmd.verb.lower() in _NON_GUI_VERBS:
@@ -426,6 +431,10 @@ class _SkydiveWireExecutor:
     async def _open(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if self._session.crew.shares():
             return await open_page(cmd, self._local_executor().execute, in_front=self._session.crew.room.in_own_browser)
+        if self._session._resolved_target() == "windows" and sys.platform == "win32":
+            if self._alone is None:
+                self._alone = Alone(self._session.crew.room.desk if self._session.crew.room else UsersDesk())
+            return await self._alone.open(cmd, self._local_executor().execute)
         return await self._local_executor().execute(cmd, frame)
 
     async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -463,6 +472,14 @@ class _SkydiveWireExecutor:
 
         if verb not in ("wait", "done"):
             self._session._calculator.typed = ""  # this may change what the calculator holds
+            if self._alone is not None:
+                if verb in ("type", "press", "hotkey", "rhythm") and not self._session.crew.shares():
+                    try:
+                        await self._alone.before_typing(self._runtime.goal_at)
+                    except RuntimeError as exc:
+                        return ActionResult(command=cmd, ok=False, error=f"nothing was typed: {exc}")
+                if verb != "type":  # it may go to another window
+                    self._alone.leave()
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)
@@ -1426,6 +1443,7 @@ class SkydiveAppSession:
         if not goal:
             return None
         if _STOP_PHRASE_RE.fullmatch(goal):
+            self._wire_executor.give_up()
             await self.crew.stop("user_stop")
             if self.runtime.agents is not None:
                 await self.runtime.agents.stop()
@@ -1704,6 +1722,8 @@ class SkydiveAppSession:
                             if goal != self._voice_goal:
                                 return  # stopped or continued meanwhile
                         self._voice_task_id = await self._start_task(goal, source="voice", continues=self._voice_task_id)
+                        if live:
+                            self.runtime.goal_at = self._voice_began_at  # what was opened while they spoke is for this
                 else:
                     if transcript:
                         print("[ASR] Ignored filler noise", flush=True)

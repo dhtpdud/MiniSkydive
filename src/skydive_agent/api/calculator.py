@@ -34,7 +34,7 @@ _TOKEN = re.compile(
     rf"(?P<no>{_NO})|(?P<operator>{_OPERATOR})|(?P<result>{_RESULT})|(?P<filler>{_FILLER})|(?P<digit>(?=[\d영공일이삼사오육륙칠팔구십백천만억조]))"
 )
 _GOES_ON = re.compile(rf"(?:{_FILLER})*(?:{_NO}|{_OPERATOR}|{_RESULT})")
-_CALCULATOR = re.compile(r"\W*계산\s*기\s*(?:를|을|에서|에다|에|로)?\s*(?:좀\s*)?")
+_CALCULATOR = re.compile(r"\W*계[산상]\s*기\s*(?:를|을|에서|에다|에|로)?\s*(?:좀\s*)?")
 _OPEN = re.compile(r"(?:열\s*[고어]|켜(?!\s*지)\s*고?|띄우고|띄워|틀고|틀어|실행\s*(?:하고|해))서?\s*(?:줘요?|주세요|주고|줄래|봐)?")
 
 _DIGITS = {d: i for i, d in enumerate("영일이삼사오육칠팔구")} | {"공": 0, "륙": 6}

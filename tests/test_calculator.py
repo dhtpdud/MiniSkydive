@@ -23,6 +23,7 @@ from skydive_agent.types import ActionResult
         ("계산기 열고 일 더 하기.", "1+", "1+", ""),
         ("계산기 열고1 더하기 19320 이 52 곱하기 아.", "1+", "1+19320", "이52곱하기아"),
         ("계산기 열고 일 더하기. 1932 빼기. 52 곱하기. 아니 아니. 나누기. 플러스 8941은.", "1+1932-52+", "1+1932-52+8941=", ""),
+        ("계상기 열고. 1 더하기. 1932 빼기. 52 곱하기. 아 아니, 아니 나누기 플러스 8941는?", "1+1932-52+", "1+1932-52+8941=", ""),
         ("1932배기 5시", "1932-", "1932-5", "시"),
         ("500배이 32는.", "500-", "500-32=", ""),
         ("45배기 6터하기 3.", "45-6+", "45-6+3", ""),
@@ -52,7 +53,7 @@ def test_arithmetic_as_it_is_heard(heard, settled, keys, rest):
 
 @pytest.mark.parametrize(
     ("heard", "opens"),
-    [("계산기 열고", True), ("계산 기 켜 줘.", True), ("계산기로 1 더하기 2는?", True), ("계산기 켜지 마", False), ("계산기 닫아줘", False)],
+    [("계산기 열고", True), ("계상기 열고.", True), ("계산 기 켜 줘.", True), ("계산기로 1 더하기 2는?", True), ("계산기 켜지 마", False), ("계산기 닫아줘", False)],
 )
 def test_opening_the_calculator(heard, opens):
     assert parse_dictation(heard).opens is opens
