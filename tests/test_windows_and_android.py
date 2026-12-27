@@ -1075,6 +1075,23 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
     monkeypatch.setattr(ctypes, "windll", fake_win.windll, raising=False)
     monkeypatch.setitem(sys.modules, "mss", None)
 
+    mics: list[str] = []
+
+    # The echo canceller stops working right after it was opened -> the client goes on with the plain microphone
+    class FailingEchoCancelledMic:
+        def __init__(self, _callback: Any, outputs: Any) -> None:
+            assert outputs() == ["default"]
+            self.error = OSError("device unplugged")
+
+        def __enter__(self) -> "FailingEchoCancelledMic":
+            mics.append("echo-free")
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            mics.append("closed")
+
+    monkeypatch.setattr(miniskydive_win, "EchoCancelledMic", FailingEchoCancelledMic)
+
     # Simulate sounddevice streaming 24kHz PCM16 mic chunks
     class FakeRawInputStream:
         def __init__(self, *, callback: Any, blocksize: int = 960, **_kw: Any) -> None:
@@ -1082,6 +1099,7 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
             self.blocksize = blocksize
 
         def __enter__(self) -> "FakeRawInputStream":
+            mics.append("plain")
             self.cb(b"\x00\x00" * self.blocksize, self.blocksize, None, None)
             return self
 
@@ -1147,6 +1165,9 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         assert win_client.jpeg_quality == 82, "Windows client must follow /v1/config capture.jpeg_quality"
         assert sessions[0].live_on is True, "Windows client must auto-send live.start on connect so voice works immediately"
         assert "fresh_frame" in sessions[0].client_capabilities
+        while "plain" not in mics and time.monotonic() < t_wait:
+            time.sleep(0.05)
+        assert mics[:3] == ["echo-free", "closed", "plain"]
 
         # 2. Submit task through the Windows Floating Bar entry widget!
         win_client.entry.insert(0, "执行Windows全链路测试")

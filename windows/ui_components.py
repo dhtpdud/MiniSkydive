@@ -20,10 +20,12 @@ from PIL import Image
 
 if __package__:
     from . import ui_glass, ui_theme as theme
+    from .echo_cancel import DEFAULT_OUTPUT, list_outputs
     from .ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 else:
     import ui_glass
     import ui_theme as theme
+    from echo_cancel import DEFAULT_OUTPUT, list_outputs
     from ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import (
@@ -207,6 +209,8 @@ def read_settings_file(text):
 class RichWindowsUIMixin:
     wake_word = ""  # shown in hints; empty when the brain needs no wake word
     voice_enrolled = False
+    echo_outputs = DEFAULT_OUTPUT
+    _outputs = None  # what `list_outputs` found, while the list is open
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _export_keys = False  # ticked anew each time
 
@@ -1305,7 +1309,7 @@ class RichWindowsUIMixin:
         saved = self._load_settings_fn()
         values = {
             "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
-            "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
+            "echo_outputs": self.echo_outputs, "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
         f = self._form = {k: self.tk.StringVar(master=self.root, value=saved.get(k, v)
@@ -1325,7 +1329,7 @@ class RichWindowsUIMixin:
                               saved.get("effort") or "low")
         self._modes = [dict(m) for m in saved.get("modes") or first_modes(saved, self._lang())]
         self._settle_roles()
-        self._export_keys = False
+        self._export_keys, self._outputs = False, None
         initial = {k: var.get() for k, var in f.items()}
         # What an older version saved still acts with as little thinking as possible, whatever effort is shown.
         notice = self._notice = "unsaved" if saved.get("url") and not saved.get("profiles") else ""
@@ -1726,6 +1730,7 @@ class RichWindowsUIMixin:
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
         self._save_settings_fn(record)
+        self.echo_outputs = record["echo_outputs"]
         for p in self._profiles:
             p["token"] = ""
         f["token"].set("")
@@ -2060,6 +2065,7 @@ class RichWindowsUIMixin:
                                 f["wake_standby"].get(), pick("wake_standby"))
                 self._label(asr, t("desc_wake_standby"), 12, color="secondary",
                             wraplength=sp(420), justify="left").pack(anchor="w", pady=(0, sp(7)))
+        self._output_list(asr, describe)
         row = self._row(asr, "lbl_my_voice", 42)
         if self.voice_enrolled:
             self._button(row, t("btn_clear"), lambda: self._enroll_voice("delete"), kind="danger").pack(side="right")
@@ -2073,6 +2079,32 @@ class RichWindowsUIMixin:
             self._label(part, t(name), 12).pack(side="left")
             self._label(part, unit, 12, color="secondary").pack(side="right", padx=(sp(5), sp(4)))
             self._entry(part, key, width=63)
+
+    def _output_list(self, parent, describe):
+        """Whose sound the microphone does not hear. The ids are only of this PC, so no exported file has them."""
+        t, sp, var = self._t, self._sp, self._form["echo_outputs"]
+        chosen = [ident for ident in var.get().split(",") if ident]
+
+        def unfold():
+            self._outputs = None if self._outputs else list_outputs(chosen)
+            self._refresh_form()
+
+        def choose(ident, on):
+            now = [c for c in var.get().split(",") if c not in ("", ident)] + [ident] * on
+            var.set(",".join(now))
+            if self._notice != "unsaved" or bool(now) != bool(chosen):  # drawing the tab is slow, the box shows it already
+                self._notice = "unsaved"
+                self._refresh_form()
+
+        self._button(self._row(parent, "lbl_echo", 42), t("btn_echo_done") if self._outputs else t("btn_echo", n=len(chosen)),
+                     unfold).pack(side="right")
+        describe(parent, "desc_echo_on" if chosen else "desc_echo_off")
+        if self._outputs:
+            default, connected, missing = self._outputs
+            names = {DEFAULT_OUTPUT: t("opt_echo_default", name=default), **connected,
+                     **{ident: t("opt_echo_missing", name=name) for ident, name in missing.items()}}
+            for ident, name in names.items():
+                self._checkbox(parent, name, ident in chosen, lambda on, ident=ident: choose(ident, on)).pack(anchor="w", pady=(0, sp(7)))
 
     def _mode_combo(self, row):
         def choose(index):
@@ -2437,13 +2469,13 @@ class RichWindowsUIMixin:
         if tab == "api":
             # The fields follow their variables by themselves, apart from the hint in a blank one and the text boxes.
             return ([f[k].get() for k in ("url", "dialect", "effort", "web_search", "asr_mode", "wake_enabled", "wake_idle",
-                                          "wake_standby", "mode", "own_screen",
+                                          "wake_standby", "mode", "own_screen", "echo_outputs",
                                           "agent_mode", "planner_profile", "fast_profile", "instructions", "common_instructions")],
                     self._open, [{**p, "token": ""} for p in self._profiles if p["id"] != self._open],
                     self._open_mode, [{**m} for m in self._modes if m["id"] != self._open_mode],
                     [bool(f[k].get()) for k in ("token", "asr_endpoint", "asr_api_key")],
                     dict(self._has_secret), self._token_saved(), self._asr_key_fits(), self._models,
-                    self._probe_message(), self._notice, self._saving, self.voice_enrolled, self._made_modes)
+                    self._probe_message(), self._notice, self._saving, self.voice_enrolled, self._made_modes, self._outputs)
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
