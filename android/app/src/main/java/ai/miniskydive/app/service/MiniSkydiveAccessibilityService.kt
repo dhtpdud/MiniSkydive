@@ -477,6 +477,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "腾讯会议" to listOf("com.tencent.wemeet.app"),
             "携程" to listOf("ctrip.android.view"),
             "滴滴" to listOf("com.sdu.didi.psnger"),
+            "유튜브" to listOf("com.google.android.youtube", "com.google.android.youtube.tv"),
+            "넷플릭스" to listOf("com.netflix.mediaclient", "com.netflix.ninja"),
             "浏览器" to listOf("com.android.chrome", "com.huawei.browser", "com.android.browser"),
             "chrome" to listOf("com.android.chrome"),
             "设置" to listOf("com.android.settings", "com.android.tv.settings"),
