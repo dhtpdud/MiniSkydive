@@ -181,6 +181,7 @@ class SkyDiveRuntime:
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
         self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
+        self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
         self._live_stream_frames: list[ScreenFrame] = []
@@ -879,9 +880,13 @@ class SkyDiveRuntime:
         what = str(cmd.args.get("text", ""))
         return known_app(what, target=self._resolved_target()) if cmd.verb == "open_app" else what.strip().rstrip("/")
 
-    def _just_opened(self, cmd: ActionCommand, asked_at: float) -> bool:
+    def just_opened(self, cmd: ActionCommand, asked_at: float) -> bool:
         """Whether `cmd` opens again what was opened so shortly before `asked_at` that its window could not be seen yet."""
         return 0 <= asked_at - self._opened_early.get(self._what_opens(cmd), -math.inf) < _OPENING_S
+
+    def opened_already(self, cmd: ActionCommand) -> None:
+        """What the user is saying asks for `cmd`, and it needs no opening any more."""
+        self._early_instant_history.add(cmd.raw.lower())
 
     async def _open_early(self, cmd: ActionCommand) -> ActionResult:
         what = self._what_opens(cmd)
@@ -926,7 +931,7 @@ class SkyDiveRuntime:
         )
         if instant_cmd is not None:
             sig = instant_cmd.raw.lower()
-            known = sig in self._early_instant_history or self._just_opened(instant_cmd, time.monotonic())
+            known = sig in self._early_instant_history or self.just_opened(instant_cmd, time.monotonic())
             self._early_instant_history.add(sig)
             if known:
                 reason = "already_cleared" if instant_cmd.verb == "clear" else "already_opened"
@@ -934,26 +939,7 @@ class SkyDiveRuntime:
             self._pending_partial_text = None
             if self._active_task is not None and not self._active_task.done() and self._state == "early_acting":
                 await self.stop_current(reason="superseded_by_instant_partial")
-            self.history.log_user_input(text, source="voice_partial")
-            await self._emit("action.emit", step=1, raw=instant_cmd.raw, verb=instant_cmd.verb, args=instant_cmd.args)
-            if instant_cmd.verb == "clear":
-                res = await self.executor.execute(instant_cmd, self._latest_frame)
-            else:
-                res = await self._open_early(instant_cmd)
-            await self._emit("action.result", step=1, **res.to_dict())
-            self.history.log_actions(1, instant_cmd.raw, [res])
-            evicted = self.memory.append_user(
-                f"[MODE: FAST_ACTION]\nTrigger: partial_speech (instant action)\n"
-                f"Partial user speech: {text}",
-                frame=None,
-                tag="fast_partial_instant",
-            )
-            if evicted:
-                st = self.memory.stats()
-                self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-            self.memory.append_assistant(instant_cmd.raw, tag="fast_partial_instant_reply")
-            self.last_action_finished_at = time.monotonic()
-            print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {instant_cmd.verb}", flush=True)
+            res = await self.act_instantly(text, instant_cmd)
             return {"status": "early_acted", "partial": text, "instant": True, "actions": [res.to_dict()]}
 
         # 2. If an earlier LLM partial is still in-flight, queue the newest partial so it fires right after
@@ -972,6 +958,7 @@ class SkyDiveRuntime:
         self._pending_partial_text = None
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
+        self._early_on_screen = False
         self.history.log_user_input(text, source="voice_partial")
         self._active_task = asyncio.create_task(
             self._run_goal(text, source="voice_partial", early_partial=True)
@@ -979,6 +966,35 @@ class SkyDiveRuntime:
         if wait:
             return await self._active_task
         return {"status": "early_started", "partial": text}
+
+    async def act_instantly(
+        self,
+        speech: str,
+        cmd: ActionCommand,
+        execute: Callable[[ActionCommand, ScreenFrame | None], Awaitable[ActionResult]] | None = None,
+    ) -> ActionResult:
+        """Do what half a sentence plainly asks for without the model, which finds it in its memory as its own action."""
+        self.history.log_user_input(speech, source="voice_partial")
+        await self._emit("action.emit", step=1, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+        if execute is None and cmd.verb in ("open_app", "open_url"):
+            res = await self._open_early(cmd)
+        else:
+            res = await (execute or self.executor.execute)(cmd, self._latest_frame)
+        await self._emit("action.result", step=1, **res.to_dict())
+        self.history.log_actions(1, cmd.raw, [res])
+        evicted = self.memory.append_user(
+            f"[MODE: FAST_ACTION]\nTrigger: partial_speech (instant action)\n"
+            f"Partial user speech: {speech}",
+            frame=None,
+            tag="fast_partial_instant",
+        )
+        if evicted:
+            st = self.memory.stats()
+            self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+        self.memory.append_assistant(cmd.raw, tag="fast_partial_instant_reply")
+        self.last_action_finished_at = time.monotonic()
+        print(f"[EARLY INSTANT] {res.elapsed_ms:.1f}ms -> {cmd.verb}", flush=True)
+        return res
 
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
@@ -1559,6 +1575,7 @@ class SkyDiveRuntime:
                             continue
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
+                        self._early_on_screen = self._early_on_screen or early_partial
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])
@@ -1607,7 +1624,7 @@ class SkyDiveRuntime:
                             await self.agents.order(request, [str(cmd.args["text"])])
                             ordered = True
                             res = ActionResult(command=cmd, ok=True)
-                        elif cmd.verb in ("open_app", "open_url") and self._just_opened(cmd, asked_at):
+                        elif cmd.verb in ("open_app", "open_url") and self.just_opened(cmd, asked_at):
                             res = ActionResult(command=cmd, ok=True)  # its window is on the way: not a second one
                         elif early_partial and cmd.verb in ("open_app", "open_url"):
                             res = await self._open_early(cmd)
