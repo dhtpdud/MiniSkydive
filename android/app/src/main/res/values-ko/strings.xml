@@ -23,6 +23,7 @@
     <string name="toast_need_overlay">먼저 \'다른 앱 위에 표시\' 권한을 켜 주세요</string>
     <string name="toast_need_accessibility">설정을 저장했습니다. 화면을 제어하려면 MiniSkydive 접근성 서비스를 켜 주세요</string>
     <string name="toast_started">MiniSkydive 캡슐을 시작했습니다. 캡슐을 누르면 펼쳐지고, 바깥을 누르면 접힙니다</string>
+    <string name="toast_find_accessibility">설정에서 \'기기 환경설정\'(또는 \'시스템\') → \'접근성\'으로 들어가 MiniSkydive를 켜 주세요</string>
     <string name="toast_started_tv">MiniSkydive를 시작했습니다. 리모컨의 뒤로 버튼을 길게 누르면 언제든 명령 창이 열립니다. 실행 중인 작업은 그때 멈춥니다</string>
     <string name="toast_stopped">실행을 중지하고 캡슐을 닫았습니다</string>
     <string name="status_on">켜짐</string>

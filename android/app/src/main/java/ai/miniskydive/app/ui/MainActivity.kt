@@ -5,7 +5,6 @@ import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.service.FloatingCompanionService
 import ai.miniskydive.app.service.MiniSkydiveAccessibilityService
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -173,9 +172,13 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
-    private fun openSettings(action: String, data: Uri? = null) = try {
-        startActivity(Intent(action, data))
-    } catch (_: ActivityNotFoundException) { // TVs leave some of these screens out
+    /** TVs leave some of these screens out, or answer with a stub that only says so. */
+    private fun openSettings(action: String, data: Uri? = null) {
+        val screen = Intent(action, data)
+        if (screen.resolveActivity(packageManager)?.packageName?.contains("frameworkpackagestubs") == false) return startActivity(screen)
+        if (action == Settings.ACTION_ACCESSIBILITY_SETTINGS) {
+            Toast.makeText(this, getString(R.string.toast_find_accessibility), Toast.LENGTH_LONG).show()
+        }
         startActivity(Intent(Settings.ACTION_SETTINGS))
     }
 

@@ -17,12 +17,12 @@ MiniSkydive supports two ways to control an Android phone with real-time voice a
 The same `.apk` runs on TVs with Android 11 or newer, 64-bit or 32-bit (`armeabi-v7a`).
 
 1. Install it with `adb connect <tv-ip>:5555` and `adb install MiniSkydive-Android.apk`, or with a file manager app on the TV. It then appears on the TV's home screen.
-2. Turn on the **Accessibility Service**. It is the only permission a TV needs. If the TV does not let you, run `adb shell appops set ai.miniskydive.app ACCESS_RESTRICTED_SETTINGS allow` and try again.
+2. Turn on the **Accessibility Service** (in the TV's settings: *Device Preferences* or *System* → *Accessibility*). It is the only permission a TV needs. If the TV does not let you, run `adb shell appops set ai.miniskydive.app ACCESS_RESTRICTED_SETTINGS allow` and try again.
 3. Set up your AI provider as above, and choose **Save & Launch** at the top of the screen.
 4. **Hold BACK on the remote control** in any app to open the input field, type or dictate with the TV's keyboard, and press its Send key. Holding BACK also stops a running task. A short press of BACK closes the field.
 
 - The wake word needs a microphone that apps may use, such as a USB microphone or webcam. The one in the remote control usually serves only the TV's own assistant and keyboard.
-- The assistant moves the focus with the remote control's keys. Before Android 13 no app may press them, so there it works only in apps that show their items to accessibility services. If one does not, control the TV from your desktop with Option 2, which has no such limit.
+- The assistant moves the focus with the remote control's keys. Before Android 13 no app may press them, so there it works only in apps that show their items to accessibility services, and a search field may keep the text without sending it. If an app does not work, control the TV from your desktop with Option 2, which has no such limit.
 - Copy-protected films are black in screenshots, so the assistant cannot see them.
 
 ---
