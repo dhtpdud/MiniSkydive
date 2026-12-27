@@ -338,9 +338,7 @@ class UsersRoom(Room):
 
     def _likely(self, x: Any, cmd: ActionCommand) -> bool:
         """Whether this new window is what `cmd` has opened, and not what the user, another lead or a messenger shows meanwhile."""
-        if _page(cmd):
-            return self._is_browser(x) or not win.users_browser()
-        return self._is_named(x.handle, x.pid, cmd)
+        return self._is_browser(x) if _page(cmd) else self._is_named(x.handle, x.pid, cmd)
 
     def _is_named(self, handle: int, pid: int, cmd: ActionCommand) -> bool:
         """Whether this window is by its name the app that `cmd` opens. A web page may have the name of an app in its title."""

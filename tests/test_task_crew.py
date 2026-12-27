@@ -1102,11 +1102,13 @@ def test_a_window_the_user_opens_is_not_taken_for_the_one_that_is_awaited(monkey
             assert owner == {"a chat": None, "Word": "a"} and not any(desk.titles[h] == "a chat" for h in room._opened)
 
         # Alone: a page has come up as a tab, and what the user opens next is not the AI's to close
-        desk, room, _ = _room(monkeypatch, "default")
-        assert (await room.use("default", _cmd("open_url", text=OMOK), _now(), _type)).ok
-        letter = desk.new("a letter", pid=9)
-        assert (await room.use("default", _cmd("click", x=5, y=5), _now(), _type)).ok
-        assert letter not in room._opened
+        for browser in ("C:/browser.exe", ""):  # also if it is not known which browser they use
+            desk, room, _ = _room(monkeypatch, "default")
+            monkeypatch.setattr("skydive_agent.agent_screen.shared.win.users_browser", lambda browser=browser: browser)
+            assert (await room.use("default", _cmd("open_url", text=OMOK), _now(), _type)).ok
+            letter = desk.new("a letter", pid=9)
+            assert (await room.use("default", _cmd("click", x=5, y=5), _now(), _type)).ok
+            assert letter not in room._opened
 
     asyncio.run(run())
 
