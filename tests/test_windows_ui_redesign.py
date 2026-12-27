@@ -707,6 +707,8 @@ def test_modes_can_be_made_chosen_and_deleted_and_the_brain_gets_the_chosen_one(
 
 
 def test_the_user_chooses_the_task_manager():
+    from unittest.mock import Mock
+
     def manager(payload):
         return [m["name"] for m in payload["modes"] if m["manages"]]
 
@@ -721,6 +723,15 @@ def test_the_user_chooses_the_task_manager():
     client._edit_mode(ident)
     client._form["mode_name"].set("반장")
     assert manager(_save(client)) == ["반장"] and client._form["task_manager"].get() == ident
+
+    drawn = _form_client(saved)  # the list on the screen follows when an agent before the chosen one is deleted
+    drawn._t, drawn._frame, drawn._row, drawn._names_combo = lambda key: key, Mock(), Mock(), Mock()
+    drawn._manager_fields(None, lambda key: drawn._form[key].set)
+    options, chosen, pick = drawn._names_combo.call_args.args[2:]
+    drawn._delete_mode(drawn._modes[0])
+    assert options()[chosen()][0] == "반장"
+    pick(chosen())
+    assert drawn._form["task_manager"].get() == ident
 
     blank = client._add_profile("openai", "", "x")
     live = client._add_profile("gemini_live", "wss://generativelanguage.googleapis.com/ws", "m")
