@@ -9,6 +9,7 @@ import ai.miniskydive.app.brain.Heard
 import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.LlmTransport
+import ai.miniskydive.app.brain.MobilePrompts
 import ai.miniskydive.app.brain.SavedNotes
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
@@ -47,11 +48,13 @@ class TaskLoopTest {
     private var acts: (Int) -> String = { "done \"ok\"" }
     private var plans: (String) -> String = { verdict(done = true) }
     private var succeeds = true
+    private var onTv = false
 
     private fun verdict(done: Boolean = false, next: Boolean = false, plan: String = "") =
         """{"task_completed": $done, "should_continue": $next, "next_action_plan": "$plan"}"""
 
     private val bridge = object : ExecutorBridge {
+        override val isTv get() = onTv
         override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
         override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
@@ -109,6 +112,22 @@ class TaskLoopTest {
         assertEquals("끝", spoken.last())
         assertEquals("every sixth action", 6, plannerCalls.count { "User goal" in it.second })
         assertTrue("the acting model answers at once, the planner thinks", actionCalls.all { it.first.model == "fast" } && plannerCalls.all { it.first.model == "plan" })
+    }
+
+    @Test
+    fun onlyATvGetsTheRulesForARemoteControl() = runTest {
+        brain().onUserUtterance("영화 틀어 줘")
+        advanceUntilIdle()
+        assertFalse(MobilePrompts.TV_RULES in systemPrompts.last())
+        onTv = true
+        brain().onUserUtterance("영화 틀어 줘")
+        advanceUntilIdle()
+        assertTrue(MobilePrompts.TV_RULES in systemPrompts.last())
+        assertFalse("looks like a saved skill", "open_skill S<number>" in actionCalls.last().second)
+
+        val examples = Regex("`(press [a-z_ ]+)`").findAll(MobilePrompts.TV_RULES).map { it.groupValues[1] }.toList()
+        assertTrue("press down right right center" in examples)
+        for (line in examples) assertEquals(line, line.split(" ").drop(1), ActionParser.parseLine(line)!!.keys)
     }
 
     @Test

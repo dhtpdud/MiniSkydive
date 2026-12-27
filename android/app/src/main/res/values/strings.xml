@@ -24,6 +24,7 @@
     <string name="toast_need_overlay">请先开启「悬浮窗权限」</string>
     <string name="toast_need_accessibility">已保存配置！请开启「MiniSkydive 无障碍服务」以便控屏</string>
     <string name="toast_started">MiniSkydive 悬浮胶囊已启动！点击胶囊展开，点击其他位置收起</string>
+    <string name="toast_started_tv">MiniSkydive 已启动！随时长按遥控器的返回键即可打开指令输入框，正在执行的任务会随之停止</string>
     <string name="toast_stopped">已停止运行并退出悬浮窗</string>
     <string name="status_on">已开启</string>
     <string name="status_off">未开启</string>
@@ -35,6 +36,7 @@
     <string name="bubble_need_mic">请先在 MiniSkydive 主界面授予麦克风权限</string>
     <string name="state_listening">● 聆听中</string>
     <string name="capsule_stop">■ 停止</string>
+    <string name="capsule_stop_tv">■ 停止：长按返回键</string>
     <string name="prompt_hint">输入指令…</string>
     <string name="prompt_send">发送</string>
     <string name="state_working">● 执行中</string>
@@ -132,12 +134,13 @@
     <string name="chk_export_keys">包含 API 密钥</string>
     <string name="desc_export_keys">勾选后密钥会以明文保存，拿到文件的人都能使用。</string>
     <string name="import_confirm">要用此文件的内容替换当前设置和 AI 配置吗？</string>
+    <string name="no_file_picker">此设备上没有可选择文件的应用。</string>
     <string name="import_failed">这不是 MiniSkydive 设置文件，或内容已损坏。</string>
     <string name="import_skipped">有 %1$d 个实时语音配置仅适用于 Windows 版，未导入。</string>
     <string name="export_failed">无法保存文件：%1$s</string>
     <string name="export_done">已导出设置</string>
     <string name="settings_saved">设置已生效</string>
-    <string name="keys_not_saved">无法在此手机上加密 API 密钥，因此未保存密钥。</string>
+    <string name="keys_not_saved">无法在此设备上加密 API 密钥，因此未保存密钥。</string>
     <string name="state_standby">● 说“%1$s”唤醒</string>
     <string name="choice_value" translatable="false">%1$s ▾</string>
 </resources>

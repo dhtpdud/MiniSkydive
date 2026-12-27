@@ -91,6 +91,9 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'Android tips: use `open_app "App Name"` (or Android package ID) and `open_url "https://..."` directly; '
             "use `press back`, `press home`, or `press recent` for system navigation; "
             "`click` taps, `right_click` long-presses, and `scroll` swipes the touchscreen. "
+            "If the screen is a TV's, it is operated with a remote control and not by touch: move the focus (the item that is larger, "
+            "outlined or brighter) with `press up`, `press down`, `press left` and `press right`, and choose with `press center`; "
+            'YouTube is `open_app "com.google.android.youtube.tv"` there. '
             "Keep `wait` short (300–1500 ms)."
         ),
         "overlay_surface_rule": "directly on the transparent overlay — do NOT open external drawing or notes apps,",

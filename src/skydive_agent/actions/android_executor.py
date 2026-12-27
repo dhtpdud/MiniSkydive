@@ -614,12 +614,15 @@ class AndroidExecutor:
                 pkg = await self._resolve_package(adb, target, raw_name)
                 if not pkg:
                     raise RuntimeError(f"Unknown Android app {raw_name!r}; pass package ID or tap its home-screen icon.")
-                rc, out, err = await self._adb_shell(
-                    adb,
-                    target,
-                    f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1",
-                )
-                if rc != 0 or "No activities found" in out:
+                for category in ("LAUNCHER", "LEANBACK_LAUNCHER"):  # an app made for TVs may have only the second
+                    rc, out, err = await self._adb_shell(
+                        adb,
+                        target,
+                        f"monkey -p {shlex.quote(pkg)} -c android.intent.category.{category} 1",
+                    )
+                    if rc == 0 and "No activities found" not in out:
+                        break
+                else:
                     raise RuntimeError(f"Failed to launch {pkg}: {err or out}")
                 if self.app_open_wait_ms > 0:
                     await asyncio.sleep(self.app_open_wait_ms / 1000.0)

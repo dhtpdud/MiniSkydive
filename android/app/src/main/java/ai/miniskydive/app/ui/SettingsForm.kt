@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import kotlinx.coroutines.CoroutineScope
@@ -228,11 +229,11 @@ class SettingsForm(
             AlertDialog.Builder(ui).setTitle(R.string.btn_export).setMessage(R.string.desc_export_keys).setView(withKeys)
                 .setPositiveButton(R.string.btn_export) { _, _ ->
                     exportWithKeys = withKeys.isChecked
-                    exportTo.launch("MiniSkydive.json")
+                    pickFile(exportTo, "MiniSkydive.json")
                 }
                 .setNegativeButton(android.R.string.cancel, null).show()
         }
-        addView(rowOf(export, ui.actionChip(ui.getString(R.string.btn_import)) { importFrom.launch(arrayOf("*/*")) }))
+        addView(rowOf(export, ui.actionChip(ui.getString(R.string.btn_import)) { pickFile(importFrom, arrayOf("*/*")) }))
     }
 
     // MARK: - Actions
@@ -287,6 +288,12 @@ class SettingsForm(
         val llm = draft.config(edited)
         val found = withContext(Dispatchers.IO) { client.checkConnection(llm) }
         return if (found.vision) ui.getString(R.string.test_ok, found.ms / 1000.0) else ui.getString(R.string.test_no_vision)
+    }
+
+    private fun <T> pickFile(picker: ActivityResultLauncher<T>, input: T) = try {
+        picker.launch(input)
+    } catch (_: ActivityNotFoundException) { // so on many TVs
+        toast(ui.getString(R.string.no_file_picker))
     }
 
     private fun export(target: Uri) {

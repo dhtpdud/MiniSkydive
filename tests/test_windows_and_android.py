@@ -154,6 +154,26 @@ def test_android_executor_touch_scroll_cjk_and_apps(monkeypatch):
     asyncio.run(run_all())
 
 
+def test_android_tv_apps_without_an_ordinary_entry_are_opened(monkeypatch):
+    monkeypatch.setattr("skydive_agent.actions.android_executor.resolve_adb_binary", lambda _p="adb": "/usr/bin/adb")
+    monkeypatch.setattr("skydive_agent.actions.android_executor.pick_android_serial", lambda s="", _a="adb": "tv-1")
+    monkeypatch.setitem(_DEVICE_DIMENSIONS, "tv-1", (1920, 1080))
+    installed = {"com.google.android.youtube.tv"}
+    launches: list[str] = []
+
+    async def fake_adb_shell(self, adb: str, target: str, shell_cmd: str, *, timeout: float = 8.0):
+        launches.append(shell_cmd)
+        if "LEANBACK_LAUNCHER" in shell_cmd and any(f"-p {pkg} " in shell_cmd for pkg in installed):
+            return (0, "Events injected: 1", "")
+        return (252, "** No activities found to run, monkey aborted.", "")
+
+    monkeypatch.setattr(AndroidExecutor, "_adb_shell", fake_adb_shell)
+    ex = AndroidExecutor(serial="tv-1", app_open_wait_ms=0)
+    assert asyncio.run(ex.execute(parse_action_line('open_app "com.google.android.youtube.tv"'), None)).ok
+    assert len(launches) == 2
+    assert not asyncio.run(ex.execute(parse_action_line('open_app "com.example.absent"'), None)).ok
+
+
 def test_windows_struct_sizing_coord_mapping_and_unicode_encoding():
     # On 64-bit Python, Win32 INPUT struct MUST be 40 bytes (or 28 bytes on 32-bit)
     expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28

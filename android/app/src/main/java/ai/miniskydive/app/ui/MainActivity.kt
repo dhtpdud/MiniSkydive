@@ -5,6 +5,7 @@ import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.service.FloatingCompanionService
 import ai.miniskydive.app.service.MiniSkydiveAccessibilityService
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -49,6 +50,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(buildRootLayout())
     }
 
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.scaledForTelevision())
+
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
@@ -67,7 +70,8 @@ class MainActivity : AppCompatActivity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(140))
+            val side = dp(if (isTelevision()) 40 else 18) // the edge of a TV picture may be cut off
+            setPadding(side, dp(22), side, dp(140))
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -113,16 +117,12 @@ class MainActivity : AppCompatActivity() {
         accStatusLabel = statusTag()
         permCard.addView(
             permissionRow(getString(R.string.perm_accessibility), getString(R.string.perm_accessibility_desc), accStatusLabel, getString(R.string.perm_enable)) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             }
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (!isTelevision() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val tipBtn = actionChip(getString(R.string.perm_restricted_tip)) {
-                val intent = Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
+                openSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
             }
             restrictedTipView = tipBtn
             permCard.addView(tipBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -133,12 +133,8 @@ class MainActivity : AppCompatActivity() {
         overlayStatusLabel = statusTag()
         permCard.addView(
             permissionRow(getString(R.string.perm_overlay), getString(R.string.perm_overlay_desc), overlayStatusLabel, getString(R.string.perm_enable)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
-            }
+                openSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            }.also { if (isTelevision()) it.visibility = View.GONE } // the accessibility service is enough there
         )
 
         micStatusLabel = statusTag()
@@ -158,20 +154,29 @@ class MainActivity : AppCompatActivity() {
 
         // 3. Launch / Stop Buttons
         val launchBtn = primaryButton(getString(R.string.save_and_start), "#4F46E5", "#06B6D4") {
-            if (form.save()) launchCompanion()
+            if (form.save()) launchCompanion(if (isTelevision()) FloatingCompanionService.ACTION_OPEN_INPUT else null)
         }
         val stopBtn = primaryButton(getString(R.string.stop_running), "#1E293B", "#475569") {
             stopCompanionService()
         }
-        root.addView(launchBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        // First on a TV, where a remote control would need dozens of presses to get to the end.
+        root.addView(launchBtn, if (isTelevision()) 1 else -1, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6)
+            if (isTelevision()) bottomMargin = dp(14)
         })
         root.addView(stopBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(10)
         })
 
+        if (isTelevision()) root.addFocusRings()
         scroll.addView(root)
         return scroll
+    }
+
+    private fun openSettings(action: String, data: Uri? = null) = try {
+        startActivity(Intent(action, data))
+    } catch (_: ActivityNotFoundException) { // TVs leave some of these screens out
+        startActivity(Intent(Settings.ACTION_SETTINGS))
     }
 
     private fun reloadRunningService() {
@@ -179,14 +184,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchCompanion(action: String? = null) {
-        if (!Settings.canDrawOverlays(this)) {
+        if (!isTelevision() && !Settings.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_need_overlay), Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            openSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
             return
         }
         if (!isAccessibilityEnabled()) {
             Toast.makeText(this, getString(R.string.toast_need_accessibility), Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             return
         }
 
@@ -194,6 +199,10 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, svcIntent)
         headerStopBtn?.visibility = View.VISIBLE
         if (action == null) Toast.makeText(this, getString(R.string.toast_started), Toast.LENGTH_LONG).show()
+        if (action == FloatingCompanionService.ACTION_OPEN_INPUT) {
+            Toast.makeText(this, getString(R.string.toast_started_tv), Toast.LENGTH_LONG).show()
+            moveTaskToBack(true) // the first request is hardly about these settings
+        }
     }
 
     private fun stopCompanionService() {
