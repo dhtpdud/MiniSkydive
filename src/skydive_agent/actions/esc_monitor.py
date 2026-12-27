@@ -15,6 +15,13 @@ from typing import Callable
 
 SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD"
 _ESC_KEYCODE = 53
+_client_esc_until = 0.0
+
+
+def expect_client_esc(seconds: float) -> None:
+    """For so long, a short Esc may be the model's: the Windows client, another process, presses its keys."""
+    global _client_esc_until
+    _client_esc_until = time.monotonic() + seconds
 
 
 class GlobalEscMonitor:
@@ -122,9 +129,14 @@ class GlobalEscMonitor:
 
         def _win_worker() -> None:
             was_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+            held, from_client = 0, False
             while not self._stop_flag.is_set():
                 try:
+                    from_client = time.monotonic() < _client_esc_until  # before the key: the answer may end it meanwhile
                     is_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+                    held = held + 1 if is_down else 0
+                    if from_client and not was_down and held < 4:
+                        is_down = False  # the client lets go within a few ms, so look again: a finger is still there
                     if is_down and not was_down and not recent_synthetic_esc():
                         now = time.monotonic()
                         is_double = (now - self._last_esc_ts) <= self._double_window_s
@@ -134,7 +146,7 @@ class GlobalEscMonitor:
                     was_down = is_down
                 except Exception:
                     pass
-                self._stop_flag.wait(0.025)
+                self._stop_flag.wait(0.01 if from_client else 0.025)  # finer, to tell a tap from the client's few ms
 
         self._thread = threading.Thread(target=_win_worker, name="skydive-win-esc-monitor", daemon=True)
         self._thread.start()

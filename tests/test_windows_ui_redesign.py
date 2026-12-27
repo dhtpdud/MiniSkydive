@@ -982,6 +982,20 @@ def test_tool_motion_settles_and_reverses_without_leaving_a_timer_running():
     assert spring.value == 2. and spring.speed == 0.
 
 
+def test_the_models_esc_in_the_focused_bar_is_not_the_users_stop(monkeypatch):
+    from unittest.mock import Mock
+    from skydive_agent.actions import windows_executor
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._on_stop_clicked = Mock()
+    windows_executor.WindowsExecutor()._vk_input(0x1B)
+    client._on_escape()
+    client._on_stop_clicked.assert_not_called()
+    monkeypatch.setattr(windows_executor, "_LAST_SYNTHETIC_ESC_AT", -1.0)
+    client._on_escape()
+    client._on_stop_clicked.assert_called_once()
+
+
 def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_leave():
     from types import SimpleNamespace
     from unittest.mock import Mock

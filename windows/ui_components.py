@@ -527,7 +527,7 @@ class RichWindowsUIMixin:
         root.bind("<Destroy>", self._cancel_animation, add="+")
         root.bind("<Motion>", self._move_reflection, add="+")
         root.bind("<Leave>", self._move_reflection, add="+")
-        root.bind("<Escape>", lambda _e: self._on_stop_clicked())
+        root.bind("<Escape>", self._on_escape)
         root.bind("<Control-space>", lambda _e: self._toggle_mic())
         root.bind("<Control-comma>", lambda _e: self._open_settings_dialog())
         self._tools = {}
