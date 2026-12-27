@@ -1913,6 +1913,9 @@ def test_a_text_that_runs_over_several_lines_is_kept_whole(size):
     assert read("say \"It's a 5\" pipe\"\nsay 'x'\nclick 1 2") == [("say", "It's a 5\" pipe"), ("say", "x"), ("click", "")]
     assert read('say "Hello\nclick 1 2\ndone "ok"') == [("say", "Hello"), ("click", ""), ("done", "ok")]
     assert read('say "Hello\nworld') == [("say", "Hello\nworld")]
+    assert read('type 5" monitor\npress enter') == [("type", '5" monitor'), ("press", "")]
+    assert read('say "Screens\n- the 5" one\n- the 7" one"\ndone "ok"') == [("say", 'Screens\n- the 5" one\n- the 7" one'), ("done", "ok")]
+    assert read('label 10 20 "two\nlines" ttl=0\ndone "ok"') == [("label", "two\nlines"), ("done", "ok")]
 
 
 def test_mixed_up_replies_cost_nothing_that_was_right_in_them(tmp_path):
