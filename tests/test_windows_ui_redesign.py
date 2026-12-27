@@ -1358,6 +1358,72 @@ def test_caption_refresh_updates_ink_without_resetting_click_through(monkeypatch
     client._set_click_through.assert_called_once_with(123)
 
 
+@pytest.mark.parametrize("bar_top", (900, 0))
+@pytest.mark.parametrize("in_card", (False, True))
+def test_speech_leaves_the_answer_on_screen(monkeypatch, in_card, bar_top):
+    import queue
+    import threading
+    from unittest.mock import MagicMock, Mock
+
+    def window():
+        win = MagicMock()
+        win.winfo_reqwidth.return_value, win.winfo_reqheight.return_value = 300, 50
+        return win
+
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(miniskydive_win.time, "monotonic", clock)
+    monkeypatch.setattr(ui_components, "_set_image", Mock())
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.theme_pref, client.ui_language_pref = "glass", "en"
+    client.p, client.tk, client.root, client.canvas = client._palette(), MagicMock(), Mock(), MagicMock()
+    client._sp, client._rich_ui, client.route_replies_to_captions = round, True, not in_card
+    client._area, client._bar_xy, client._dock_x = (0, 0, 1920, 1080), (600, bar_top), 600
+    client._bar_w, client._bar_h = 560, 52
+    client._drawer_win = client._reply_win = client._caption_win = client._heard_win = None
+    client._ink_items, client._ink_layers, client._text_layers = [], [], []
+    client._caption_ids, client._cursor_item_ids = [], []
+    client._caption_expiry = client._cursor_expiry = client._reply_expiry = 0.0
+    client.ui_queue, client.stop_flag, client._post_net = queue.Queue(), threading.Event(), Mock()
+    client._floating_window = window
+    for name in ("_panel", "_card_header", "_font", "_tick_rich_waveform", "_follow_pointer"):
+        setattr(client, name, MagicMock())
+    client._label = lambda *_args, **_kw: MagicMock()
+
+    def recv(*event):
+        client.ui_queue.put(event)
+        client._ui_tick()
+
+    answer = lambda: client._reply_win if in_card else client._caption_win  # noqa: E731
+    new_request = ("ink", {"shape": "clear", "params": {"keep_pinned": True}})
+    recv("say", "It is 25 degrees")
+    first, place = answer(), answer().geometry.call_args
+    recv("heard", "and tomorrow")
+    heard = client._heard_win
+    heard.winfo_reqheight.return_value = 200
+    recv("heard", "and tomorrow in Seoul " * 40)  # a long speech does not take the answer's card either
+    recv(*new_request)
+    assert answer() is first and client._heard_win is heard
+    first.destroy.assert_not_called()
+    assert first.geometry.call_args == place  # the answer stays where it is being read
+    top, height = (int(place.args[0].split("+")[2]), 50)
+    heard_top = int(heard.geometry.call_args.args[0].split("+")[2])
+    assert heard_top + 200 <= top or heard_top >= top + height
+
+    clock.return_value += 5
+    recv("say", "Tomorrow: 27 degrees")
+    assert answer() and client._heard_win is heard  # a new answer replaces the old one only
+    clock.return_value += 2
+    client._ui_tick()
+    assert answer() and client._heard_win is None
+
+    recv("heard", "stop")
+    client._on_stop_clicked()
+    assert client._caption_win is None and client._heard_win  # Stop still takes the caption away
+    recv("say", "Stopped")
+    recv("ink", {"shape": "clear", "params": {}})
+    assert client._caption_win is None
+
+
 def test_typography_keeps_ink_color_and_aligned_baselines():
     # Use ASCII here so this also runs on builders without Windows CJK fonts.
     for appearance in ("light", "dark", "glass"):

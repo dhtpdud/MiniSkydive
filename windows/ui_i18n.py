@@ -43,7 +43,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_unmute": "Unmute microphone",
         # Cards & drawers
         "card_reply_kicker": "MiniSkydive",
-        "card_voice_kicker": "LIVE VOICE",
         "btn_restart_admin": "Restart as admin",
         "drawer_api_title": "API & Model",
         "lbl_llm_url": "API base URL",
@@ -299,7 +298,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_unmute": "开启麦克风",
         # Cards & drawers
         "card_reply_kicker": "MiniSkydive",
-        "card_voice_kicker": "实时语音",
         "btn_restart_admin": "以管理员身份重启",
         "drawer_api_title": "API 与模型",
         "lbl_llm_url": "接口地址",
@@ -554,7 +552,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_unmute": "마이크 켜기",
         # Cards & drawers
         "card_reply_kicker": "MiniSkydive",
-        "card_voice_kicker": "실시간 음성",
         "btn_restart_admin": "관리자 권한으로 다시 시작",
         "drawer_api_title": "API 및 모델",
         "lbl_llm_url": "API 주소",

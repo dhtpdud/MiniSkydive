@@ -237,7 +237,7 @@ def test_a_thought_never_hides_an_answer(monkeypatch):
         return client.canvas.create_text.call_args.kwargs["text"]
 
     assert caption_after("thought", "Reading\nthe menu") == "💭 Reading the menu"
-    assert caption_after("say", "🎙 open it") == "🎙 open it"
+    assert caption_after("heard", "open it") == "🎙 open it"
     assert caption_after("thought", "생각" * 100) == "💭 " + ("생각" * 60)[:119] + "…"
     assert caption_after("say", "Done") == "Done" == caption_after("thought", "too late")
     clock.return_value += 8  # the answer has faded
