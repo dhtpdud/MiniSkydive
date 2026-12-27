@@ -1011,7 +1011,7 @@ def _after_action(monkeypatch, tmp_path, timeline: list[tuple[float, Any]], *, l
         ImageDraw.Draw(im).rectangle((x, 4, x + 6, 10), fill=(130, 130, 130))
         return im
 
-    def thumbnail() -> Image.Image:
+    def thumbnail(_monitor) -> Image.Image:
         im = screen().convert("L")
         time.sleep(0.02)
         return im
@@ -1082,7 +1082,7 @@ def test_full_wait_when_a_change_cannot_tell(monkeypatch, tmp_path, timeline, ho
 
 
 def test_click_waits_in_full_when_the_screen_cannot_be_read(monkeypatch, tmp_path):
-    def locked() -> Image.Image:
+    def locked(_monitor) -> Image.Image:
         raise RuntimeError("desktop is locked")
 
     monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", locked)

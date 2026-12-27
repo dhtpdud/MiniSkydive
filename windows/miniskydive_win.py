@@ -38,12 +38,15 @@ from skydive_agent.actions.windows_executor import (
     WindowsExecutor,
     capture_windows_screen,
     enable_windows_dpi_awareness,
+    get_windows_monitors,
     get_windows_primary_bounds,
+    get_windows_virtual_bounds,
     is_windows_admin_or_high_integrity,
     mark_overlay_window,
     recent_synthetic_esc,
     relaunch_windows_as_admin,
     show_overlays_to_recorders,
+    windows_monitor_at,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.dpapi import dpapi as _dpapi
@@ -366,6 +369,8 @@ class _FramePublisher:
         # Both the video loop and the on-demand response use this path.
         # Keep the JPEG and its reference paired while websocket.send yields.
         async with self._lock:
+            if frame.bounds != (self.latest and self.latest.bounds):  # before the picture, which is nothing but a JPEG
+                await self._ws.send(json.dumps({"type": "media.monitor", "data": {"bounds": frame.bounds}}))
             self._seq += 1
             frame = replace(frame, seq=self._seq)
             await self._ws.send(
@@ -385,6 +390,11 @@ def _session_task_id(payload: dict[str, Any]) -> str | None:
 
 
 class MiniSkydiveWindowsClient(RichWindowsUIMixin):
+    # The overlay covers all monitors. One to the left of or above the primary has negative positions, so this is where the
+    # top left corner of the overlay is on the desktop.
+    screen_x = screen_y = 0
+    _area = (0, 0, 0, 0)  # the monitor with the floating bar, without its taskbar: left, top, right, bottom
+
     def __init__(
         self,
         ws_url: str,
@@ -441,7 +451,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.status_label = "Connecting"
         self.executor = WindowsExecutor(coord_space="pixel")
 
-        _, _, self.screen_w, self.screen_h = get_windows_primary_bounds()
+        self._monitors = get_windows_monitors()
+        self.screen_x, self.screen_y, self.screen_w, self.screen_h = get_windows_virtual_bounds()
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
         self.root.overrideredirect(True)
@@ -475,11 +486,12 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.root.update_idletasks()
         req_w = int(getattr(self.bar_frame, "winfo_reqwidth", lambda: 0)() or 0)
         req_h = int(getattr(self.bar_frame, "winfo_reqheight", lambda: 0)() or 0)
-        max_w = max(360, self.screen_w - self._sp(32))
+        _, _, width, height = get_windows_primary_bounds()
+        max_w = max(360, width - self._sp(32))
         bar_w = min(max_w, max(self._sp(660), req_w + self._sp(180)))
         bar_h = max(self._sp(54), req_h + self._sp(8))
-        bx = max(16, (self.screen_w - bar_w) // 2)
-        by = max(32, self.screen_h - bar_h - self._sp(64))
+        bx = max(16, (width - bar_w) // 2)
+        by = max(32, height - bar_h - self._sp(64))
         self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
 
     def _build_floating_bar(self) -> None:
@@ -589,7 +601,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         ov = tk.Toplevel(self.root)
         ov.overrideredirect(True)
         ov.attributes("-topmost", True)
-        ov.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
+        ov.geometry(f"{self.screen_w}x{self.screen_h}+{self.screen_x}+{self.screen_y}")
         ov.configure(bg=TRANSPARENT_KEY)
         if sys.platform == "win32":
             ov.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
@@ -600,6 +612,31 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._refresh_overlay_platform_mask()
         if callable(getattr(self.root, "after", None)):
             self.root.after(80, self._refresh_overlay_platform_mask)
+
+    def _bar_monitor(self) -> tuple[int, int, int, int]:
+        """The monitor that the agent sees, unless it asks for another one."""
+        return windows_monitor_at(*self._area[:2]).bounds
+
+    def _on_overlay(self, data: dict[str, Any]) -> tuple[int, int, int, int]:
+        """Where the monitor that a position was read from is on the overlay: left, top, width, height."""
+        x, y, w, h = data.get("bounds") or (self.screen_x, self.screen_y, self.screen_w, self.screen_h)
+        return x - self.screen_x, y - self.screen_y, w, h
+
+    def _watch_monitors(self) -> None:
+        """Keep up with monitors that are plugged in, unplugged, moved or set to another resolution."""
+        try:
+            monitors = get_windows_monitors()
+            if monitors != self._monitors:
+                self._monitors = monitors
+                self.screen_x, self.screen_y, self.screen_w, self.screen_h = get_windows_virtual_bounds()
+                self.canvas.configure(width=self.screen_w, height=self.screen_h)
+                self.overlay_win.geometry(f"{self.screen_w}x{self.screen_h}+{self.screen_x}+{self.screen_y}")
+                if self._rich_ui and not self._dragging:
+                    self._area = self._work_area(*self._bar_xy)
+                    self._settle_bar()
+        finally:
+            if not self.stop_flag.is_set():
+                self.root.after(1000, self._watch_monitors)
 
     def _on_drag_start(self, event: Any) -> None:
         self._dragging = False
@@ -968,10 +1005,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         win.update_idletasks()
         req_w = int(getattr(win, "winfo_reqwidth", lambda: 0)() or 0)
         req_h = int(getattr(win, "winfo_reqheight", lambda: 0)() or 0)
-        dlg_w = min(max(380, self.screen_w - sp(40)), max(sp(520), req_w + sp(24)))
-        dlg_h = min(max(360, self.screen_h - sp(40)), max(sp(440), req_h + sp(20)))
-        dx = max(20, (self.screen_w - dlg_w) // 2)
-        dy = max(20, (self.screen_h - dlg_h) // 2)
+        _, _, width, height = get_windows_primary_bounds()
+        dlg_w = min(max(380, width - sp(40)), max(sp(520), req_w + sp(24)))
+        dlg_h = min(max(360, height - sp(40)), max(sp(440), req_h + sp(20)))
+        dx = max(20, (width - dlg_w) // 2)
+        dy = max(20, (height - dlg_h) // 2)
         win.geometry(f"{dlg_w}x{dlg_h}+{dx}+{dy}")
         if callable(getattr(win, "minsize", None)):
             win.minsize(min(dlg_w, sp(480)), min(dlg_h, req_h + sp(12) if req_h else dlg_h))
@@ -1095,15 +1133,16 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._caption_ids.clear()
         if not text.strip():
             return
-        cx = self.screen_w // 2
-        cy = self.screen_h - 148
+        _, _, width, height = get_windows_primary_bounds()
+        cx = width // 2 - self.screen_x
+        cy = height - 148 - self.screen_y
         tid = self.canvas.create_text(
             cx,
             cy,
             text=text.strip(),
             fill="#F8FAFC",
             font=("Segoe UI", 13, "bold"),
-            width=min(760, self.screen_w - 120),
+            width=min(760, width - 120),
             justify="center",
         )
         bbox = self.canvas.bbox(tid) or (cx - 160, cy - 20, cx + 160, cy + 20)
@@ -1135,20 +1174,22 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             style[key] = contrast if value is True else _resolve_hex_color(value, contrast) if value else None
         if params.get("shadow") is None and not (style["bg"] or style["outline"] or style["glow"]):
             style["shadow"] = contrast  # Bare letters must stay readable on any background
-        px = min(28 * self.dpi_scale, max(17 * self.dpi_scale, self.screen_w / 83))
+        mon_x, mon_y, mon_w, mon_h = self._on_overlay(params)
+        mon_x, mon_y = mon_x + self.screen_x, mon_y + self.screen_y  # on the desktop, like the windows of the labels
+        px = min(28 * self.dpi_scale, max(17 * self.dpi_scale, mon_w / 83))
         if params.get("nsize"):
-            px = max(8.0, min(float(self.screen_h), params["nsize"] * self.screen_h))
-        style["wrap"] = params.get("nwrap") and params["nwrap"] * self.screen_w
-        style["spacing"] = params.get("nspacing") and params["nspacing"] * self.screen_h
+            px = max(8.0, min(float(mon_h), params["nsize"] * mon_h))
+        style["wrap"] = params.get("nwrap") and params["nwrap"] * mon_w
+        style["spacing"] = params.get("nspacing") and params["nspacing"] * mon_h
         anchor = params.get("anchor") or "nw"
         side = "" if anchor == "center" else anchor
 
         if sys.platform == "win32" and getattr(self, "_rich_ui", False):
             try:
-                image, pad = ui_text.render(text, px, (self.screen_w, self.screen_h), style)
+                image, pad = ui_text.render(text, px, (mon_w, mon_h), style)
                 w, h = image.width - 2 * pad, image.height - 2 * pad
-                left = x - w * (0 if "w" in side else 1 if "e" in side else .5)
-                top = y - h * (0 if "n" in side else 1 if "s" in side else .5)
+                left = x + self.screen_x - w * (0 if "w" in side else 1 if "e" in side else .5)
+                top = y + self.screen_y - h * (0 if "n" in side else 1 if "s" in side else .5)
                 # A label repeated on the spot, or a new one at the same point (a countdown), replaces the old one.
                 # Passing text does not replace text the user asked to keep.
                 for old, box in self._text_layers:
@@ -1158,8 +1199,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         old.close()
                 self._text_layers = [(layer, box) for layer, box in self._text_layers if layer.hwnd]
                 bar_x, bar_y = self._bar_xy
-                bx, by = ui_text.place(left, top, w, h, (self.screen_w, self.screen_h), [
-                    (bar_x, bar_y, bar_x + self._bar_w, bar_y + self._bar_h), *(box for _, box in self._text_layers)])
+                taken = [(bar_x, bar_y, bar_x + self._bar_w, bar_y + self._bar_h), *(box for _, box in self._text_layers)]
+                bx, by = ui_text.place(left - mon_x, top - mon_y, w, h, (mon_w, mon_h), [
+                    (l - mon_x, t - mon_y, r - mon_x, b - mon_y) for l, t, r, b in taken])
+                bx, by = bx + mon_x, by + mon_y
                 layer = ui_text.TextLayer(
                     self.root, image, bx - pad, by - pad, opacity=params.get("opacity") or 1.0,
                     anim=(params.get("anim") or "fade") if motion_enabled() else "none", ttl=ttl_s)
@@ -1174,7 +1217,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                        ("underline", style["underline"]), ("overstrike", style["strike"])) if on]
         tid = self.canvas.create_text(
             x, y, text=text, fill=fill, font=(style["font"] or "Segoe UI", -round(px), " ".join(faces) or "normal"),
-            anchor=anchor, justify=style["align"] or "left", width=round(style["wrap"] or self.screen_w * .9))
+            anchor=anchor, justify=style["align"] or "left", width=round(style["wrap"] or mon_w * .9))
         ids = [tid]
         if style["bg"]:
             bbox = self.canvas.bbox(tid) or (x, y, x + 80, y + 24)
@@ -1199,8 +1242,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             ttl_s = math.inf
 
         color = _resolve_hex_color(data.get("color"), "#FFB547" if shape == "marker" else "#FF685C")
-        fw = float(params.get("frame_w") or self.screen_w)
-        fh = float(params.get("frame_h") or self.screen_h)
+        mon_x, mon_y, mon_w, mon_h = self._on_overlay(params)
+        fw = float(params.get("frame_w") or mon_w)
+        fh = float(params.get("frame_h") or mon_h)
 
         if shape == "label":
             txt = str(params.get("text", "")).strip()
@@ -1209,10 +1253,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             nx = params.get("nx")
             ny = params.get("ny")
             if nx is not None and ny is not None:
-                lx, ly = int(float(nx) * self.screen_w), int(float(ny) * self.screen_h)
+                lx, ly = int(float(nx) * mon_w), int(float(ny) * mon_h)
             else:
-                lx = int(float(params.get("x", 0)) / max(1.0, fw) * self.screen_w)
-                ly = int(float(params.get("y", 0)) / max(1.0, fh) * self.screen_h)
+                lx = int(float(params.get("x", 0)) / max(1.0, fw) * mon_w)
+                ly = int(float(params.get("y", 0)) / max(1.0, fh) * mon_h)
+            lx, ly = mon_x + min(lx, mon_w - 1), mon_y + min(ly, mon_h - 1)
             if data.get("ttl_ms") is None:  # Text needs time to be read
                 ttl_s = max(10.0, min(40.0, len(txt) / 10))
             self._show_label(txt, lx, ly, data.get("color"), params, ttl_s)
@@ -1223,28 +1268,28 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         if npts:
             for pair in npts:
                 if len(pair) >= 2:
-                    pts.extend((int(float(pair[0]) * self.screen_w), int(float(pair[1]) * self.screen_h)))
+                    pts.extend((mon_x + int(float(pair[0]) * mon_w), mon_y + int(float(pair[1]) * mon_h)))
         else:
             for pair in params.get("points") or []:
                 if len(pair) >= 2:
                     pts.extend((
-                        int(float(pair[0]) / max(1.0, fw) * self.screen_w),
-                        int(float(pair[1]) / max(1.0, fh) * self.screen_h),
+                        mon_x + int(float(pair[0]) / max(1.0, fw) * mon_w),
+                        mon_y + int(float(pair[1]) / max(1.0, fh) * mon_h),
                     ))
         if len(pts) >= 4:
             fill = _resolve_hex_color(params["fill"], color) if params.get("fill") else None
             if sys.platform == "win32" and getattr(self, "_rich_ui", False):
                 try:
-                    image, left, top = ui_ink.render(list(zip(pts[::2], pts[1::2])), (self.screen_w, self.screen_h), {
+                    image, left, top = ui_ink.render([(x - mon_x, y - mon_y) for x, y in zip(pts[::2], pts[1::2])], (mon_w, mon_h), {
                         "tool": params.get("tool") or shape, "color": color, "fill": fill,
                         "gradient": params.get("gradient") and _resolve_hex_color(params["gradient"], color),
-                        "width": float(params["nwidth"]) * self.screen_h if params.get("nwidth") else None})
+                        "width": float(params["nwidth"]) * mon_h if params.get("nwidth") else None})
                     # Under the bar and its glass, so a picture never hides the Stop button
                     glass = getattr(self.root, "glass_surface", None)
                     bar = glass and glass.hwnd or ctypes.windll.user32.GetParent(self.root.winfo_id())
                     layer = ui_text.TextLayer(
-                        self.root, image, left, top, below=bar, opacity=float(params.get("opacity") or 1),
-                        anim="fade" if motion_enabled() else "none", ttl=ttl_s)
+                        self.root, image, left + mon_x + self.screen_x, top + mon_y + self.screen_y, below=bar,
+                        opacity=float(params.get("opacity") or 1), anim="fade" if motion_enabled() else "none", ttl=ttl_s)
                     self._ink_layers = [old for old in self._ink_layers if old.hwnd]
                     layer.lasting = 20 < ttl_s < math.inf
                     for old in self._ink_layers:  # A picture stays whole, however long it took to paint
@@ -1531,7 +1576,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 "width_pt": self.screen_w,
                                 "height_pt": self.screen_h,
                                 "scale": 1.0,
-                                "origin": [0, 0],
+                                "origin": [self.screen_x, self.screen_y],
                             }],
                         },
                     }))
@@ -1555,12 +1600,14 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
                     async def screen_loop() -> None:
                         prev_gray: np.ndarray | None = None
+                        prev_bounds = None
                         last_emit = 0.0
                         while not self.stop_flag.is_set():
                             # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
                             # so manual text tasks have an initial screen reference, then suspend passive capture
-                            # until Live is resumed (on-demand `media.frame.request` remains active!).
-                            if not self.live_on and frames.latest is not None:
+                            # until Live is resumed (on-demand `media.frame.request` remains active!), or until the
+                            # floating bar is moved to another monitor.
+                            if not self.live_on and frames.latest is not None and frames.latest.bounds in (None, self._bar_monitor()):
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -1577,19 +1624,21 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     max_edge=self.max_edge,
                                     jpeg_quality=self.jpeg_quality,
                                     seq=0,  # Assigned by the publisher if the frame is sent.
+                                    bounds=self._bar_monitor(),
                                 )
                             except Exception:
                                 continue
                             with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
                                 gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16)
                             now = time.monotonic()
-                            if not self.live_on:
+                            moved = prev_gray is not None and frame.bounds != prev_bounds  # the bar, so nothing has changed
+                            if not self.live_on or moved:
                                 ratio = 0.0
                             else:
                                 ratio = _compute_masked_screen_diff(prev_gray, gray)
                                 if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
                                     continue
-                            prev_gray = gray
+                            prev_gray, prev_bounds = gray, frame.bounds
                             last_emit = now
                             await frames.publish(
                                 frame, "media.frame.meta", display=1, width=frame.width,
@@ -1706,14 +1755,17 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     t_exec0 = time.perf_counter()
                                     if parsed is not None:
                                         tgt = item.get("target")
-                                        f_ref = frames.latest
+                                        # The screenshot it was chosen from: the latest one may show another monitor
+                                        shown = item.get("shown")
+                                        f_ref = ScreenFrame(b"", **shown) if shown else frames.latest
                                         if tgt and f_ref and f_ref.width > 0:
-                                            rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
-                                            ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
+                                            mon_x, mon_y, mon_w, mon_h = self._on_overlay({"bounds": f_ref.bounds})
+                                            rx = mon_x + int(float(tgt.get("x", 0)) / f_ref.width * mon_w)
+                                            ry = mon_y + int(float(tgt.get("y", 0)) / f_ref.height * mon_h)
                                             self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
                                             if parsed.verb in ("click", "double_click", "right_click", "drag"):
                                                 self.ui_queue.put(("ripple", (rx, ry)))
-                                        res = await self.executor.execute(parsed, frames.latest)
+                                        res = await self.executor.execute(parsed, f_ref)
                                         ok, err = res.ok, res.error
                                         if not ok and err and "Windows UIPI" in str(err):
                                             self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
@@ -1785,8 +1837,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")
                                 if isinstance(nx_val, (int, float)) and isinstance(ny_val, (int, float)):
-                                    cx = int(float(nx_val) * self.screen_w)
-                                    cy = int(float(ny_val) * self.screen_h)
+                                    mon_x, mon_y, mon_w, mon_h = self._on_overlay(d)
+                                    cx = mon_x + int(float(nx_val) * mon_w)
+                                    cy = mon_y + int(float(ny_val) * mon_h)
                                     self.ui_queue.put(("cursor", (cx, cy, str(d.get("verb") or "move"))))
                             elif etype == "error":
                                 err_msg = str(d.get("message") or "").strip()
@@ -1802,6 +1855,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         max_edge=self.max_edge,
                                         jpeg_quality=self.jpeg_quality,
                                         seq=0,
+                                        bounds=self._bar_monitor(),
                                     )
                                     await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
                                 except Exception:
@@ -1831,6 +1885,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self.root.after(40, self._ui_tick)
+        self.root.after(1000, self._watch_monitors)
         self.root.mainloop()
         self.stop_flag.set()
 

@@ -752,8 +752,12 @@ def capture_platform_screen(
     seq: int = 0,
     adb_serial: str = "",
     adb_path: str = "adb",
+    bounds: tuple[int, int, int, int] | None = None,
 ) -> ScreenFrame:
-    """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB)."""
+    """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB).
+
+    `bounds`: which display, on Windows. None = the primary one.
+    """
     resolved = normalize_device_target(target)
     if resolved == "android":
         from .android_executor import capture_android_screen
@@ -768,7 +772,7 @@ def capture_platform_screen(
     if resolved == "windows":
         from .windows_executor import capture_windows_screen
 
-        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, bounds=bounds)
     if resolved == "linux":
         from .linux_executor import capture_linux_screen
 

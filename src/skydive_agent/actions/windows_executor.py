@@ -29,7 +29,7 @@ from contextlib import suppress
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 from PIL import Image
 
@@ -703,7 +703,7 @@ def get_windows_primary_bounds() -> tuple[int, int, int, int]:
 def get_windows_virtual_bounds() -> tuple[int, int, int, int]:
     """Return `(vx, vy, vw, vh)` across the entire Windows virtual desktop."""
     if sys.platform != "win32":
-        return (0, 0, 1920, 1080)
+        return get_windows_primary_bounds()
     enable_windows_dpi_awareness()
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
@@ -713,6 +713,69 @@ def get_windows_virtual_bounds() -> tuple[int, int, int, int]:
     if vw <= 0 or vh <= 0:
         return get_windows_primary_bounds()
     return (vx, vy, vw, vh)
+
+
+class WindowsMonitor(NamedTuple):
+    bounds: tuple[int, int, int, int]  # x, y, width, height on the virtual desktop. Left of or above the primary: negative
+    work: tuple[int, int, int, int]  # left, top, right, bottom without the taskbar
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("bounds", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
+def get_windows_monitors() -> list[WindowsMonitor]:
+    """Every display, the primary one first and the others from left to right."""
+    found: list[tuple[bool, WindowsMonitor]] = []
+
+    def visit(handle: int, _hdc: int, _rect: int, _param: int) -> bool:
+        info = _MonitorInfo(ctypes.sizeof(_MonitorInfo))
+        if user32.GetMonitorInfoW(wintypes.HMONITOR(handle), ctypes.byref(info)):
+            b, w = info.bounds, info.work
+            found.append((not info.flags & 1, WindowsMonitor(  # MONITORINFOF_PRIMARY
+                (b.left, b.top, b.right - b.left, b.bottom - b.top), (w.left, w.top, w.right, w.bottom))))
+        return True
+
+    if sys.platform == "win32":
+        enable_windows_dpi_awareness()
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        with suppress(AttributeError):
+            user32.EnumDisplayMonitors(None, None, ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
+                wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.c_void_p, wintypes.LPARAM)(visit), 0)
+    if not found:
+        x, y, w, h = get_windows_primary_bounds()
+        return [WindowsMonitor((x, y, w, h), (x, y, x + w, y + h))]
+    return [monitor for _, monitor in sorted(found)]
+
+
+def windows_monitor_at(x: float, y: float) -> WindowsMonitor:
+    """The display at a point of the desktop, or the nearest one."""
+    def away(monitor: WindowsMonitor) -> float:
+        left, top, w, h = monitor.bounds
+        return max(left - x, 0, x - left - w + 1) ** 2 + max(top - y, 0, y - top - h + 1) ** 2
+
+    return min(get_windows_monitors(), key=away)
+
+
+def windows_front_bounds() -> tuple[int, int, int, int] | None:
+    """The display with the window that is in front. None: that is the bare desktop, or MiniSkydive itself."""
+    if sys.platform != "win32":
+        return None
+    user32, rect, name = ctypes.windll.user32, wintypes.RECT(), ctypes.create_unicode_buffer(32)  # type: ignore[attr-defined]
+    front = wintypes.HWND(user32.GetForegroundWindow())
+    user32.GetClassNameW(front, name, 32)
+
+    def program(window: wintypes.HWND) -> int:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        return pid.value
+
+    # The user has just typed into the floating bar. It is not marked itself, but other windows of the app always are
+    if any(user32.GetPropW(wintypes.HWND(own), _OVERLAY_PROP) and program(wintypes.HWND(own)) == program(front) for own in _windows_to_skip()):
+        return None
+    if name.value in ("Progman", "WorkerW") or user32.IsIconic(front) or not user32.GetWindowRect(front, ctypes.byref(rect)):
+        return None
+    return windows_monitor_at((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2).bounds
 
 
 def check_windows_permissions() -> dict[str, Any]:
@@ -759,9 +822,9 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
-def _grab_primary_display(shrink: int = 1) -> Image.Image:
-    """Copy the primary display with GDI, keeping one pixel in `shrink` each way."""
-    _, _, w, h = get_windows_primary_bounds()
+def _grab_display(bounds: tuple[int, int, int, int], shrink: int = 1) -> Image.Image:
+    """Copy a display with GDI, keeping one pixel in `shrink` each way."""
+    x, y, w, h = bounds
     out_w, out_h = max(1, w // shrink), max(1, h // shrink)
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
@@ -793,10 +856,10 @@ def _grab_primary_display(shrink: int = 1) -> Image.Image:
     old_obj = gdi32.SelectObject(hdc_mem, hbmp)
     try:
         if shrink == 1:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT)
         else:
             gdi32.SetStretchBltMode(hdc_mem, 3)  # COLORONCOLOR: skip pixels instead of averaging them
-            ok = gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_screen, 0, 0, w, h, SRCCOPY)
+            ok = gdi32.StretchBlt(hdc_mem, 0, 0, out_w, out_h, hdc_screen, x, y, w, h, SRCCOPY)
         if not ok:
             raise RuntimeError("Win32 BitBlt failed")
         buf_bytes = ctypes.string_at(bits_ptr.value, out_w * out_h * 4)
@@ -869,24 +932,27 @@ class _MagImageHeader(ctypes.Structure):
 
 
 class _Magnifier(threading.Thread):
-    """Screenshots without chosen windows, through a magnifier control that is never shown.
+    """Screenshots without chosen windows, through magnifier controls that are never shown.
 
-    Creating the control takes 0.1 s or more, so one is kept. Only the thread that created it may use it, and that
-    thread has to pump messages, or other programs that broadcast a message would wait for it.
+    Creating the first one takes 0.1 s or more, so they are kept: one for each size, as Windows crashes the process when
+    a control that was used is resized. It also crashes for a picture that spans displays, and a second thread like this
+    gets no pictures. Only the thread that created a control may use it, and that thread has to pump messages, or other
+    programs that broadcast a message would wait for it.
     """
 
     _WM_APP = 0x8000
 
     def __init__(self) -> None:
         super().__init__(name="overlay-free-capture", daemon=True)
-        self.jobs: queue.SimpleQueue[tuple[Future[Image.Image], int, int, list[int]]] = queue.SimpleQueue()
+        self.jobs: queue.SimpleQueue[tuple[Future[Image.Image], tuple[int, int, int, int], list[int]]] = queue.SimpleQueue()
         self.ready = threading.Event()
         self.start()
 
-    def grab(self, w: int, h: int, skip: list[int]) -> Image.Image:
+    def grab(self, bounds: tuple[int, int, int, int], skip: list[int]) -> Image.Image:
+        """`bounds`: of one display."""
         self.ready.wait(3)
         job: Future[Image.Image] = Future()
-        self.jobs.put((job, w, h, skip))
+        self.jobs.put((job, bounds, skip))
         post = ctypes.windll.user32.PostThreadMessageW  # type: ignore[attr-defined]
         if not self.is_alive() or not post(self.native_id, self._WM_APP, 0, 0):
             raise RuntimeError("The magnifier thread is not running")
@@ -899,10 +965,6 @@ class _Magnifier(threading.Thread):
             user.CreateWindowExW.restype = wintypes.HWND
             if not mag.MagInitialize():
                 return
-            # LAYERED | TOOLWINDOW | NOACTIVATE, popup, not visible
-            host = user.CreateWindowExW(0x08080080, "Static", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
-            control = wintypes.HWND(user.CreateWindowExW(
-                0, "Magnifier", "", 0x50000000, 0, 0, 1, 1, wintypes.HWND(host), None, None, None))
             shot: list[Image.Image] = []
 
             def scaled(_hwnd, src, header, _dst, _dst_header, _unclipped, _clipped, _dirty) -> bool:
@@ -913,8 +975,15 @@ class _Magnifier(threading.Thread):
             callback = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
                 wintypes.BOOL, wintypes.HWND, ctypes.c_void_p, _MagImageHeader, ctypes.c_void_p, _MagImageHeader,
                 wintypes.RECT, wintypes.RECT, wintypes.HANDLE)(scaled)
-            if not control or not mag.MagSetImageScalingCallback(control, callback):
-                return
+
+            @lru_cache(maxsize=None)
+            def control_for(w: int, h: int) -> Any:
+                # LAYERED | TOOLWINDOW | NOACTIVATE, popup, not visible
+                host = user.CreateWindowExW(0x08080080, "Static", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
+                control = wintypes.HWND(user.CreateWindowExW(
+                    0, "Magnifier", "", 0x50000000, 0, 0, w, h, wintypes.HWND(host), None, None, None))
+                mag.MagSetImageScalingCallback(control, callback)
+                return control
         finally:
             self.ready.set()
 
@@ -923,11 +992,11 @@ class _Magnifier(threading.Thread):
             if msg.hWnd or msg.message != self._WM_APP:
                 user.DispatchMessageW(ctypes.byref(msg))
                 continue
-            job, w, h, skip = self.jobs.get()
+            job, (x, y, w, h), skip = self.jobs.get()
             shot.clear()
-            user.SetWindowPos(control, None, 0, 0, w, h, 0x14)  # NOZORDER | NOACTIVATE
+            control = control_for(w, h)
             if (mag.MagSetWindowFilterList(control, 0, len(skip), (wintypes.HWND * len(skip))(*skip))  # 0: exclude
-                    and mag.MagSetWindowSource(control, wintypes.RECT(0, 0, w, h)) and shot and shot[0].size == (w, h)):
+                    and mag.MagSetWindowSource(control, wintypes.RECT(x, y, x + w, y + h)) and shot and shot[0].size == (w, h)):
                 job.set_result(shot[0])
             else:
                 job.set_exception(RuntimeError("The magnifier returned no picture"))
@@ -936,35 +1005,40 @@ class _Magnifier(threading.Thread):
 _magnifier = lru_cache(maxsize=1)(_Magnifier)
 
 
-def _grab_without_overlays() -> Image.Image | None:
-    """The primary display without the marked windows. None = none is open, or they cannot be left out."""
+def _grab_without_overlays(bounds: tuple[int, int, int, int]) -> Image.Image | None:
+    """A display without the marked windows. None = none is open, or they cannot be left out."""
     rgb: Image.Image | None = None
     try:
         for _ in range(3):
             rgb, skip = None, _windows_to_skip()
             if not skip:
                 break
-            _, _, w, h = get_windows_primary_bounds()
             # shortcut: past 24 windows the lowest ones stay in the picture. Join labels too if so many show up at once
-            rgb = _magnifier().grab(w, h, skip[:_MAX_SKIPPED_WINDOWS])
+            rgb = _magnifier().grab(bounds, skip[:_MAX_SKIPPED_WINDOWS])
             if set(_windows_to_skip()) <= set(skip):  # Otherwise a new stroke or caption may have slipped in
                 break
     except Exception:  # A picture with our own overlay in it beats none
-        rgb = None
+        return None
     return rgb
 
 
-def capture_windows_thumbnail() -> Image.Image:
-    """Quarter-size grayscale copy of the primary display, to notice changes: much cheaper than a screenshot.
+def _display(bounds: tuple[int, int, int, int] | None) -> tuple[int, int, int, int]:
+    """`bounds`, or the primary display if there is none (any more) with these."""
+    return bounds if bounds and any(m.bounds == bounds for m in get_windows_monitors()) else get_windows_primary_bounds()
+
+
+def capture_windows_thumbnail(bounds: tuple[int, int, int, int] | None = None) -> Image.Image:
+    """Quarter-size grayscale copy of a display (None = the primary one), to notice changes: much cheaper than a screenshot.
 
     Without our own captions and drawings: one that appears just then is not the result of a click.
     """
     if sys.platform != "win32":
         raise RuntimeError("capture_windows_thumbnail is only available on Windows")
     enable_windows_dpi_awareness()
-    whole = _grab_without_overlays()
+    bounds = _display(bounds)
+    whole = _grab_without_overlays(bounds)
     if whole is None:
-        return _grab_primary_display(shrink=4).convert("L")
+        return _grab_display(bounds, shrink=4).convert("L")
     return whole.resize((whole.width // 4, whole.height // 4), Image.Resampling.NEAREST).convert("L")
 
 
@@ -974,29 +1048,30 @@ def capture_windows_screen(
     jpeg_quality: int = 65,
     seq: int = 0,
     edit: Callable[[Image.Image], Image.Image] | None = None,
+    bounds: tuple[int, int, int, int] | None = None,
 ) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
+    """Capture one Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
 
-    `edit` changes the full-size picture before it is scaled down.
+    `edit` changes the full-size picture before it is scaled down. `bounds`: of the display, None = the primary one.
     """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
-    rgb = _grab_without_overlays()
+    bounds = _display(bounds)
+    rgb = _grab_without_overlays(bounds)
     try:
         if rgb is None:
             import mss  # type: ignore[import-not-found]
 
             with mss.mss() as sct:
-                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                raw = sct.grab(mon)
+                raw = sct.grab(dict(zip(("left", "top", "width", "height"), bounds)))
                 rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 
     if rgb is None:
-        rgb = _grab_primary_display()
+        rgb = _grab_display(bounds)
     if edit is not None:
         rgb = edit(rgb)
 
@@ -1012,7 +1087,7 @@ def capture_windows_screen(
 
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
+    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq, bounds=bounds)
 
 
 def map_windows_coords(
@@ -1023,8 +1098,8 @@ def map_windows_coords(
     primary_bounds: tuple[int, int, int, int],
     coord_space: str = "pixel",
 ) -> tuple[int, int]:
-    """Map model coordinates (`0..frame.width` or `0..1000`) to primary Windows display pixels."""
-    ox, oy, pw, ph = primary_bounds
+    """Map model coordinates (`0..frame.width` or `0..1000`) to pixels of the display on `frame`, or else the primary one."""
+    ox, oy, pw, ph = frame.bounds if frame is not None and frame.bounds else primary_bounds
     pw, ph = max(1, pw), max(1, ph)
     if coord_space == "pixel" and frame is not None and frame.width > 0 and frame.height > 0:
         # The wire protocol maps 1000 to the last pixel, not the frame extent.

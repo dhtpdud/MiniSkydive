@@ -16,7 +16,7 @@ import os
 import threading
 import time
 from ctypes import wintypes as w
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 
@@ -119,11 +119,9 @@ class UsersDesk(Desk):
         """Whether a mouse button, Alt or the Windows key is down, or has been since the last call: they may go to another window."""
         return any([self._u.GetAsyncKeyState(key) & 0x8001 for key in (0x01, 0x02, 0x12, 0x5B, 0x5C)])
 
-    def area(self) -> Rect:
-        """The primary display without the taskbar."""
-        r = w.RECT()
-        self._u.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)  # SPI_GETWORKAREA
-        return r.left, r.top, r.right, r.bottom
+    def areas(self) -> list[Rect]:
+        """The displays without their taskbars, the primary one first."""
+        return [monitor.work for monitor in win.get_windows_monitors()]
 
     def _rects(self, handle: int) -> tuple[Rect, Rect]:
         """As Windows moves it, and as it is seen: without its invisible border."""
@@ -630,10 +628,16 @@ class UsersRoom(Room):
         if not self.shared or not any(self._foreign(agent, x.handle) for x in self.desk.windows()):
             return frame
         with Image.open(io.BytesIO(frame.jpeg_bytes)) as picture:
-            covered = self._cover(agent, picture.convert("RGB"))
+            covered = self._cover(agent, picture.convert("RGB"), frame.bounds)
         out = io.BytesIO()
         covered.save(out, "JPEG", quality=65)
-        return ScreenFrame(out.getvalue(), frame.width, frame.height, frame.seq, frame.ts)
+        return replace(frame, jpeg_bytes=out.getvalue())
+
+    def front(self, agent: str) -> tuple[int, int, int, int] | None:
+        """The monitor with the window that this lead has in front."""
+        rect = next((x.rect for x in self.desk.windows()
+                     if self._owner.get(x.handle) == agent and not (x.minimized or x.popup or x.parent)), None)
+        return rect and win.windows_monitor_at((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2).bounds
 
     # What the task manager does with the windows
 
@@ -651,11 +655,24 @@ class UsersRoom(Room):
             return self._also[name]
         raise ValueError(f"there is no window {name}")
 
-    def _percent(self, rect: Rect) -> list[int]:
-        left, top, right, bottom = self.desk.area()
+    @staticmethod
+    def _percent(rect: Rect, area: Rect) -> list[int]:
+        left, top, right, bottom = area
         wide, high = right - left, bottom - top
         return [round(100 * v) for v in (
             (rect[0] - left) / wide, (rect[1] - top) / high, (rect[2] - rect[0]) / wide, (rect[3] - rect[1]) / high)]
+
+    def _spot(self, rect: Rect) -> dict[str, Any]:
+        """The place of a window on the display that shows most of it."""
+        areas = self.desk.areas()
+
+        def shown(area: Rect) -> int:
+            wide, high = (min(rect[i + 2], area[i + 2]) - max(rect[i], area[i]) for i in (0, 1))
+            return max(0, wide) * max(0, high)
+
+        n = max(range(len(areas)), key=lambda i: shown(areas[i]))
+        percent = self._percent(rect, areas[n])
+        return {"place": percent, "where": _where(percent), **({"monitor": n + 1} if len(areas) > 1 else {})}
 
     async def windows(self) -> list[dict[str, Any]]:
         """Front to back, as the task manager is told of them."""
@@ -673,8 +690,8 @@ class UsersRoom(Room):
                 past = self._past.get(x.handle, _Past())
                 one = {"window": self._name(x.handle), "title": title[:80], "app": self.desk.program(x.pid),
                        "lead": self._owner.get(x.handle), "used by": past.agent,
-                       "place": "minimized" if x.minimized else self._percent(x.rect),
-                       "where": "nowhere to be seen" if x.minimized else _where(self._percent(x.rect)), "you may close it": x.handle in self._opened}
+                       **({"place": "minimized", "where": "nowhere to be seen"} if x.minimized else self._spot(x.rect)),
+                       "you may close it": x.handle in self._opened}
                 if x.handle in covered:
                     one["covered by"] = self._name(covered[x.handle])
                 if past.pages:
@@ -698,12 +715,15 @@ class UsersRoom(Room):
                 self._past[handle] = _Past(pages=[what[:100]])
             return self._name(handle)
 
-    async def place(self, name: str, percent: list[float]) -> str:
-        """`percent`: left, top, width and height, of the screen without the taskbar. Returns what it has become."""
+    async def place(self, name: str, percent: list[float], monitor: int = 1) -> str:
+        """`percent`: left, top, width and height, of the display without the taskbar. Returns what it has become."""
         x, y, wide, high = (min(100.0, max(0.0, float(v))) for v in percent)
         if wide < 5 or high < 5:
             raise ValueError("that is too small")
-        left, top, right, bottom = self.desk.area()
+        areas = self.desk.areas()
+        if not 1 <= monitor <= len(areas):
+            raise ValueError(f"there is no monitor {monitor}, only {len(areas)}")
+        left, top, right, bottom = areas[monitor - 1]
         kx, ky = (right - left) / 100, (bottom - top) / 100
         rect = (round(left + x * kx), round(top + y * ky), round(left + min(100, x + wide) * kx), round(top + min(100, y + high) * ky))
         await self._user_has_typed()
@@ -715,7 +735,8 @@ class UsersRoom(Room):
             if (owner := self._owner.get(handle)) is not None and now != before:
                 self._moved[owner] = time.time()
             await asyncio.sleep(_REDRAW_S)
-            return f"{self._percent(now)}, {_where(self._percent(now))}"
+            percent = self._percent(now, areas[monitor - 1])
+            return f"{percent}, {_where(percent)}{f' of monitor {monitor}' if len(areas) > 1 else ''}"
 
     def _holds_work(self, handle: int) -> bool:
         browser = any(x.handle == handle and self._is_browser(x) for x in self.desk.windows())

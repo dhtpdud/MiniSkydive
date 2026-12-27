@@ -96,7 +96,7 @@ def _play_lanes(song: dict[str, Any], alive: Callable[[], bool]) -> None:
     rows = abs(line - start)
     if rows < 100:
         raise RuntimeError("FROM_Y (where notes appear) and LINE_Y (where they must be hit) are too close together")
-    left = max(0, min(xs) - 2)
+    left = max(get_windows_virtual_bounds()[0], min(xs) - 2)
     columns = [[max(0, x + side - left) for side in range(-2, 3)] for x in xs]
     order = -1 if line > start else 1  # the row next to the line comes first
     region = ScreenRegion(left, min(start, line), max(xs) + 3 - left, rows)

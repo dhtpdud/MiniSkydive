@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+from ..actions.windows_executor import get_windows_monitors
 from ..config import ModeProfile
 from ..context import saved_notes
 from ..context.memory import SharedKVCacheMemory32K
@@ -261,13 +262,13 @@ class TaskManager:
             x["task"], was = names.get(x.pop("lead")), names.get(x.pop("used by"))
             if was not in (None, x["task"]):
                 x["was used by task"] = was
+        picture = await self._crew.picture()
         prompt = (
             f"[{format_ts()}]\n{news}\n\nTasks, the newest last:\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tasks)
-            + "\nWindows, front to back:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in windows)
+            + self._monitors(picture) + "\nWindows, front to back:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in windows)
             + "\nAnswer with the JSON only."
         )
-        frame = await self._crew.picture()
-        call = asyncio.create_task(self._llm.reflect_low_thinking(self.memory.messages_with_ephemeral_user(prompt, frame=frame)))
+        call = asyncio.create_task(self._llm.reflect_low_thinking(self.memory.messages_with_ephemeral_user(prompt, frame=picture)))
         more = asyncio.create_task(self._more.wait())
         try:
             await asyncio.wait({call, more}, return_when=asyncio.FIRST_COMPLETED)
@@ -288,10 +289,21 @@ class TaskManager:
             actions = None
         if not isinstance(actions, list):  # and it is not kept, or the next one would be like it
             raise _NoAnswer
-        self.memory.append_user(prompt, frame=frame, tag="manager_request")
+        self.memory.append_user(prompt, frame=picture, tag="manager_request")
         self.memory.append_assistant(reply, tag="manager_reply")
         self.memory.prune_old_images(keep_recent_frames=_KEEP_IMAGES)
         return actions
+
+    def _monitors(self, picture: ScreenFrame | None) -> str:
+        areas = self._crew.room.desk.areas()
+        if len(areas) < 2:
+            return ""
+        sizes = ", ".join(f"{n}{' (primary)' if n == 1 else ''} from X {left} to {right}, Y {top} to {bottom}"
+                          for n, (left, top, right, bottom) in enumerate(areas, 1))
+        shown = [m.bounds for m in get_windows_monitors()]
+        seen = f"The picture shows only monitor {shown.index(picture.bounds) + 1}. " if picture and picture.bounds in shown else ""
+        return (f"\nThe user has {len(areas)} monitors, and tasks can use all of them: each sees the one with its own window. As they are arranged: {sizes}. {seen}"
+                "`place` takes \"monitor\": NUMBER too, and its percent are of that one; without it the primary monitor is meant.")
 
     @staticmethod
     def _for_nobody(actions: list[Any]) -> str:
@@ -372,7 +384,10 @@ class TaskManager:
             at = action.get("at")
             if not (isinstance(at, list) and len(at) == 4 and all(type(v) in (int, float) for v in at)):
                 raise ValueError("`at` is [LEFT, TOP, WIDTH, HEIGHT]")
-            return f"it is at {await self._crew.room.place(window or '', at)}"
+            monitor = action.get("monitor") or 1
+            if type(monitor) is not int:
+                raise ValueError("`monitor` is a number")
+            return f"it is at {await self._crew.room.place(window or '', at, monitor)}"
         if op == "close":
             try:
                 await self._crew.room.close(window or "", sure=action.get("sure") is True and window in self._asked_about)

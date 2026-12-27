@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -44,7 +45,7 @@ from ..actions.parser import (
     parse_action_line,
     parse_agents_directive,
 )
-from ..actions.windows_executor import capture_windows_thumbnail, quick_open_target
+from ..actions.windows_executor import capture_windows_thumbnail, get_windows_monitors, quick_open_target, windows_front_bounds
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..audio.wake import SpeakerVerifier
@@ -63,7 +64,7 @@ if TYPE_CHECKING:
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open"})
-_LOOKUP_VERBS = frozenset({"open_skill", "find_old"})  # The model needs their result before it can go on
+_LOOKUP_VERBS = frozenset({"open_skill", "find_old", "monitor"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
@@ -192,6 +193,11 @@ class SkyDiveRuntime:
         self._fresh_frame_provider = fresh_frame_provider
 
         self._latest_frame: ScreenFrame | None = None
+        # The monitor that the task at work sees: the one it began on (with the floating bar) until it asks for another.
+        # One of several tasks sees the one with its own window: `TaskCrew.view_of`
+        self.looks_at: tuple[int, int, int, int] | None = None
+        self.looks_away = False  # it has asked for a monitor that its window is not on
+        self.front_bounds: Callable[[], tuple[int, int, int, int] | None] = windows_front_bounds  # the monitor with its window
         self._initial_frame_recorded: bool = False
         self._frame_seq: int = getattr(self.history, "last_frame_seq", 0)
         if self.cfg.context.restore_recent_memory and hasattr(self.history, "build_startup_digest"):
@@ -327,14 +333,7 @@ class SkyDiveRuntime:
                     draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 32, 32))
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=65)
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=w,
-                    height=h,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                ), pt
+                return replace(frame, jpeg_bytes=buf.getvalue(), width=w, height=h, mime_type="image/jpeg", saved_path=None), pt
         except Exception:
             return frame, pt
 
@@ -352,14 +351,8 @@ class SkyDiveRuntime:
                 im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=jpeg_quality)
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=im.width,
-                    height=im.height,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                )
+                return replace(
+                    frame, jpeg_bytes=buf.getvalue(), width=im.width, height=im.height, mime_type="image/jpeg", saved_path=None)
         except Exception:
             return frame
 
@@ -477,6 +470,7 @@ class SkyDiveRuntime:
             seq=seq,
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
+            bounds=self.looks_at,
         )
 
     @property
@@ -577,14 +571,7 @@ class SkyDiveRuntime:
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
         self._frame_seq += 1
-        sequenced = ScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
-            seq=self._frame_seq,
-            ts=frame.ts,
-            mime_type=frame.mime_type,
-        )
+        sequenced = replace(frame, seq=self._frame_seq, saved_path=None)
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
         self._notify_frame_sync(saved, label)
@@ -596,11 +583,11 @@ class SkyDiveRuntime:
         try:
             async with asyncio.timeout(max_s):
                 try:
-                    before = still = await asyncio.to_thread(capture_windows_thumbnail)
+                    before = still = await asyncio.to_thread(capture_windows_thumbnail, self.looks_at)
                     still_since = time.monotonic()
                     while True:
                         taken_at = time.monotonic()
-                        now = await asyncio.to_thread(capture_windows_thumbnail)
+                        now = await asyncio.to_thread(capture_windows_thumbnail, self.looks_at)
                         if _changed_share(still, now) >= _SCREEN_STILL:
                             still, still_since = now, taken_at
                         elif taken_at - still_since >= _CLICK_QUIET_S and _changed_share(before, now) >= _CLICK_MIN_CHANGE:
@@ -610,6 +597,48 @@ class SkyDiveRuntime:
                     await asyncio.sleep(max_s)  # Ended by the timeout
         except TimeoutError:
             pass
+
+    def _look_at_monitor(self, cmd: ActionCommand) -> ActionResult:
+        """The `monitor` command. Until the task ends or gives it again, all screenshots are of that monitor."""
+        monitors, number = get_windows_monitors() if self._latest_frame and self._latest_frame.bounds else [], cmd.args["number"]
+        if not 1 <= number <= len(monitors):
+            return ActionResult(command=cmd, ok=False, error=f"there is no monitor {number}")
+        if not self.cfg.agent.dry_run:
+            self.look_at(monitors[number - 1].bounds)
+            self.looks_away = self.looks_at != self.front_bounds()
+        return ActionResult(command=cmd)
+
+    def look_at(self, bounds: tuple[int, int, int, int]) -> None:
+        if bounds != self.looks_at:
+            self.looks_at = bounds
+            self._live_stream_frames.clear()  # they show the other monitor
+            self._live_stream_notes.clear()
+
+    def _monitor_note(self, frame: ScreenFrame, *, whole: bool) -> str:
+        """Which of the user's monitors the screenshot shows, if there are several."""
+        monitors = [m.bounds for m in get_windows_monitors()] if frame.bounds else []
+        if len(monitors) < 2 or frame.bounds not in monitors:
+            return ""
+
+        def name(bounds: tuple[int, int, int, int]) -> str:
+            n = monitors.index(bounds)
+            return f"monitor {n + 1}{' (primary)' if n == 0 else ''}"
+
+        def side(bounds: tuple[int, int, int, int]) -> str:
+            x, y = ((bounds[i] + bounds[i + 2] / 2) - (frame.bounds[i] + frame.bounds[i + 2] / 2) for i in (0, 1))
+            return ("right of" if x > 0 else "left of") if abs(x) >= abs(y) else ("below" if y > 0 else "above")
+
+        note = f"This screenshot shows only {name(frame.bounds)}."
+        if whole:
+            others = ", ".join(f"{name(b)} {side(b)} it" for b in monitors if b != frame.bounds)
+            note += (f" The user also has {others}. If the request is about another one, or what you need is not here, emit `monitor N` as the "
+                     "only line: you then see and use that one until you emit it again. `hotkey win+shift+left` or `win+shift+right` moves "
+                     "the active window to the next monitor; `drag` cannot. Between requests you watch only the one with the floating bar, so "
+                     "if the user wants another one watched, tell them to drag the bar there.")
+        front = self.front_bounds()
+        if front in monitors and front != frame.bounds:
+            note += f" The active window is on {name(front)}: `monitor {monitors.index(front) + 1}` shows it."
+        return note + "\n"
 
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         return self._capture_if_enabled(label)
@@ -1085,14 +1114,7 @@ class SkyDiveRuntime:
         if self._latest_frame is not None and compact.jpeg_bytes == self._latest_frame.jpeg_bytes:
             return self._latest_frame
         self._frame_seq += 1
-        sequenced = ScreenFrame(
-            jpeg_bytes=compact.jpeg_bytes,
-            width=compact.width,
-            height=compact.height,
-            seq=self._frame_seq,
-            ts=compact.ts,
-            mime_type=compact.mime_type,
-        )
+        sequenced = replace(compact, seq=self._frame_seq, saved_path=None)
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
         return saved
@@ -1144,17 +1166,7 @@ class SkyDiveRuntime:
         compacted: list[ScreenFrame] = []
         for fr in picked[:-1]:
             c = cls._downscale_frame(fr, 640, jpeg_quality=50)
-            compacted.append(
-                ScreenFrame(
-                    jpeg_bytes=c.jpeg_bytes,
-                    width=c.width,
-                    height=c.height,
-                    seq=fr.seq,
-                    ts=fr.ts,
-                    mime_type=c.mime_type,
-                    saved_path=fr.saved_path,
-                )
-            )
+            compacted.append(replace(c, saved_path=fr.saved_path))
         compacted.append(picked[-1])
         return compacted[0], compacted[1:]
 
@@ -1165,6 +1177,8 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
     ) -> None:
         """Feed visual screen changes directly into an active inference loop."""
+        if self.looks_at is not None and frame.bounds != self.looks_at:
+            return  # the user has moved the floating bar, or the task works on another monitor
         if not self._live_stream_frames or frame.jpeg_bytes != self._live_stream_frames[-1].jpeg_bytes:
             self._live_stream_frames.append(frame)
             if len(self._live_stream_frames) > 24:
@@ -1280,6 +1294,7 @@ class SkyDiveRuntime:
         all_steps: list[dict[str, Any]] = []
         acted_any = (not proactive_watch) and (not early_partial)
         request = goal  # `goal` also carries what was heard since
+        began_on = None  # the monitor
         try:
             # Short utterances often reach final ASR without an intermediate partial.
             # Use the same clear grammar without needing a frame or model request, and open what the user has named.
@@ -1307,20 +1322,14 @@ class SkyDiveRuntime:
                 self._show_routes(goal)
                 self._show_skills(goal)
 
+            self.looks_at, self.looks_away = None, False
             # Capture/prepare initial screenshot for this turn
             if instant:
                 initial_frame = None
             elif proactive_watch and watch_frame is not None:
                 compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
                 self._frame_seq += 1
-                compact = ScreenFrame(
-                    jpeg_bytes=compact.jpeg_bytes,
-                    width=compact.width,
-                    height=compact.height,
-                    seq=self._frame_seq,
-                    ts=compact.ts,
-                    mime_type=compact.mime_type,
-                )
+                compact = replace(compact, seq=self._frame_seq, saved_path=None)
                 initial_frame = self.history.save_frame(compact, label="watch")
                 self._latest_frame = initial_frame
             elif early_partial:
@@ -1342,7 +1351,7 @@ class SkyDiveRuntime:
                     and self._frame_provider is not None
                 ):
                     cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
-                    if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
+                    if cand is not None and cand.bounds == self._latest_frame.bounds and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                         initial_frame = self._latest_frame
                     else:
                         initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
@@ -1350,6 +1359,7 @@ class SkyDiveRuntime:
                     initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
             else:
                 initial_frame = self._latest_frame
+            began_on = self.looks_at = initial_frame.bounds if initial_frame is not None else None
 
             burst_steps = 0
             planned_at = 0  # step of the last planner check
@@ -1439,9 +1449,10 @@ class SkyDiveRuntime:
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
                         return ""
+                    monitor = self._monitor_note(fr, whole=step == 1)
                     if self.cfg.agent.coord_space == "pixel":
-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
-                    return "Coordinates: normalized 0..1000.\n"
+                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{monitor}"
+                    return f"Coordinates: normalized 0..1000.\n{monitor}"
 
                 if step == 1 and instant:
                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
@@ -1719,6 +1730,8 @@ class SkyDiveRuntime:
                             )
                         elif cmd.verb in _NOTE_VERBS:
                             res = await self._change_notes(cmd, step)
+                        elif cmd.verb == "monitor":
+                            res = self._look_at_monitor(cmd)
                         elif cmd.verb in _LOOKUP_VERBS:
                             res = self._look_up(cmd)
                         elif cmd.verb == "background":
@@ -1900,6 +1913,9 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                other_monitor = bool(step_results) and step_results[-1].command.verb == "monitor"
+                if other_monitor and not had_gui_action:
+                    post_frame, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=time.time())
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
                         post_frame = await self._capture_after_wait(f"after_step_{step}")
@@ -1916,7 +1932,7 @@ class SkyDiveRuntime:
                     )
                 key_frame = post_frame if only_keys and post_frame_fresh else None
                 marker_pt: tuple[int, int] | None = None
-                if post_frame is not None and had_gui_action and not is_pure_wait:
+                if post_frame is not None and had_gui_action and not is_pure_wait and not other_monitor:
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
@@ -2155,7 +2171,7 @@ class SkyDiveRuntime:
                         memory=self.memory,
                         post_action_frame=post_frame,
                         loop_note=loop_note,
-                        frame_warning=post_action_stale_note,
+                        frame_warning=post_action_stale_note + (self._monitor_note(post_frame, whole=False) if post_frame else ""),
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
                     )
@@ -2403,6 +2419,9 @@ class SkyDiveRuntime:
             if acted_any:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
+            self.looks_at = None
+            if began_on and self._latest_frame is not None and self._latest_frame.bounds != began_on:
+                self._latest_frame = None  # the next request is about the monitor with the floating bar again
             self._current_goal = None
             self._route_in_use = None
             queued = self._pending_partial_text

@@ -49,8 +49,8 @@ class _Users(_Desk):
     def title(self, handle):
         return self.titles.get(handle, "")
 
-    def area(self):
-        return (0, 0, *SIZE)
+    def areas(self):
+        return [(0, 0, *SIZE)]
 
     def user_is_typing(self):
         return self.typing

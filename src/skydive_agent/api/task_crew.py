@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from ..actions.executor import make_platform_executor
 from ..agent.manager import TaskManager, choose_manager
 from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
+from ..actions.windows_executor import windows_front_bounds
 from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam, config_of
 from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
@@ -147,7 +148,19 @@ class TaskCrew:
         """Take a new screenshot for this lead."""
         if self.room is not None:
             await self.room.uncover(lead.name)
-        return await asyncio.to_thread(self.see, lead, await self.session._capture_fresh_frame(seq))
+        return await asyncio.to_thread(self.see, lead, await self.session.look(seq, await asyncio.to_thread(self.view_of, lead)))
+
+    def front_bounds(self, lead: Lead) -> tuple[int, int, int, int] | None:
+        """The monitor with the window that this lead works in."""
+        return windows_front_bounds() if lead is self.default and not self.shares() else self.room.front(lead.name)
+
+    def view_of(self, lead: Lead) -> tuple[int, int, int, int] | None:
+        """The monitor that this lead sees: the one with its own window, wherever that is moved, unless it asked for another."""
+        rt = lead.runtime
+        among_others = lead is not self.default or self.shares()
+        if among_others and not rt.looks_away and len(self.room.desk.areas()) > 1 and (mine := self.room.front(lead.name)):
+            rt.look_at(mine)
+        return rt.looks_at
 
     # The life of a task
 
@@ -229,11 +242,12 @@ class TaskCrew:
             asr=owner.asr,
             executor=s.executor_for(lead),
             history=history,
-            frame_provider=lambda seq: self.see(lead, s._provide_latest_frame(seq)),  # type: ignore[arg-type,return-value]
+            frame_provider=lambda seq: self.see(lead, s._provide_latest_frame(seq, self.view_of(lead))),  # type: ignore[arg-type,return-value]
             fresh_frame_provider=look,
         )
         rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
+        rt.front_bounds = functools.partial(self.front_bounds, lead)
         rt.app_control = owner.app_control
         rt.sync_target_prompt()
         rt.on_event(functools.partial(self._on_event, lead))

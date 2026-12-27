@@ -32,6 +32,7 @@ from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
     relaunch_windows_as_admin,
     show_overlays_to_recorders,
+    windows_monitor_at,
 )
 from skydive_agent.llm.claude_code import is_claude_code
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
@@ -479,13 +480,9 @@ class RichWindowsUIMixin:
             return ctypes.windll.user32.GetParent(wid) or wid
         return wid
 
-    def _work_area(self):
-        if sys.platform == "win32":
-            from ctypes.wintypes import RECT
-            rect = RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-                return rect.left, rect.top, rect.right, rect.bottom
-        return 0, 0, self.screen_w, self.screen_h
+    def _work_area(self, x=0, y=0):
+        """The monitor at this point, or the nearest one, without its taskbar. (0, 0) is on the primary one."""
+        return windows_monitor_at(x, y).work
 
     def _build_rich_floating_bar(self):
         from tkinter import font
@@ -521,7 +518,7 @@ class RichWindowsUIMixin:
         self.bar_canvas.pack(fill="both", expand=True)
         self.bar_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.bar_canvas.bind("<B1-Motion>", self._on_drag_move)
-        self.bar_canvas.bind("<ButtonRelease-1>", lambda _e: self._open_to_type() if not self._dragging else None)
+        self.bar_canvas.bind("<ButtonRelease-1>", lambda _e: self._on_drag_end(self._open_to_type))
         self._draft = tk.StringVar(master=root)
         self.entry = tk.Entry(root, textvariable=self._draft, relief="flat", highlightthickness=0,
                               bd=0, font=self._font(15))
@@ -564,7 +561,7 @@ class RichWindowsUIMixin:
         _bind_click(self._pill, self._press_pill)
         self._pill.bind("<ButtonPress-1>", self._on_drag_start)
         self._pill.bind("<B1-Motion>", self._on_drag_move)
-        self._pill.bind("<ButtonRelease-1>", lambda e: self._press_pill() if not self._dragging else None)
+        self._pill.bind("<ButtonRelease-1>", lambda _e: self._on_drag_end(self._press_pill))
         self._mic = self._label(root)
         _bind_click(self._mic, self._press_mic)
         self._hovered = None
@@ -629,7 +626,7 @@ class RichWindowsUIMixin:
         w = round(folded_w + (self._bar_w - folded_w) * amount)
         if w != self._shown_w:
             self._shown_w = w
-            self._bar_xy = min(self._dock_x, self._area[2] - w), self._bar_xy[1]
+            self._bar_xy = self._dock_x if self._dragging else min(self._dock_x, self._area[2] - w), self._bar_xy[1]
             self.root.geometry(f"+{self._bar_xy[0]}+{self._bar_xy[1]}")
         return w
 
@@ -716,7 +713,7 @@ class RichWindowsUIMixin:
             x = min(self._area[2] - win.winfo_reqwidth(), label.winfo_rootx()
                     + (label.winfo_width() - win.winfo_reqwidth()) // 2)
             y = self._bar_xy[1] - win.winfo_reqheight() - self._sp(4)
-            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            win.geometry(f"+{max(self._area[0], x)}+{max(self._area[1], y)}")
             win.deiconify()
 
         if label and (text or not self._active_drawer):
@@ -934,21 +931,37 @@ class RichWindowsUIMixin:
         return False
 
     def _rich_on_drag_move(self, event):
-        left, top, right, bottom = self._area
-        # Aim with the folded bar, so an open one can still be parked in the right corner.
-        dock = min(max(left, event.x_root - self._drag_origin[0]), right - self._folded_w)
-        x = min(dock, right - self._shown_w)
-        y = min(max(top, event.y_root - self._drag_origin[1]), bottom - self._bar_h)
-        if not self._dragging and math.dist(self._bar_xy, (dock, y)) < self._sp(3):
+        """Like any window, it stays in the hand all the way to another monitor. `_on_drag_end` puts it in full view."""
+        x, y = event.x_root - self._drag_origin[0], event.y_root - self._drag_origin[1]
+        if not self._dragging and math.dist(self._bar_xy, (x, y)) < self._sp(3):
             return
         self._dragging = True
+        # shortcut: the bar keeps the size of the monitor it started on. Draw it anew where the scaling differs, if that bothers
+        self._area = self._work_area(event.x_root, event.y_root)
         if self._motion and getattr(self.root, "glass_surface", None):
             # The refracted perimeter lags a flick, then settles after release.
             self._glint_x.speed = max(-6, min(6, (self._bar_xy[0] - x) / self._sp(4)))
             self._glint_y.speed = max(-18, min(18, (self._bar_xy[1] - y) / self.dpi_scale))
             self._animate_glass()
         self._bar_xy = x, y
-        self._dock_x = dock
+        self._dock_x = x
+        self.root.geometry(f"+{x}+{y}")
+        self._position_cards()
+
+    def _on_drag_end(self, click):
+        if self._dragging:
+            self._dragging = False
+            self._settle_bar()
+        else:
+            click()
+
+    def _settle_bar(self):
+        """Keep all of the bar on its monitor."""
+        left, top, right, bottom = self._area
+        # Aim with the folded bar, so an open one can still be parked in the right corner.
+        self._dock_x = max(left, min(self._dock_x, right - self._folded_w))
+        x, y = max(left, min(self._dock_x, right - self._shown_w)), max(top, min(self._bar_xy[1], bottom - self._bar_h))
+        self._bar_xy = x, y
         self.root.geometry(f"+{x}+{y}")
         self._position_cards()
 

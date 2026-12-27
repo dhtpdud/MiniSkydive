@@ -39,7 +39,7 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
-from skydive_agent.types import ScreenFrame
+from skydive_agent.types import ActionResult, ScreenFrame
 
 
 def _png_bytes(w: int, h: int, color: tuple[int, int, int] = (30, 140, 220)) -> bytes:
@@ -675,11 +675,11 @@ def test_the_agent_skips_overlay_windows_that_recorders_show(monkeypatch):
     monkeypatch.setattr(win_mod, "_windows_to_skip", lambda: list(range(1, 31)))
     skipped: list[list[int]] = []
 
-    def grab(w: int, h: int, skip: list[int]) -> Image.Image:
+    def grab(bounds: tuple[int, int, int, int], skip: list[int]) -> Image.Image:
         skipped.append(skip)
         if len(skipped) == 2:
             raise RuntimeError("no picture")
-        return Image.new("RGB", (w, h), (0, 200, 0))
+        return Image.new("RGB", bounds[2:], (0, 200, 0))
 
     monkeypatch.setattr(win_mod, "_magnifier", lambda: SimpleNamespace(grab=grab))
     colors = []
@@ -1310,6 +1310,20 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
         asyncio.run_coroutine_threadsafe(play_and_cancel(), server.servers[0].get_loop()).result(5.0)
         assert stopped.wait(1.0)
+
+        # The app carries a command out on the monitor that its picture showed, not on the one it has sent last
+        seen_by_hands: list[Any] = []
+
+        async def hands(cmd: Any, frame: Any) -> ActionResult:
+            seen_by_hands.append((cmd.raw, frame.width, frame.height, tuple(frame.bounds)))
+            return ActionResult(command=cmd)
+
+        beside = ScreenFrame(jpeg_bytes=b"", width=720, height=1280, bounds=(2560, -217, 1440, 2560))
+        real_hands, win_client.executor.execute = win_client.executor.execute, hands
+        asyncio.run_coroutine_threadsafe(
+            sessions[0]._wire_executor.execute(parse_action_line("click 7 9"), beside), server.servers[0].get_loop()).result(5.0)
+        win_client.executor.execute = real_hands
+        assert seen_by_hands == [("click 7 9", 720, 1280, beside.bounds)]
 
         # 5. Test Settings Dialog (`⚙`) GET + Save & Apply POST round-trip against live server!
         win_client._open_settings_dialog()

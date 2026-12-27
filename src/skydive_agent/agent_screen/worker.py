@@ -395,15 +395,15 @@ class Room:
             await asyncio.to_thread(self._step_back, agent, "look")
             return frame
 
-    def _cover(self, agent: str, screen: Image.Image) -> Image.Image:
-        """Grey out what belongs to the other agents, in a picture of the screen of any size."""
+    def _cover(self, agent: str, screen: Image.Image, bounds: tuple[int, int, int, int] | None = None) -> Image.Image:
+        """Grey out what belongs to the other agents, in a picture of any size of the display with these bounds."""
         theirs = Image.new("L", screen.size, 0)
         draw = ImageDraw.Draw(theirs)
-        _, _, width, height = self.desk.bounds()
+        x0, y0, width, height = bounds or self.desk.bounds()
         kx, ky = screen.width / width, screen.height / height
         for x in reversed(self.desk.windows()):  # from the back, so that what lies in front counts
             if not x.minimized:
-                left, top, right, bottom = x.rect
+                left, top, right, bottom = x.rect[0] - x0, x.rect[1] - y0, x.rect[2] - x0, x.rect[3] - y0
                 draw.rectangle((round(left * kx), round(top * ky), round(right * kx) - 1, round(bottom * ky) - 1),
                                fill=255 if self._foreign(agent, x.handle) else 0)
         screen.paste(_GREY, (0, 0), theirs)

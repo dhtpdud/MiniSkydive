@@ -1155,8 +1155,10 @@ def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_lea
 
     client._set_unfolded(True)
     widths()
-    client._rich_on_drag_move(SimpleNamespace(x_root=2000, y_root=450))  # an open bar can still be parked right
-    assert client._bar_xy == (440, 400) and client._dock_x == 880
+    client._work_area = lambda *_at: (0, 0, 1000, 800)
+    client._rich_on_drag_move(SimpleNamespace(x_root=2000, y_root=450))
+    client._on_drag_end(client._open_to_type)
+    assert client._bar_xy == (440, 400) and client._dock_x == 880  # an open bar can still be parked right
     client._set_unfolded(False)
     assert widths()[-1] == 120 and client._bar_xy == (880, 400)
 
