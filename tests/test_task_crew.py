@@ -514,8 +514,18 @@ def test_the_manager_can_be_another_agent_and_choose_one_for_each_task(tmp_path,
         assert choice[0].startswith("choice") and first[0].startswith("manager") and first[1] == "quick"
         models = {t.title: t.lead.runtime.llm.model for t in world.crew._tasks}
         assert models["오목"] == "clever" and models["스네이크"] == world.runtime.cfg.llm.model
+
+        def shown():
+            return [d["mode"]["mode_name"] for k, d in world.sent if k == "mode.made"]
+
+        assert shown() == ["오목 기사"] and world.cards()["오목"] == "active"  # the user can keep it at once
+        world.runtime.cfg.agent.modes.append(ModeProfile("오목 기사", "deep", "clever", use_for="오목"))  # and does
+        await world.notify_config_updated()
+        moves = world.played(OMOK)
+        await world.until(lambda: world.played(OMOK) > moves + 1)  # which does not disturb it
         await world.handle_json(json.dumps({"type": "computer.input.nack", "data": {"scope": "user"}}))
-        assert [d["mode"]["mode_name"] for k, d in world.sent if k == "mode.made"] == ["오목 기사"]  # the user can keep it
+        assert shown() == ["오목 기사"] and world.cards()["오목"] == "stopped"
+        assert not any(t.lead.runtime.agents.tried_modes() for t in world.crew._tasks)
         await world.close()
 
     asyncio.run(run())

@@ -103,6 +103,7 @@ class EngineEvent:
         "context.prefilled",
         "task.completed",
         "task.stopped",
+        "mode.made",
         "error",
     ]
     data: dict[str, Any]

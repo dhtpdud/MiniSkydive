@@ -236,6 +236,8 @@ class TaskCrew:
         try:
             if ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.notes_changed()
+            elif ev.type == "mode.made":
+                await s.emit("mode.made", **ev.data)
             elif task is None:
                 return
             elif ev.type == "action.emit":
@@ -251,7 +253,7 @@ class TaskCrew:
             elif ev.type in ("task.completed", "task.stopped"):
                 lead.working = False
                 if not self.holds_for_helpers(task):
-                    await s.show_made_modes(lead.runtime.agents)
+                    lead.runtime.agents.tried_modes()  # type: ignore[union-attr]  # nothing to tell later: the list has shown them
                     status = str(ev.data.get("status") or "stopped")
                     await s.close_card(task.id, "done" if status == "completed" else "stopped",
                                        "cancelled" if status == "stopped" else status, str(ev.data.get("reason") or status))
@@ -383,7 +385,7 @@ class TaskCrew:
         task = Task(self.session.next_task_id(), title, job, lead)
         self._tasks.append(task)
         if mode is not None and mode not in self.session.runtime.cfg.agent.modes:
-            lead.runtime.agents.tried(mode)  # type: ignore[union-attr]
+            await lead.runtime.agents.tried(mode)  # type: ignore[union-attr]
         await self.work(task, job, "task manager")
         return task.id
 

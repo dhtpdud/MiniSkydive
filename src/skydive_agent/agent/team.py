@@ -214,6 +214,7 @@ class _Floor:
         self.places = asyncio.Semaphore(1)
         self.board: dict[str, str] = {}
         self.made: dict[str, ModeProfile] = {}  # modes of the planners' own, for this session
+        self.shown: dict[str, ModeProfile] = {}  # those of them that the user has been shown
 
 
 class AgentTeam:
@@ -230,7 +231,7 @@ class AgentTeam:
         self._floor = beside._floor if beside is not None else _Floor()
         self._floor.teams.append(self)
         self._made = self._floor.made
-        self._tried: list[str] = []  # those the user has not been told of yet
+        self._tried: list[str] = []  # those the lead has not been told of yet
 
     @property
     def busy(self) -> bool:
@@ -316,13 +317,18 @@ class AgentTeam:
                     return mode, rest
         return None, job
 
-    def tried(self, mode: ModeProfile) -> None:
+    async def tried(self, mode: ModeProfile) -> None:
+        """One of the planner's own modes begins a job: show it to the user, who may keep it."""
         self._tried.append(mode.name)
+        if self._floor.shown.get(mode.name) != mode:  # only once, or one that the user has discarded would come back
+            self._floor.shown[mode.name] = mode
+            await self._owner._emit("mode.made", mode={
+                "mode_name": mode.name, "agent_mode": mode.agent_mode, "fast_profile": mode.fast_profile,
+                "planner_profile": mode.planner_profile, "use_for": mode.use_for, "common_instructions": mode.common_instructions})
 
-    def tried_modes(self) -> list[ModeProfile]:
-        """The planner's own modes that have done a job since the last time this was asked."""
-        kept = {m.name for m in self._owner.cfg.agent.modes}
-        tried, self._tried = [self._made[name] for name in dict.fromkeys(self._tried) if name not in kept], []
+    def tried_modes(self) -> list[str]:
+        """The names of the planner's own modes that have done a job since the last time this was asked."""
+        tried, self._tried = [*dict.fromkeys(self._tried)], []
         return tried
 
     async def take_back(self, request: str) -> bool:
@@ -364,7 +370,7 @@ class AgentTeam:
                 try:
                     mode, task = self.mode_of(job)
                     if mode is not None and self._made.get(mode.name) is mode:
-                        self.tried(mode)
+                        await self.tried(mode)
                     helper = _Helper(self._owner, self, name, mode)
                     helper.on_event(listen)
                     async with asyncio.timeout(_JOB_S):
