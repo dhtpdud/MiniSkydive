@@ -898,7 +898,10 @@ class SkyDiveRuntime:
         self._added.clear()
         self._current_goal = goal
         self._state = "running"
-        self.history.log_user_input(goal, source=source)
+        try:
+            self.history.log_user_input(goal, source=source)
+        except OSError as exc:  # a full disk stops the run at its first screenshot, which is reported
+            print(f"[HISTORY] Could not log the request: {type(exc).__name__}", flush=True)
         await self._emit("input.accepted", source=source, text=goal)
         self._active_task = asyncio.create_task(self._run_goal(goal, source=source, continued=continued))
         if wait:
@@ -985,10 +988,10 @@ class SkyDiveRuntime:
 
         self._cancel_event.clear()
         self._pending_partial_text = None
+        self.history.log_user_input(text, source="voice_partial")  # if that fails, nothing has begun yet
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
         self._early_on_screen = False
-        self.history.log_user_input(text, source="voice_partial")
         self._active_task = asyncio.create_task(
             self._run_goal(text, source="voice_partial", early_partial=True)
         )
@@ -1222,112 +1225,112 @@ class SkyDiveRuntime:
         early_partial: bool = False,
         continued: bool = False,
     ) -> dict[str, Any]:
-        # Short utterances often reach final ASR without an intermediate partial.
-        # Use the same clear grammar without needing a frame or model request.
-        instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
-        if not instant_clear and not self._server_len_checked:
-            self._server_len_checked = True
-            if hasattr(self.llm, "detect_max_model_len"):
-                srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
-                eff = self.memory.set_server_max_model_len(srv_len)
-                if srv_len is not None:
-                    print(
-                        f"[CONTEXT] Configured={self.cfg.context.max_tokens}, "
-                        f"server_max_model_len={srv_len} -> effective_window={eff}",
-                        flush=True,
-                    )
+        step = 0
+        all_steps: list[dict[str, Any]] = []
+        acted_any = (not proactive_watch) and (not early_partial)
+        request = goal  # `goal` also carries what was heard since
+        try:
+            # Short utterances often reach final ASR without an intermediate partial.
+            # Use the same clear grammar without needing a frame or model request.
+            instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
+            if not instant_clear and not self._server_len_checked:
+                self._server_len_checked = True
+                if hasattr(self.llm, "detect_max_model_len"):
+                    srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
+                    eff = self.memory.set_server_max_model_len(srv_len)
+                    if srv_len is not None:
+                        print(
+                            f"[CONTEXT] Configured={self.cfg.context.max_tokens}, "
+                            f"server_max_model_len={srv_len} -> effective_window={eff}",
+                            flush=True,
+                        )
 
-        if not proactive_watch and not early_partial:
-            self._tasks_processed += 1
-            self._user_request_count += 1
-            await self._emit("task.started", goal=goal, source=source)
-        keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant_clear)
-        if keeps_routes:
-            self._show_routes(goal)
-            self._show_skills(goal)
+            if not proactive_watch and not early_partial:
+                self._tasks_processed += 1
+                self._user_request_count += 1
+                await self._emit("task.started", goal=goal, source=source)
+            keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant_clear)
+            if keeps_routes:
+                self._show_routes(goal)
+                self._show_skills(goal)
 
-        # Capture/prepare initial screenshot for this turn
-        if instant_clear:
-            initial_frame = None
-        elif proactive_watch and watch_frame is not None:
-            compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
-            self._frame_seq += 1
-            compact = ScreenFrame(
-                jpeg_bytes=compact.jpeg_bytes,
-                width=compact.width,
-                height=compact.height,
-                seq=self._frame_seq,
-                ts=compact.ts,
-                mime_type=compact.mime_type,
-            )
-            initial_frame = self.history.save_frame(compact, label="watch")
-            self._latest_frame = initial_frame
-        elif early_partial:
-            # Reuse the fresh cached frame (< 3.0s old) for zero synchronous capture latency and 100% KV-cache hit!
-            # Only refresh when no frame exists yet or the cached frame is stale.
-            fresh_needed = (
-                self._latest_frame is None
-                or (time.time() - self._latest_frame.ts) >= 3.0
-            )
-            initial_frame = self._latest_frame if not fresh_needed else await asyncio.to_thread(self._capture_if_enabled, "initial")
-        elif self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None:
-            # If the user just had a fresh frame recorded (< 2.0s ago, e.g. from partial speech or live stream)
-            # and the screen has NOT visually changed, reuse it to hit 100% KV cache without re-uploading a 200KB JPEG.
-            if (
-                source == "voice"
-                and self._latest_frame is not None
-                and self._last_visual_seq_seen == self._latest_frame.seq
-                and (time.time() - self._latest_frame.ts) < 2.0
-                and self._frame_provider is not None
-            ):
-                cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
-                if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
-                    initial_frame = self._latest_frame
+            # Capture/prepare initial screenshot for this turn
+            if instant_clear:
+                initial_frame = None
+            elif proactive_watch and watch_frame is not None:
+                compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
+                self._frame_seq += 1
+                compact = ScreenFrame(
+                    jpeg_bytes=compact.jpeg_bytes,
+                    width=compact.width,
+                    height=compact.height,
+                    seq=self._frame_seq,
+                    ts=compact.ts,
+                    mime_type=compact.mime_type,
+                )
+                initial_frame = self.history.save_frame(compact, label="watch")
+                self._latest_frame = initial_frame
+            elif early_partial:
+                # Reuse the fresh cached frame (< 3.0s old) for zero synchronous capture latency and 100% KV-cache hit!
+                # Only refresh when no frame exists yet or the cached frame is stale.
+                fresh_needed = (
+                    self._latest_frame is None
+                    or (time.time() - self._latest_frame.ts) >= 3.0
+                )
+                initial_frame = self._latest_frame if not fresh_needed else await asyncio.to_thread(self._capture_if_enabled, "initial")
+            elif self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None:
+                # If the user just had a fresh frame recorded (< 2.0s ago, e.g. from partial speech or live stream)
+                # and the screen has NOT visually changed, reuse it to hit 100% KV cache without re-uploading a 200KB JPEG.
+                if (
+                    source == "voice"
+                    and self._latest_frame is not None
+                    and self._last_visual_seq_seen == self._latest_frame.seq
+                    and (time.time() - self._latest_frame.ts) < 2.0
+                    and self._frame_provider is not None
+                ):
+                    cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+                    if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
+                        initial_frame = self._latest_frame
+                    else:
+                        initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
                 else:
                     initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
             else:
-                initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
-        else:
-            initial_frame = self._latest_frame
+                initial_frame = self._latest_frame
 
-        step = 0
-        burst_steps = 0
-        planned_at = 0  # step of the last planner check
-        talk_rounds = 0
-        all_steps: list[dict[str, Any]] = []
-        burst_action_results: list[ActionResult] = []
-        any_gui_executed_in_task = False
-        ordered = False  # a job for the background, by the acting model itself
-        any_overlay_executed_in_task = False
-        active_plan = ""
-        recalled_history = ""
-        pending_fast_frame: ScreenFrame | None = None
-        pending_fast_summary = ""
-        post_action_stale_note = ""
-        recent_signatures: list[str] = []
-        recent_key_frames: list[ScreenFrame | None] = []  # the screen after each of them, None = it was not only keys
-        consecutive_waits = 0
-        from_reflect = False
-        post_think_frames: list[ScreenFrame] = []
-        final_status = "max_steps"
-        acted_any = (not proactive_watch) and (not early_partial)
-        request = goal  # `goal` also carries what was heard since
-        heard: list[str] = []
-        settled = ""  # how the request itself ended, while only what was heard since keeps the task going
+            burst_steps = 0
+            planned_at = 0  # step of the last planner check
+            talk_rounds = 0
+            burst_action_results: list[ActionResult] = []
+            any_gui_executed_in_task = False
+            ordered = False  # a job for the background, by the acting model itself
+            any_overlay_executed_in_task = False
+            active_plan = ""
+            recalled_history = ""
+            pending_fast_frame: ScreenFrame | None = None
+            pending_fast_summary = ""
+            post_action_stale_note = ""
+            recent_signatures: list[str] = []
+            recent_key_frames: list[ScreenFrame | None] = []  # the screen after each of them, None = it was not only keys
+            consecutive_waits = 0
+            from_reflect = False
+            post_think_frames: list[ScreenFrame] = []
+            final_status = "max_steps"
+            heard: list[str] = []
+            settled = ""  # how the request itself ended, while only what was heard since keeps the task going
 
-        def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
-            """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0.
+            def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
+                """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0.
 
-            Repeated keys only count if the screen is back to what it was one cycle ago: in a game or a list,
-            pressing the same key again gets somewhere.
-            """
-            for k in (1, 2, 3):
-                if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
-                    if None in key_frames[-2 * k :] or not _looks_different(key_frames[-1 - k], key_frames[-1]):
-                        return k
-            return 0
+                Repeated keys only count if the screen is back to what it was one cycle ago: in a game or a list,
+                pressing the same key again gets somewhere.
+                """
+                for k in (1, 2, 3):
+                    if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
+                        if None in key_frames[-2 * k :] or not _looks_different(key_frames[-1 - k], key_frames[-1]):
+                            return k
+                return 0
 
-        try:
             while step < self.cfg.agent.max_steps_per_task:
                 if self._cancel_event.is_set():
                     final_status = "stopped"

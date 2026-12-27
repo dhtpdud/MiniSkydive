@@ -419,9 +419,16 @@ class HistoryStore:
         with self.history_path.open("a", encoding="utf-8") as fh:  # says nothing private, and shows that a session is empty
             fh.write(f"=== SKYDIVE-AGENT SESSION {self.session_id} {event} AT {format_ts()} ===\n")
 
-    @staticmethod
-    def _append(path: Path, text: str) -> None:
+    def _ensure_folders(self) -> None:
+        """The app's own AI may have deleted them, when it was asked to delete the conversations."""
+        if not self.frames_dir.is_dir():
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                self.session_dir.chmod(0o700)
+
+    def _append(self, path: Path, text: str) -> None:
         sealed = _seal_line(text.encode())
+        self._ensure_folders()
         with path.open("ab") as fh:
             fh.write(sealed + b"\n")
 
@@ -447,6 +454,7 @@ class HistoryStore:
         ext = "png" if "png" in frame.mime_type.lower() else "jpg"
         fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
         fpath = self.frames_dir / fname
+        self._ensure_folders()
         fpath.write_bytes(seal(frame.jpeg_bytes))
         rel = f"frames/{fname}"
         self._append_line(
