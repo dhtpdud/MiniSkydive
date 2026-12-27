@@ -34,6 +34,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import (
     LineActionParser,
+    command_lines,
     hold_ms,
     known_app,
     match_instant_clear,
@@ -52,7 +53,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt, modes_prompt
-from .reflector import PostActionReflector, ReflectionReport
+from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
 if TYPE_CHECKING:
     from .team import AgentTeam
@@ -94,6 +95,10 @@ _DEEP_OUTPUT = (
     + "or only `escalate \"what to inspect\"` when you need a shell command or the archived memory "
     "(never output `noop` to a direct user request). No prose."
 )
+_NOT_A_COMMAND = (
+    "{mode} That was not a command, so nothing has been done. You are the one who acts now, not the planner: your reply is carried out "
+    "line by line, so you need no tools for it. Answer the message before it again, with command lines and nothing else."
+)
 _SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
 _BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = _UNSEEN_VERBS | {"say", "label", "caption", "done", "noop", "escalate"}
@@ -105,6 +110,16 @@ _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never 
 _CLICK_QUIET_S = 0.04  # How long it must hold still
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
+
+
+def _plan_in(reply: str) -> list[ActionCommand] | None:
+    """What to do now, if the acting model has answered in the planner's format: [] = its plan is more than commands. None = it has not."""
+    try:
+        commands = command_lines(parse_reflection_json(reply).next_action_plan)
+    except ValueError:
+        return None
+    first = next((n for n, c in enumerate(commands) if c.verb not in _NON_GUI_VERBS), len(commands))
+    return commands[:first + 1]  # it has to see what the first one on the screen does
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -1682,15 +1697,38 @@ class SkyDiveRuntime:
                         cmd_queue.put_nowait(instant_clear)
                     else:
                         stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
-                        async for delta in stream(action_messages):
-                            if self._cancel_event.is_set():
+                        for again in (False, True):
+                            given, head, held = False, "", ""  # held back: a line of the planner's format may look like a command
+                            async for delta in stream(action_messages):
+                                if self._cancel_event.is_set():
+                                    break
+                                raw_chunks.append(delta)
+                                head = (head + delta).lstrip()[:7]
+                                if head.startswith(("{", "```json")):
+                                    held += delta
+                                    continue
+                                for cmd in parser.feed(delta):
+                                    given = True
+                                    cmd_queue.put_nowait(cmd)
+                            reply = "".join(raw_chunks).strip()
+                            planned = _plan_in(reply) if held else None
+                            if planned is None and not self._cancel_event.is_set():
+                                for cmd in [*parser.feed(held), *parser.flush()]:
+                                    given = True
+                                    cmd_queue.put_nowait(cmd)
+                            if given or not reply or ephemeral_probe or self._cancel_event.is_set():
                                 break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set():
-                            for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                            # What was no command is not kept: a model that sees it among its earlier replies writes the next one like it
+                            raw_chunks.clear()
+                            parser = LineActionParser()
+                            if planned:
+                                raw_chunks.append("\n".join(c.raw for c in planned))
+                                for cmd in planned:
+                                    cmd_queue.put_nowait(cmd)
+                                break
+                            if not again:
+                                action_messages = [*action_messages, {"role": "assistant", "content": reply},
+                                                   {"role": "user", "content": _NOT_A_COMMAND.format(mode=mode_tag)}]
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:

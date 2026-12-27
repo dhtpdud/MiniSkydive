@@ -508,6 +508,21 @@ _DSML_PARAM_RE = re.compile(
 )
 
 
+# `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
+_NOTHING_ELSE_RE = re.compile(
+    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?"
+    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSR]\d+|\w+=\S+))*""",
+    re.IGNORECASE,
+)
+
+
+def command_lines(text: str) -> list[ActionCommand]:
+    """The commands in `text`, if it is nothing else but them."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.strip().startswith("```")]
+    commands = [parse_action_line(line) if _NOTHING_ELSE_RE.fullmatch(_clean_line(line)) else None for line in lines]
+    return [] if None in commands else commands  # type: ignore[return-value]
+
+
 def parse_agents_directive(plan: str) -> list[str] | None:
     """The jobs of a planner's `run_agents`, one per line; [] for `stop_agents`. None = neither."""
     m = re.match(r"\s*`*(run_agents|stop_agents)\b[`:]*(.*)", plan or "", re.IGNORECASE | re.DOTALL)

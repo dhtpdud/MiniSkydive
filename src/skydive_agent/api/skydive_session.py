@@ -422,7 +422,7 @@ class _SkydiveWireExecutor:
 
     async def _open(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if self._session.crew.shares():
-            return await open_page(cmd, self._local_executor().execute)
+            return await open_page(cmd, self._local_executor().execute, in_front=self._session.crew.room.in_own_browser)
         return await self._local_executor().execute(cmd, frame)
 
     async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -768,6 +768,7 @@ class SkydiveAppSession:
         # Last voice command, so speech that continues it extends it instead of replacing it
         self._voice_goal: str = ""
         self._voice_task_id: str | None = None
+        self._voice_to_manager = False  # that command went to the task manager
         self._voice_began_at: float = 0.0
         self._voice_ended_at: float = 0.0
         self._called_at: float = -math.inf  # the wake word was said on its own and no command has followed yet
@@ -789,7 +790,13 @@ class SkydiveAppSession:
         return _SkydiveWireExecutor(self, lead)
 
     async def _look_for_default(self, seq: int) -> ScreenFrame | None:
-        return await asyncio.to_thread(self.crew.see, self.crew.default, await self._capture_fresh_frame(seq))
+        return await self.crew.look(self.crew.default, seq)
+
+    @property
+    def hears_user(self) -> bool:
+        """The user is speaking, or what was said is still being recognized. A voice without words for so long is a noise."""
+        words = self._last_partial_text or time.monotonic() - self._speech_started_at < 1.5
+        return self._asr_in_flight > 0 or bool((self._awake or self._called_now) and self.runtime.vad.in_speech and words)
 
     def next_task_id(self) -> str:
         self._task_serial += 1
@@ -1384,6 +1391,7 @@ class SkydiveAppSession:
         while not lead.runtime.is_idle or self._asr_in_flight or self.runtime.vad.in_speech or self.crew.deciding:
             await asyncio.sleep(0.5)
         task = self.crew.task_of(lead)
+        self.crew.found(lead, reports)
         text = _AGENT_REPORTS.format(request=task.request if task else request, reports=reports)
         if names := await self.show_made_modes(lead.runtime.agents):
             text += _MODES_MADE.format(names=names)
@@ -1394,7 +1402,8 @@ class SkydiveAppSession:
 
     async def _to_task_manager(self, text: str, *, sure: bool = True, whole: bool = False) -> bool:
         """Something is going on already, so the task manager decides what becomes of this. False = nothing is."""
-        if not self.crew.takes_requests or _STOP_PHRASE_RE.fullmatch(text):
+        # The last task may have ended since it heard the first part of this
+        if not (self.crew.takes_requests or whole and self._voice_to_manager) or _STOP_PHRASE_RE.fullmatch(text):
             return False
         if clear := match_instant_clear(text):
             await self._wire_executor.execute(clear, None)
@@ -1434,7 +1443,8 @@ class SkydiveAppSession:
                 pass
         if source != "voice":
             self._pending_asr_elapsed_ms = None
-            self._voice_goal = ""
+            if not (self._voice_to_manager and source in ("agents", "task manager")):  # else the user may still be speaking to the manager
+                self._voice_goal = ""
         # The same task goes on: take it out first, so it is not reported as superseded
         card = continues or card
         notes = self._tasks.pop(card, {}).get("notes", []) if card else []
@@ -1541,6 +1551,8 @@ class SkydiveAppSession:
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
                 whole = partial if command is not None else self._with_previous(partial, self._speech_started_at)
+                if whole != partial and self._voice_to_manager:
+                    return
                 if await self._dictate(whole, started_at=self._speech_started_at, continues=whole != partial):
                     return
 
@@ -1636,7 +1648,7 @@ class SkydiveAppSession:
                             return
                         sure = not live or called or started_at - self._called_at <= _CALL_S or goal != transcript
                         # The rest of a command goes where its first part went
-                        if (goal == transcript or self._voice_task_id is None) and await self._to_task_manager(
+                        if (goal == transcript or self._voice_to_manager) and await self._to_task_manager(
                             goal, sure=sure, whole=goal != transcript
                         ):
                             print("[ASR] For the task manager", flush=True)
@@ -1645,6 +1657,7 @@ class SkydiveAppSession:
                             if goal == transcript:
                                 self._voice_began_at = started_at
                             self._voice_goal, self._voice_ended_at, self._voice_task_id = goal, ended_at, None
+                            self._voice_to_manager = True
                             return
                         # A running task goes on and judges for itself whether this was meant for it, unless that is
                         # certain: called by the wake word, a stop phrase, or the rest of the command
@@ -1657,6 +1670,7 @@ class SkydiveAppSession:
                             print("[ASR] Heard while working", flush=True)
                             return
                         self._called_at = -math.inf
+                        self._voice_to_manager = False
                         if goal == transcript:
                             self._voice_task_id = None
                             self._voice_began_at = started_at
@@ -1782,8 +1796,9 @@ class SkydiveAppSession:
                         self._cancel_partial_asr()
                         if self._awake or self._called_now:
                             print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
+                        self._spawn_asr_job(ev.pcm, live=True)  # before anything waits: the task manager must not think that nobody speaks
+                        if self._awake or self._called_now:
                             await self.emit("live.activity", who="user", active=False)
-                        self._spawn_asr_job(ev.pcm, live=True)
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
@@ -1875,6 +1890,7 @@ class SkydiveAppSession:
                     self.runtime.cfg.agent.dry_run = True
                     if self.runtime.agents is not None:
                         await self.runtime.agents.stop()
+                    self._voice_goal = ""  # nothing goes on with what was said before
                     await self.crew.stop("drive_consent_revoked")
                     await self._close_active_tasks("stopped", outcome="cancelled", reason="drive_consent_revoked")
                     self.runtime.sync_target_prompt()

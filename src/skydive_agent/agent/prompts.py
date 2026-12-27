@@ -217,10 +217,12 @@ TASKS_PROMPT = """
 
 SEVERAL TASKS AT ONCE: other agents may lead other tasks of the user on this screen while you work on yours, taking turns with you at the same mouse and keyboard.
 - Work only in your own window. What is grey in a screenshot belongs to another task or to the user: leave it alone, whatever your request says about the rest of the screen. If your own task needs an app that the user had open already, bring it up with `open_app`.
-- The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were."""
+- The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were. If its place is grey, another window covers it for a moment: `wait`, it is brought forward. Never open a second one for that.
+- Stay in the window you have: `open_url` and `open_app` with a browser use it again."""
 
 LEAD_PROMPT = """
-- You lead one task that the task manager has given you. You may have parts of it done in the background, but only you judge whether that helps: for a small task, or one that goes on in your window (a game, a document), call nobody. Do this task only. When it is done, tell the user the result yourself, in one `say` right before `done`. Until then, `say` only what the user has to know or decide, never what you are doing or your single moves."""
+- You lead one task that the task manager has given you. You may have parts of it done in the background, but only you judge whether that helps: for a small task, or one that goes on in your window (a game, a document), call nobody. Do this task only. When it is done, tell the user the result yourself, in one `say` right before `done`. Until then, `say` only what the user has to know or decide, never what you are doing or your single moves.
+- A game is played alone or against the computer, never against people online, unless the user asks for that."""
 
 
 def agents_list(agent: AgentConfig) -> tuple[str, str]:

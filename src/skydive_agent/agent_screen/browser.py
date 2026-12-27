@@ -100,6 +100,8 @@ class _Chrome:
                     find_browser(), "--headless=new", "--remote-debugging-pipe",
                     f"--remote-debugging-io-pipes={handles[0]},{handles[1]}", f"--user-data-dir={self._profile}",
                     "--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-extensions", "--no-startup-window",
+                    # If the app runs as administrator, Chrome would end and start itself anew without, and the pipes would be lost
+                    "--do-not-de-elevate",
                 ],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles}),
@@ -124,6 +126,8 @@ class _Chrome:
                     *messages, rest = (rest + chunk).split(b"\0")
                     for message in messages:
                         self._loop.call_soon_threadsafe(self._take, json.loads(message))
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self._process.wait(2)
             self._loop.call_soon_threadsafe(self._lost)
 
     def _take(self, message: dict[str, Any]) -> None:
@@ -139,6 +143,7 @@ class _Chrome:
 
     def _lost(self) -> None:
         self.gone = True
+        print(f"[HIDDEN BROWSER] has closed, exit code {self._process.returncode}", flush=True)
         for answer in self._answers.values():
             if not answer.done():
                 answer.set_exception(BrowserError("the hidden browser has closed"))

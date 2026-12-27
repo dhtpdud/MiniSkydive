@@ -32,6 +32,13 @@ _LINE_LIMIT = 2**26  # one printed line can hold a whole reply
 _SPARES = 2  # acting and planning may use another model or effort
 _SPARE_S = 600.0  # a spare holds about 200 MB
 
+# It is used to having tools, and `_pack` shows it the replies of both modes, the planner's JSON and the command lines
+_NO_TOOLS = (
+    "\n\nThe app reads your reply and carries it out itself. You have no tools here and need none, so never say that you cannot act: "
+    "write the reply. <your_earlier_reply> holds what you have answered so far, sometimes as the planner and sometimes as the one who acts. "
+    "Do not go by the format of those: only the [MODE: ...] of the last message says which format is wanted now."
+)
+
 Key = tuple[str, str, str]  # model, effort, system prompt: fixed when a process starts
 
 
@@ -124,6 +131,8 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         if notes:  # they are encrypted on the disk and may hold passwords, and `system` is written to a file
             text = f"<rest_of_your_system_prompt>{HEADER}{notes}\n</rest_of_your_system_prompt>\n"  # else the next text sticks to the last note
             body["messages"].insert(0, {"role": "user", "content": [{"type": "text", "text": text}]})
+        if "[MODE: " in system:
+            system += _NO_TOOLS
         proc = await self._take((body["model"], (body.get("output_config") or {}).get("effort", ""), system))
         events = _events(proc, request.extensions.get("timeout", {}).get("read"), body["stream"])
         try:
