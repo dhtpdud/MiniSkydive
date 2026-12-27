@@ -1500,3 +1500,31 @@ def test_a_television_neither_blocks_the_manager_nor_speaks_for_the_user(tmp_pat
         await world.close()
 
     asyncio.run(run())
+
+
+def test_the_user_hears_how_a_task_ended_also_from_a_lead_that_forgets_to_say_it(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        act = world.act
+
+        async def ends(llm, text, messages):
+            if "조용히" in text:
+                yield 'done "세 줄을 다 적었어요"'
+            elif "보고하고" in text:
+                yield 'say "보고: 다 됐어요"'
+                yield 'done "보고까지 다 마쳤어요"'
+            else:
+                async for line in act(llm, text, messages):
+                    yield line
+
+        world.act = ends
+        for job in ("조용히", "보고하고"):  # "REPORTS FROM": the planner of this world is content then
+            world.answers = {job: [[{"op": "start", "title": job, "job": f"{job} REPORTS FROM"}]]}
+            await world.say(f"{job} 해줘")
+            await world.until(lambda: world.cards().get(job) == "done")
+        assert [s for s in world.said() if "다 " in s] == ["[조용히] 세 줄을 다 적었어요", "[보고하고] 보고: 다 됐어요"]
+        assert next(t.said for t in world.crew._tasks if t.title == "조용히") == "세 줄을 다 적었어요"
+        await world.close()
+
+    asyncio.run(run())

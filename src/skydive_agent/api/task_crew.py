@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from ..actions.executor import make_platform_executor
 from ..agent.manager import TaskManager, choose_manager
 from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
-from ..agent.runtime import _NOTE_VERBS, SkyDiveRuntime
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam, config_of
 from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
 from ..config import ModeProfile
@@ -58,6 +58,8 @@ class Task:
     outcome: str = ""  # "" = it is not over
     said: str = ""
     found: str = ""  # by its helpers
+    told: bool = False  # the last thing its lead has done was to tell the user something
+    unsaid: str = ""  # else what it has put into its `done`, which nobody sees
 
 
 @dataclass(eq=False)
@@ -267,7 +269,13 @@ class TaskCrew:
             elif task is None:
                 return
             elif ev.type == "action.emit":
-                print(f"[{lead.name} step={ev.data['step']}] {ev.data['verb']}", flush=True)
+                verb = ev.data["verb"]
+                print(f"[{lead.name} step={ev.data['step']}] {verb}", flush=True)
+                if verb == "done":
+                    summary = str(ev.data["args"].get("text") or "")
+                    task.unsaid = summary if " " in summary and not task.told else ""  # and not just "ok"
+                elif verb == "say" or verb not in _NON_GUI_VERBS | {"wait"}:
+                    task.told, task.unsaid = verb == "say", ""
             elif ev.type == "thought":
                 if ev.data["planner"]:
                     s.append_task_note(ev.data["text"], task.id)
@@ -277,10 +285,14 @@ class TaskCrew:
             elif ev.type == "error":
                 await s.emit("error", code="runtime", message=self.mark(lead) + str(ev.data.get("message") or "Unknown error")[:200])
             elif ev.type in ("task.completed", "task.stopped"):
-                lead.working = False
+                lead.working = task.told = False
+                unsaid, task.unsaid = task.unsaid, ""
                 if not self.holds_for_helpers(task):
                     await s.show_made_modes(lead.runtime.agents)
                     status = str(ev.data.get("status") or "stopped")
+                    if status == "completed" and unsaid:
+                        await s.emit("say", text=self.mark(lead) + unsaid)
+                        self.said(lead, unsaid)
                     await s.close_card(task.id, "done" if status == "completed" else "stopped",
                                        "cancelled" if status == "stopped" else status, str(ev.data.get("reason") or status))
                 await s._settle_label()
