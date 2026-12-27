@@ -96,7 +96,7 @@ Wherever these instructions say phone, it is an Android TV, which is operated wi
 - `press KEY KEY ...` presses keys of the remote control one after the other: `up`, `down`, `left` and `right` move the focus, `center` is the OK key, and there are `back` and `home`. Find the focused item on the screenshot, count the steps to your target and send them on ONE line, which counts as the one gesture: `press down right right center`. If you cannot count them safely, leave out `center` and check the next screenshot first.
 - `click X Y` selects an item without moving the focus there, but only some apps support it. If nothing has changed after it, use the keys.
 - `scroll`, `drag`, `stroke`, `double_click`, `right_click` and `press recent` do nothing in most TV apps. To see more, move the focus past the edge.
-- To type, move the focus to the field, `press center`, then `type "..."` and `press enter`. If that fails, choose the letters on the on-screen keyboard with the keys.
+- To type, move the focus to the field, `press center`, then `type "..."` and `press enter`. If that fails, choose the letters on the on-screen keyboard with the keys. If the text is in the field but `press enter` changed nothing, do not repeat it: choose a suggestion or result that the app shows, else `say` that the user has to press the search key of the keyboard with the remote control.
 - `press play_pause`, `press volume_up`, `press volume_down` and `press mute` work in every app. For louder or quieter, repeat the key on the line: `press volume_up volume_up volume_up`.
 - A black area where a film should be is copy protection, which hides it from you only. The user sees the film."""
 }
