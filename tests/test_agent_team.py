@@ -700,9 +700,10 @@ def test_a_sub_agent_uses_the_ais_of_its_mode_and_their_keys_only(tmp_path, monk
 
 
 def test_the_planner_chooses_a_mode_for_each_job_or_makes_one(tmp_path, monkeypatch):
-    done = []
+    done, shown = [], []
 
     async def work(self, job):
+        assert job != "다섯" or "혼자" in shown  # before it begins
         llm = self.cfg.llm
         done.append((job, self.cfg.agent.mode, llm.model, llm.fast and llm.fast.model, self.cfg.agent.common_instructions))
         return {"status": "completed"}
@@ -713,6 +714,7 @@ def test_the_planner_chooses_a_mode_for_each_job_or_makes_one(tmp_path, monkeypa
         rt, got = _crew(tmp_path, _ai("big", "http://127.0.0.1:1/v1", "opus"), _ai("small", "http://127.0.0.1:2/v1", "haiku")), asyncio.Queue()
         rt.cfg.llm.model = "opus"
         team = rt.agents = AgentTeam(_Screen(), _NoWeb(), rt, lambda *report: got.put(report))
+        rt.on_event(lambda ev: shown.append(ev.data["mode"]["mode_name"]) if ev.type == "mode.made" else None)
         rt.sync_target_prompt()
         prompt = rt.memory.system_prompt
         assert "`Heavy` (you): `SMALL` (haiku) acts, `BIG` (opus) plans and checks\n" in prompt
@@ -730,7 +732,7 @@ def test_the_planner_chooses_a_mode_for_each_job_or_makes_one(tmp_path, monkeypa
             ("[Fast] 셋", "normal", "opus", "acting", "Ask first."),
             ("넷", "normal", "opus", "haiku", "Ask first.\n표로 적어 | 짧게"),  # the user's own instructions cannot be left out
             ("다섯", "deep", "haiku", None, "Ask first.\n출처도")], key=str)
-        assert sorted(m.name for m in team.tried_modes()) == ["표", "혼자"] and not team.tried_modes()
+        assert sorted(team.tried_modes()) == sorted(shown) == ["표", "혼자"] and not team.tried_modes()
         assert "`표`" not in rt._system_prompt()
 
         done.clear()
@@ -740,9 +742,14 @@ def test_the_planner_chooses_a_mode_for_each_job_or_makes_one(tmp_path, monkeypa
             assert note.startswith("Nothing was started.") and why in note
         assert "There is no job" in await team.order("넷", ["+ 새 | BIG | SMALL"])
         assert all(team._orders.values()) and not done
-        await team.order("다섯", ["[새] 일"])  # made just before
+        assert "새" not in shown  # it has not been used yet
+        await team.order("다섯", ["[새] 일", "[표] 또"])  # made just before
         await asyncio.wait_for(got.get(), 10)
-        assert done == [("일", "normal", "haiku", "opus", "Ask first.")]
+        assert sorted(done)[1] == ("일", "normal", "haiku", "opus", "Ask first.")
+        assert sorted(shown) == ["새", "표", "혼자"]  # not again, since the user may have discarded it
+        await team.order("여섯", ["+ 표 | small | - | 달라짐", "[표] 하나", "[표] 둘"])
+        await asyncio.wait_for(got.get(), 10)
+        assert sorted(shown) == ["새", "표", "표", "혼자"]  # another one of that name
         await rt.aclose()
 
     asyncio.run(run())
@@ -756,20 +763,25 @@ def test_the_acting_model_can_name_a_mode_too():
 
 
 def test_the_user_is_shown_a_mode_that_was_made(tmp_path):
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     async def run():
         session = SkydiveAppSession(None, _owner(tmp_path, ""))
         session._start_task = AsyncMock()
         session.emit = AsyncMock()
         made = ModeProfile("표", "deep", "small", use_for="표로 정리")
-        session.runtime.agents = Mock(tried_modes=Mock(side_effect=[[made], []]))
-        await session._agents_done("정리해줘", "1. (completed) x")
-        await session._agents_done("정리해줘", "1. (completed) x")
+        team = session.runtime.agents = AgentTeam(_Screen(), _NoWeb(), session.runtime, session._agents_done)
+        await team.tried(made)  # as soon as it begins a job
         (kind,), sent = session.emit.await_args
         assert session.emit.await_count == 1 and kind == "mode.made" and set(sent["mode"]) == set(ui_modes.replace(" ", "").split(","))
-        first, second = (call.args[0] for call in session._start_task.await_args_list)
-        assert "you made the agent(s): 표" in first and "you made the agent" not in second
+        await session._agents_done("정리해줘", "1. (completed) x")
+        await session._agents_done("정리해줘", "1. (completed) x")
+        await team.tried(made)
+        session.runtime.cfg.agent.modes = [made]  # the user has kept it while it worked
+        await session._agents_done("정리해줘", "1. (completed) x")
+        assert session.emit.await_count == 1
+        told = ["you made the agent(s): 표" in call.args[0] for call in session._start_task.await_args_list]
+        assert told == [True, False, False]
         session.runtime.agents = None
 
     ui_modes = "mode_name, agent_mode, fast_profile, planner_profile, use_for, common_instructions"

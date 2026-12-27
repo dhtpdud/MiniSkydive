@@ -1263,6 +1263,8 @@ class SkydiveAppSession:
                 await self.emit("thought", text=self.crew.mark(self.crew.default) + ev.data["text"])
             elif ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.crew.notes_changed()
+            elif ev.type == "mode.made":
+                await self.emit("mode.made", **ev.data)
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "reflection.state_cleanup":
@@ -1369,15 +1371,6 @@ class SkydiveAppSession:
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
 
-    async def show_made_modes(self, team: AgentTeam | None) -> str:
-        """Offer the user to keep the agents that were made for a task. Returns their names."""
-        made = team.tried_modes() if team is not None else []
-        for mode in made:
-            await self.emit("mode.made", mode={
-                "mode_name": mode.name, "agent_mode": mode.agent_mode, "fast_profile": mode.fast_profile,
-                "planner_profile": mode.planner_profile, "use_for": mode.use_for, "common_instructions": mode.common_instructions})
-        return ", ".join(mode.name for mode in made)
-
     async def _agents_done(self, request: str, reports: str, lead: Lead | None = None) -> None:
         """Have the lead of the task tell the user the result, once it does nothing else and nothing is being said."""
         lead = lead or self.crew.default
@@ -1385,8 +1378,9 @@ class SkydiveAppSession:
             await asyncio.sleep(0.5)
         task = self.crew.task_of(lead)
         text = _AGENT_REPORTS.format(request=task.request if task else request, reports=reports)
-        if names := await self.show_made_modes(lead.runtime.agents):
-            text += _MODES_MADE.format(names=names)
+        kept = {m.name for m in self.runtime.cfg.agent.modes}  # a lead's own list lacks what the user has kept since
+        if made := [name for name in lead.runtime.agents.tried_modes() if name not in kept]:  # type: ignore[union-attr]
+            text += _MODES_MADE.format(names=", ".join(made))
         if task is not None:
             await self.crew.work(task, text, "agents")
         else:
