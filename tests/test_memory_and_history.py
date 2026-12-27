@@ -6,6 +6,8 @@ import pytest
 import asyncio
 import copy
 import json
+import shutil
+import sys
 
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
@@ -939,3 +941,17 @@ def test_writer_identity_groups_local_event_numbers_without_ambiguity(tmp_path):
     a1, b1, a2 = _events(a)
     assert a1["writer_id"] == a2["writer_id"] != b1["writer_id"]
     assert [e["idx"] for e in (a1, b1, a2)] == [1, 1, 2]
+
+
+@pytest.mark.parametrize("gone", ["frames", "."])
+def test_folders_deleted_while_it_runs_come_back(tmp_path, gone):
+    """The app's own AI may do that, when it is asked to delete the conversations."""
+    store = HistoryStore(tmp_path, session_id="desktop")
+    shutil.rmtree(store.session_dir / gone)
+    saved = store.save_frame(ScreenFrame(jpeg_bytes=b"jpeg", width=8, height=6, seq=1))
+    shutil.rmtree(store.session_dir / gone)
+    store.log_user_input("still here", source="text")
+    assert store.save_frame(saved).seq == 1 and any(store.frames_dir.iterdir())
+    assert "still here" in store.read_tail()
+    if sys.platform != "win32":
+        assert store.session_dir.stat().st_mode & 0o777 == 0o700

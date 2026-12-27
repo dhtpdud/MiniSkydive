@@ -16,6 +16,7 @@ from skydive_agent.agent_screen.worker import Window
 from skydive_agent.api import task_crew
 from skydive_agent.api.skydive_session import SkydiveAppSession
 from skydive_agent.config import AIProfile, LLMConfig, ModeProfile
+from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionResult, ScreenFrame
 from test_agent_team import SIZE, _cmd, _Desk, _owner, _Screen, _Web
@@ -531,6 +532,49 @@ def test_a_failing_manager_leaves_the_tasks_alone(tmp_path, monkeypatch):
         began = time.monotonic()
         await world.until(lambda: world.played(OMOK, began) and world.played(SNAKE, began))
         assert set(world.cards().values()) == {"active"} and not world.crew.room.arranging
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_task_that_dies_before_its_first_step_is_over_and_reported(tmp_path, monkeypatch):
+    """On 2026-12-27 one counted as going on for half an hour, and took in every question about it."""
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        world.answers = {GAMES: [[{"op": "open", "what": OMOK, "as": "a"}, {"op": "start", "title": "오목", "job": "오목 플레이", "window": "a"}]]}
+
+        def full(store, *_, **__):
+            if store.session_id == broken:
+                raise OSError(28, "No space left on device")
+            return append(store.history_path, "x")
+
+        append, broken = HistoryStore._append, world.runtime.history.session_id
+        with monkeypatch.context() as patch:
+            patch.setattr(HistoryStore, "_append_line", full)
+            with pytest.raises(OSError):
+                await world.runtime.submit_partial_speech("그리스 여행")
+            assert world.runtime.is_idle
+            await world.say(TRAVEL)
+            await world.until(lambda: world.cards() == {TRAVEL: "stopped"})
+            assert world.runtime.is_idle and world._active_task_id is None and not world.crew.takes_requests
+            assert world.crew.tasks()[0]["state"] == "over (error)" and world.status_label != "Working"
+            assert ["No space left" in d["message"] for k, d in world.sent if k == "error"] == [True]
+
+        await world.say(FOOD)  # and the next one is worked on as ever
+        await world.until(lambda: "조사를 맡겼어요" in world.said())
+        assert world.cards()[FOOD] == "active"
+
+        save = HistoryStore.save_frame
+
+        def no_frame(store, *args, **how):
+            if store.session_id.startswith("task-"):
+                raise OSError(28, "No space left on device")
+            return save(store, *args, **how)
+
+        monkeypatch.setattr(HistoryStore, "save_frame", no_frame)
+        await world.say(GAMES)
+        await world.until(lambda: world.cards().get("오목") == "stopped")
+        assert world.crew.tasks()[-1]["state"] == "over (error)" and not any(lead.working for lead in world.crew._leads)
         await world.close()
 
     asyncio.run(run())
