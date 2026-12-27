@@ -1700,3 +1700,28 @@ def test_thoughts_are_shown_for_a_request_but_not_for_guesses_and_screen_changes
 
     asyncio.run(run())
     assert thoughts == ["Reading the menu", "The menu is open."]
+
+
+def test_a_model_that_hides_its_thoughts_still_shows_why_it_stopped_and_what_comes_next(tmp_path):
+    class SilentLLM:
+        last_usage, last_ttft_ms, on_thought, plans = {}, 2.0, None, 0
+
+        async def stream_fast_action(self, messages):
+            yield 'done "ok"\n' if self.plans else 'escalate "The list stays closed"\n'
+
+        async def reflect_low_thinking(self, messages) -> LLMCallResult:
+            self.plans += 1
+            more = self.plans == 1
+            return LLMCallResult(content=json.dumps({"task_completed": not more, "should_continue": more,
+                                                     "next_action_plan": "Use the keyboard" if more else "Nothing is left"}))
+
+        async def aclose(self):
+            return None
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=True, reflect_mode="always", show_thoughts=True))
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=SilentLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="silent"))
+    thoughts: list[str] = []
+    rt.on_event(lambda ev: thoughts.append(ev.data["text"]) if ev.type == "thought" else None)
+    asyncio.run(rt.submit_text("open the list", wait=True))
+    assert thoughts == ["The list stays closed", "Use the keyboard"]

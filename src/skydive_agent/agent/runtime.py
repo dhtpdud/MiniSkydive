@@ -47,7 +47,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt, modes_prompt
-from .reflector import PostActionReflector
+from .reflector import PostActionReflector, ReflectionReport
 
 if TYPE_CHECKING:
     from .team import AgentTeam
@@ -337,6 +337,12 @@ class SkyDiveRuntime:
     async def _emit_thought(self, text: str, planner: bool = False) -> None:
         if text and not self._cancel_event.is_set():
             await self._emit("thought", text=text, planner=planner)
+
+    async def _emit_plan(self, report: ReflectionReport) -> None:
+        """The planner's thoughts or, as many models keep those to themselves, the plan it wrote."""
+        await self._emit_thought(report.reasoning_content, planner=True)
+        if not report.reasoning_content and report.decision.should_continue:
+            await self._emit_thought(report.decision.next_action_plan)
 
     # ------------------------------------------------------------------ state
     def status(self) -> dict[str, Any]:
@@ -1508,6 +1514,8 @@ class SkyDiveRuntime:
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                        if on_thought and cmd.verb == "escalate":
+                            await on_thought(cmd.args["text"])
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
@@ -1963,7 +1971,7 @@ class SkyDiveRuntime:
                         reasoning_preview=report.reasoning_content,
                     )
                     if on_thought:
-                        await on_thought(report.reasoning_content, planner=True)
+                        await self._emit_plan(report)
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
@@ -2061,7 +2069,7 @@ class SkyDiveRuntime:
                             reasoning_preview=report.reasoning_content,
                         )
                         if on_thought:
-                            await on_thought(report.reasoning_content, planner=True)
+                            await self._emit_plan(report)
                 finally:
                     think_stop.set()
                     think_recorder.cancel()

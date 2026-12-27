@@ -242,8 +242,16 @@ def test_a_thought_never_hides_an_answer(monkeypatch):
     assert caption_after("say", "Done") == "Done" == caption_after("thought", "too late")
     clock.return_value += 8  # the answer has faded
     assert caption_after("thought", "next step") == "💭 next step"
+    client.ui_language_pref = "ko"
+    assert caption_after("step", ("click", "")) == "💭 next step"  # an action follows at once, and the thought is still being read
+    clock.return_value += 4
+    assert caption_after("step", ("click", "")) == "▶ 클릭"
+    assert caption_after("step", ("press", "ctrl+s")) == "▶ 키 누르기 ctrl+s"
+    assert caption_after("step", ("wait", "")) == "▶ 키 누르기 ctrl+s"  # tells nothing
+    assert caption_after("say", "Saved") == "Saved" == caption_after("step", ("click", ""))
+    clock.return_value += 8
     client.show_thoughts = False
-    assert caption_after("thought", "hidden") == "💭 next step"
+    assert caption_after("thought", "hidden") == "Saved" == caption_after("step", ("click", ""))
 
 
 def test_a_failed_event_does_not_stop_the_ui_loop():

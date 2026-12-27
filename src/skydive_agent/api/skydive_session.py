@@ -1127,6 +1127,8 @@ class SkydiveAppSession:
                         self._consecutive_watch_noops += 1
                     else:
                         self._consecutive_watch_noops = 0
+                elif self.runtime.cfg.agent.show_thoughts:
+                    await self.emit("step", verb=verb, keys="+".join((ev.data.get("args") or {}).get("keys") or ()))
                 if verb != "noop":
                     await self.set_label("Working", detail="Action")
             elif ev.type == "thought":
