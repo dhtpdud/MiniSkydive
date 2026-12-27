@@ -22,7 +22,7 @@ The same `.apk` runs on TVs with Android 11 or newer, 64-bit or 32-bit (`armeabi
 4. **Hold BACK on the remote control** in any app to open the input field, type or dictate with the TV's keyboard, and press its Send key. Holding BACK also stops a running task. A short press of BACK closes the field.
 
 - The wake word needs a microphone that apps may use, such as a USB microphone or webcam. The one in the remote control usually serves only the TV's own assistant and keyboard.
-- The assistant moves the focus with the remote control's keys. Before Android 13 no app may press them, so there it works only in apps that show their items to accessibility services, and a search field may keep the text without sending it. If an app does not work, control the TV from your desktop with Option 2, which has no such limit.
+- The assistant moves the focus with the remote control's keys. Before Android 13 no app may press them, so there it works only in apps that show their items to accessibility services, and a search field may keep the text without sending it. If an app does not work, control the TV from your desktop with Option 2, which can press every key. To type anything but English that way, most devices need the ADBKeyboard app.
 - Copy-protected films are black in screenshots, so the assistant cannot see them.
 
 ---
