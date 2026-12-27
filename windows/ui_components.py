@@ -38,6 +38,7 @@ from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
 
 KEY_COLOR = "#010203"
 REALTIME = ("openai_realtime", "gemini_live")
+_TASK_MARK = re.compile(r"\[[^\]\n]{1,24}\] ")  # what the brain puts before the words of each task while there are several
 
 
 def _photo(image: Image.Image, *, keyed: bool = False) -> Any:
@@ -135,6 +136,7 @@ def brain_modes(saved):
         "agent_mode": saved.get("agent_mode", "normal"),
         "fast_llm": None if saved.get("agent_mode") == "deep" else acting_llm(acting, keys),  # solo: one model alone
         **({"own_screen": saved["own_screen"] == "1", "max_agents": int(saved["max_agents"])} if "max_agents" in saved else {}),
+        **({"max_tasks": int(saved["max_tasks"])} if "max_tasks" in saved else {}),
         "profiles": [{"id": p["id"], "name": p["name"], **profile_llm(p, keys)} for p in ais],
         "modes": [{"name": m["mode_name"], "chosen": m["id"] == chosen,
                    **{k: m[k] for k in ("agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")}}
@@ -166,7 +168,7 @@ _FILE_FORM = {
     "mode": r"\w*",
     # Of the chosen mode. The phone app and older versions know only these.
     "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*", "common_instructions": ".*",
-    "own_screen": "[01]", "max_agents": "[0-9]{0,2}",
+    "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}",
     "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
     "device_target": r"\w+", "wake_enabled": "[01]", "wake_words": ".*", "wake_idle": r"\d{1,4}(\.\d+)?",
     "wake_standby": "[01]",
@@ -489,6 +491,7 @@ class RichWindowsUIMixin:
         self.p = self._palette()
         self._drawer_win = self._reply_win = self._settings_win = self._history_win = None
         self._active_drawer = self._caption_win = self._heard_win = self._tip = self._tip_timer = None
+        self._task_replies: dict[str, str] = {}  # on the open card, the last first
         self._form = None
         self._last_wave = 0
         self._last_bar = None
@@ -1004,14 +1007,15 @@ class RichWindowsUIMixin:
             self._button(header, t("btn_full_history"), self._open_history_window, kind="link").pack(side="right")
             if not self.tasks_history:
                 self._label(card, t("act_empty"), 13, color="secondary", anchor="w").pack(fill="x", pady=sp(10))
-            for item in self.tasks_history[:4]:
+            running = sum(item["state"] == "active" for item in self.tasks_history)
+            for item in sorted(self.tasks_history, key=lambda i: i["state"] != "active")[:max(4, running)]:
                 row = self._frame(card)
                 row.pack(fill="x", pady=sp(2))
                 state = item["state"]
                 color = "sky" if state == "active" else "emerald" if state == "done" else "rose"
                 self._label(row, "●", 10, color=color).pack(side="left", padx=(0, sp(8)))
                 if state == "active":
-                    self._button(row, t("btn_stop"), self._on_stop_clicked, kind="danger").pack(side="right")
+                    self._button(row, t("btn_stop"), lambda i=item: self._stop_task(i), kind="danger").pack(side="right")
                 else:
                     self._label(row, self._format_age(item["at"]), 12, color="secondary").pack(side="right")
                     self._button(row, "", lambda i=item: self._send_task(i["title"]),
@@ -1031,7 +1035,20 @@ class RichWindowsUIMixin:
             self._reply_win = None
             self._position_cards()
 
+    def _joins_card(self, text):
+        """With several tasks at once, a subtitle would wipe away what another one has just reported, so all goes on one card."""
+        return bool(_TASK_MARK.match(text) or self._reply_win and self._task_replies)
+
+    def _with_other_tasks(self, text):
+        mark = _TASK_MARK.match(text)
+        key, others = mark[0] if mark else "", self._task_replies if self._reply_win else {}
+        others = [(m, t) for m, t in others.items() if m != key][:3]
+        self._task_replies = {key: text, **dict(others)} if mark or others else {}
+        return "\n\n".join(self._task_replies.values()) or text
+
     def _show_reply_card(self, text, *, is_warning=False):
+        message = (text, is_warning)
+        text = self._with_other_tasks(text)
         self._caption_yields = False
         self._clear_reply()
         self._clear_rich_caption()
@@ -1039,7 +1056,7 @@ class RichWindowsUIMixin:
             return
         sp, p = self._sp, self.p
         win = self._reply_win = self._floating_window()
-        win.message = (text, is_warning)
+        win.message = message
         accent = "amber" if is_warning else "action"
         title = "card_warning" if is_warning else "card_reply_kicker"
         card = self._panel(win, 22, surface="bar_bg", inset=19, top=13, edge=p[accent])
@@ -1168,6 +1185,13 @@ class RichWindowsUIMixin:
                 self._draw_drawer()
             if self._history_win:
                 self._draw_history()
+
+    def _stop_task(self, item):
+        """Only that one, if others go on beside it."""
+        if not item.get("task_id") or sum(i["state"] == "active" for i in self.tasks_history) < 2:
+            self._on_stop_clicked()
+        else:
+            self._post_net("json", {"type": "task.dismiss", "data": {"task_id": item["task_id"].rsplit("/", 1)[-1]}})
 
     def _end_stale_tasks(self):
         """Called when a new /v1/session starts. It has no tasks yet, so anything still active
@@ -1315,7 +1339,7 @@ class RichWindowsUIMixin:
             fill = theme.blend_hex(color, row["bg"], .13)
             _set_image(tag, theme.rounded(tag.winfo_reqwidth() + sp(17), sp(22), sp(11), fill, background=row["bg"]))
             tag.pack(side="right")
-            action = self._on_stop_clicked if active else lambda i=item: self._send_task(i["title"])
+            action = (lambda i=item: self._stop_task(i)) if active else lambda i=item: self._send_task(i["title"])
             self._button(row, t("btn_stop" if active else "btn_rerun"), action,
                          kind="danger" if active else "link").pack(side="right", padx=sp(8))
             self._label(row, item["title"], 13.5, bold=True, wraplength=sp(300), justify="left").pack(side="left")
@@ -1333,7 +1357,7 @@ class RichWindowsUIMixin:
             return
         saved = self._load_settings_fn()
         values = {
-            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "mode": saved.get("agent_mode", "normal"), "own_screen": "1", "max_agents": "3", "max_tasks": "8", "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "echo_outputs": self.echo_outputs, "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
             "device_target": "windows", **_voice_fields(saved.get("voice") or {}),
         }
@@ -1709,6 +1733,7 @@ class RichWindowsUIMixin:
         record = {k: self._typed(k) for k, v in f.items()
                   if not k.startswith("wake_") and k not in (*_PROFILE, "token", *_MODE) and (k != "asr_api_key" or v.get().strip())}
         record["max_agents"] = record["max_agents"] or "0"
+        record["max_tasks"] = str(int(record["max_tasks"] or 0) or 1)
         record.update(self._used())
         if not quick:
             words = [w.strip() for w in _COMMAS.split(f["wake_words"].get()) if re.search(r"\w", w)]
@@ -2283,10 +2308,11 @@ class RichWindowsUIMixin:
     def _own_screen_fields(self, group, pick, describe):
         """Only the mode in use hands out jobs, so these are not part of a mode."""
         sp, t, var, allowed = self._sp, self._t, self._form["max_agents"], self._form["own_screen"].get()
-        entry = self._entry(self._row(group, "lbl_max_agents", 41), "max_agents", width=63)
-        entry.configure(validate="key", validatecommand=(self.root.register(
-            lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
-        describe(group, "desc_max_agents")
+        for key in ("max_tasks", "max_agents"):
+            entry = self._entry(self._row(group, "lbl_" + key, 41), key, width=63)
+            entry.configure(validate="key", validatecommand=(self.root.register(
+                lambda text: re.fullmatch("[0-9]{0,2}", text) is not None), "%P"))
+            describe(group, "desc_" + key)
         holder = self._frame(group)
         holder.pack(fill="x")
         warning = self._label(holder, t("warn_max_agents"), 12, color="amber", wraplength=sp(420), justify="left")

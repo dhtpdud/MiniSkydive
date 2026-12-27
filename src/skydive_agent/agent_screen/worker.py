@@ -39,7 +39,7 @@ _OPEN_S = 10.0  # Until the window of a program or page is there
 _GREY = (72, 72, 76)
 _BROWSERS = {
     "chrome", "google chrome", "edge", "microsoft edge", "msedge", "firefox", "mozilla firefox", "whale", "naver whale",
-    "brave", "opera", "browser", "web browser", "크롬", "구글 크롬", "엣지", "마이크로소프트 엣지", "파이어폭스", "웨일",
+    "brave", "opera", "vivaldi", "비발디", "browser", "web browser", "크롬", "구글 크롬", "엣지", "마이크로소프트 엣지", "파이어폭스", "웨일",
     "네이버 웨일", "브라우저", "웹 브라우저", "인터넷", "浏览器", "谷歌浏览器",
 }
 _NOT_YOURS = "that window belongs to another agent; open one of your own with open_url or open_app"
@@ -302,7 +302,7 @@ class Room:
         """At the end of a turn: take note of new windows, and keep the turn while a menu or a button waits for more."""
         self._claim(agent, opening=verb in ("open_app", "open_url"))
         front = self.desk.foreground()
-        if verb != "look" and front in self._owner and self._owner[front] is None:  # nobody's until now
+        if verb != "look" and self._free_window(front):
             self._owner[front] = agent
             self._pid.update((x.handle, x.pid) for x in self.desk.windows() if x.handle == front)
         self._holds_button = verb == "mouse_down" or (self._holds_button and verb != "mouse_up")
@@ -313,6 +313,13 @@ class Room:
         if self._keeper != agent:
             self._keeper, self._keep_end = agent, now + _KEEP_MAX_S
         self._keep_until = min(now + _KEEP_S, self._keep_end)
+
+    def _free_window(self, handle: int) -> bool:
+        """Whether it is nobody's until now, so that whoever uses it has it."""
+        return handle in self._owner and self._owner[handle] is None
+
+    def _foreign(self, agent: str, handle: int) -> bool:
+        return self._owner.get(handle) not in (None, agent)
 
     def _menus(self, agent: str | None) -> set[int]:
         return {x.handle for x in self.desk.windows() if x.menu and self._owner.get(x.handle) == agent}
@@ -338,19 +345,19 @@ class Room:
             if who is not None and not x.popup and not x.parent:
                 self.desk.maximize(x.handle)
 
-    def _refusal(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
-        """Why `cmd` would hit somebody else's window. None = it would not."""
+    def _hit(self, cmd: ActionCommand, frame: ScreenFrame | None) -> set[int]:
+        """The windows that `cmd` is for."""
         spots = [(cmd.args[x], cmd.args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2"), ("cx", "cy")) if x in cmd.args]
         spots += [p[:2] for p in cmd.args.get("points", [])]
         if spots:
             bounds, space = self.desk.bounds(), self.hands.coord_space
-            hit = {self.desk.at(*win.map_windows_coords(x, y, frame=frame, primary_bounds=bounds, coord_space=space))
-                   for x, y in spots}
-        elif cmd.verb in ("type", "press", "hotkey"):
-            hit = {self.desk.foreground()}
-        else:
-            return None
-        return _NOT_YOURS if any(self._owner.get(h) not in (None, agent) for h in hit) else None
+            return {self.desk.at(*win.map_windows_coords(x, y, frame=frame, primary_bounds=bounds, coord_space=space))
+                    for x, y in spots}
+        return {self.desk.foreground()} if cmd.verb in ("type", "press", "hotkey") else set()
+
+    def _refusal(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
+        """Why `cmd` would hit somebody else's window. None = it would not."""
+        return _NOT_YOURS if any(self._foreign(agent, h) for h in self._hit(cmd, frame)) else None
 
     async def act(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
         """Do it. Returns what went wrong, None = nothing."""
@@ -389,13 +396,16 @@ class Room:
             return frame
 
     def _cover(self, agent: str, screen: Image.Image) -> Image.Image:
-        """Grey out what belongs to the other agents."""
+        """Grey out what belongs to the other agents, in a picture of the screen of any size."""
         theirs = Image.new("L", screen.size, 0)
         draw = ImageDraw.Draw(theirs)
+        _, _, width, height = self.desk.bounds()
+        kx, ky = screen.width / width, screen.height / height
         for x in reversed(self.desk.windows()):  # from the back, so that what lies in front counts
             if not x.minimized:
                 left, top, right, bottom = x.rect
-                draw.rectangle((left, top, right - 1, bottom - 1), fill=0 if self._owner.get(x.handle) in (None, agent) else 255)
+                draw.rectangle((round(left * kx), round(top * ky), round(right * kx) - 1, round(bottom * ky) - 1),
+                               fill=255 if self._foreign(agent, x.handle) else 0)
         screen.paste(_GREY, (0, 0), theirs)
         return screen
 

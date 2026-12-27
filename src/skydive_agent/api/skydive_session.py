@@ -37,15 +37,18 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, is_resting, match_instant_clear, match_instant_partial_prep
-from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+from ..agent.prompts import TASKS_PROMPT
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
+from ..agent_screen.shared import open_page
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .calculator import CalculatorDictation
+from .task_crew import Lead, TaskCrew
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -362,16 +365,22 @@ def _build_ink_stroke(
 class _SkydiveWireExecutor:
     """ActionExecutor bridging `SkyDiveRuntime` fast-action stream -> `Skydive-Agent.app`."""
 
-    def __init__(self, session: "SkydiveAppSession") -> None:
+    def __init__(self, session: "SkydiveAppSession", lead: Lead | None = None) -> None:
+        """`lead`: who leads a task beside the default agent, None = the default agent itself."""
         self._session = session
+        self._lead = lead
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
+
+    @property
+    def _runtime(self) -> SkyDiveRuntime:
+        return self._lead.runtime if self._lead is not None else self._session.runtime
 
     def _local_executor(self) -> ActionExecutor:
         target = self._session._resolved_target()
         if target == "macos":
             return self._local_macos
-        cfg_a = self._session.runtime.cfg.agent
+        cfg_a = self._runtime.cfg.agent
         key = (target, cfg_a.adb_serial)
         ex = self._alt_executors.get(key)
         if ex is None:
@@ -385,7 +394,27 @@ class _SkydiveWireExecutor:
             self._alt_executors[key] = ex
         return ex
 
+    def _mark(self) -> str:
+        return self._session.crew.mark(self._lead or self._session.crew.default)
+
+    def _note(self, text: str) -> None:
+        if self._lead is None:
+            self._session.append_task_note(text)
+        elif task := self._session.crew.task_of(self._lead):
+            self._session.append_task_note(text, task.id)
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        crew = self._session.crew
+        if crew.room is None or self._session._resolved_target() != "windows" or cmd.verb.lower() in _NON_GUI_VERBS:
+            return await self._execute(cmd, frame)
+        return await crew.room.use((self._lead or crew.default).name, cmd, frame, self._execute)
+
+    async def _open(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if self._session.crew.shares():
+            return await open_page(cmd, self._local_executor().execute)
+        return await self._local_executor().execute(cmd, frame)
+
+    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -393,7 +422,7 @@ class _SkydiveWireExecutor:
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
 
         # `standby` may only be about sound; `done "resting"` is what the prompts ask for when the user wants rest
-        if is_resting(cmd) or (verb == "standby" and self._session.runtime.cfg.voice.auto_standby):
+        if is_resting(cmd) or (verb == "standby" and self._runtime.cfg.voice.auto_standby):
             await self._session.go_standby()
         if verb == "standby":
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
@@ -402,10 +431,10 @@ class _SkydiveWireExecutor:
         # even in dry-run or before the first ScreenCaptureKit frame.
         if verb in _OVERLAY_VERBS:
             use_frame = self._session.latest_app_frame or frame
-            payload = _ink_payload(cmd, use_frame, self._session.runtime.cfg.agent.coord_space, model_frame=frame)
+            payload = _ink_payload(cmd, use_frame, self._runtime.cfg.agent.coord_space, model_frame=frame)
             await self._session.emit("ink.draw", **payload)
             if verb in ("caption", "label"):
-                self._session.append_task_note(cmd.args["text"])
+                self._note(cmd.args["text"])
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
         if verb == "say":
@@ -413,8 +442,9 @@ class _SkydiveWireExecutor:
             if text:
                 print(f"[SAY] {len(text)} characters", flush=True)
                 self._session.mark_fast_said()
-                await self._session.emit("say", text=text)
-                self._session.append_task_note(text)
+                await self._session.emit("say", text=self._mark() + text)
+                self._session.crew.said(self._lead or self._session.crew.default, text)
+                self._note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
 
         if verb not in ("wait", "done"):
@@ -422,20 +452,18 @@ class _SkydiveWireExecutor:
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)
-            await self._session.emit("say", text=f"Opening {app_name}")
+            await self._session.emit("say", text=self._mark() + f"Opening {app_name}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
-            res = await self._local_executor().execute(cmd, frame)
-            return res
+            return await self._open(cmd, frame)
 
         if verb == "open_url":
             url = str(cmd.args.get("text", "")).strip()
             print("[URL] open_url", flush=True)
-            await self._session.emit("say", text=f"Opening {url[:60]}")
+            await self._session.emit("say", text=self._mark() + f"Opening {url[:60]}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
-            res = await self._local_executor().execute(cmd, frame)
-            return res
+            return await self._open(cmd, frame)
 
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
@@ -444,12 +472,12 @@ class _SkydiveWireExecutor:
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
                     use_frame,
-                    self._session.runtime.cfg.agent.coord_space,
+                    self._runtime.cfg.agent.coord_space,
                     model_frame=frame,
                 )
                 if len(pts) >= 2:
                     if (
-                        self._session.runtime.cfg.agent.virtual_cursor
+                        self._runtime.cfg.agent.virtual_cursor
                         and "virtual_cursor" in self._session.client_capabilities
                     ):
                         end_pt = pts[-1]
@@ -506,7 +534,7 @@ class _SkydiveWireExecutor:
             cmd,
             use_frame,
             display_id=self._session.display_id,
-            coord_space=self._session.runtime.cfg.agent.coord_space,
+            coord_space=self._runtime.cfg.agent.coord_space,
             model_frame=frame,
         )
         if wire_line is None:
@@ -533,7 +561,7 @@ class _SkydiveWireExecutor:
         if target is not None:
             item["target"] = target
             if (
-                self._session.runtime.cfg.agent.virtual_cursor
+                self._runtime.cfg.agent.virtual_cursor
                 and "virtual_cursor" in self._session.client_capabilities
                 and self._session._resolved_target() != "android"
             ):
@@ -579,7 +607,7 @@ class _SkydiveWireExecutor:
             err = local_res.error
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        raw_ttft = getattr(self._session.runtime.llm, "last_ttft_ms", None)
+        raw_ttft = getattr(self._runtime.llm, "last_ttft_ms", None)
         if raw_ttft is None and self._session._realtime is not None:
             raw_ttft = self._session._realtime.last_ttft_ms
         ttft_ms = (
@@ -701,12 +729,14 @@ class SkydiveAppSession:
                 session_id=memory_id,
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
             ),
-            frame_provider=self._provide_latest_frame,
-            fresh_frame_provider=self._capture_fresh_frame,
+            frame_provider=lambda seq: self.crew.see(self.crew.default, self._provide_latest_frame(seq)),
+            fresh_frame_provider=self._look_for_default,
         )
+        self.crew = TaskCrew(self, Lead("default", self.runtime))
         self.runtime.on_event(self._on_runtime_event)
         if agent_screen is not None and hidden_browser is not None:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)
+            self.runtime.rules, self.runtime.shares_screen = TASKS_PROMPT, self.crew.shares
             self.runtime.sync_target_prompt()
         # Ongoing requests that outlive a restart (`keep_requests`)
         self._keep_requests: bool = cfg.context.keep_requests
@@ -736,6 +766,16 @@ class SkydiveAppSession:
 
     def _now(self) -> float:
         return round(time.monotonic() - self._t0, 6)
+
+    def executor_for(self, lead: Lead) -> ActionExecutor:
+        return _SkydiveWireExecutor(self, lead)
+
+    async def _look_for_default(self, seq: int) -> ScreenFrame | None:
+        return await asyncio.to_thread(self.crew.see, self.crew.default, await self._capture_fresh_frame(seq))
+
+    def next_task_id(self) -> str:
+        self._task_serial += 1
+        return str(self._task_serial)
 
     def next_cmd_id(self) -> str:
         self._cmd_serial += 1
@@ -774,6 +814,7 @@ class SkydiveAppSession:
         self._requests_task = asyncio.create_task(update())
 
     async def notify_config_updated(self) -> None:
+        self.crew.settings_changed()
         if self._keep_requests != self.runtime.cfg.context.keep_requests:
             self._keep_requests = self.runtime.cfg.context.keep_requests
             if self._keep_requests:
@@ -982,14 +1023,14 @@ class SkydiveAppSession:
 
     async def _settle_label(self, off: str = "Idle") -> None:
         """Label for when nothing new started: a task that still runs, listening, or waiting for the wake word."""
-        if self._active_task_id is not None:
+        if self._active_task_id is not None or self.crew.working:
             await self.set_label("Working", detail="Action")
         else:
             listening = self._awake or (self._called_now and self.runtime.vad.in_speech)
             await self.set_label(off if not self.live_on else "Listening" if listening else "Idle")
 
     async def _show_hearing(self) -> None:
-        if self.runtime._state != "running":  # a running task keeps working, and showing that it does
+        if self.runtime._state != "running" and not self.crew.working:  # who works goes on showing it
             await self.emit("live.activity", who="user", active=True)
             await self.set_label("Listening")
 
@@ -1028,7 +1069,7 @@ class SkydiveAppSession:
         """
         return (
             started_at < self._standby_at
-            and self._active_task_id is not None
+            and (self._active_task_id is not None or self.crew.working)
             and bool(self._voice_goal)
             and started_at - self._voice_ended_at <= _CONTINUE_S
         )
@@ -1037,7 +1078,7 @@ class SkydiveAppSession:
         """Require the wake word again once no task has run for `idle_timeout_s`."""
         if not self._awake or not self.runtime.cfg.voice.wake_enabled:
             return
-        if self._active_task_id is not None:
+        if self._active_task_id is not None or self.crew.working:
             self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
         elif time.monotonic() >= self._awake_until and not self.runtime.vad.in_speech and not self._asr_in_flight:
             self._awake = False
@@ -1110,10 +1151,9 @@ class SkydiveAppSession:
             timeout = 300.0 if name == "probe" else 20.0
             answer = await self._ask_client(key, "app.command", timeout=timeout, request_id=key, name=name, args=args)
             return answer or {"ok": False, "error": "The MiniSkydive app did not answer."}
-        task = self._tasks.get(self._active_task_id or "") or {}
         return {
             "ok": True, "listening": self.live_on, "awake": self._awake, "status": self.status_label,
-            "task": task.get("title") if task.get("state") == "active" else None,
+            "task": "; ".join(task["title"] for task in self._tasks.values() if task.get("state") == "active") or None,
         }
 
     def _resolve(self, key: str, value: Any) -> None:
@@ -1129,9 +1169,29 @@ class SkydiveAppSession:
     def mark_fast_said(self) -> None:
         self._step_fast_said = True
 
-    def append_task_note(self, note: str) -> None:
-        if self._active_task_id and self._active_task_id in self._tasks:
-            self._tasks[self._active_task_id]["notes"].append(note)
+    def append_task_note(self, note: str, task_id: str | None = None) -> None:
+        """`task_id`: of a task that is not the default agent's."""
+        if rec := self._tasks.get(task_id or self._active_task_id or ""):
+            rec["notes"].append(note)
+
+    async def open_card(self, task_id: str, title: str) -> None:
+        """Show that a task beside the default agent's is being worked on, or worked on again."""
+        rec = self._tasks.setdefault(task_id, {"task_id": task_id, "title": title, "notes": []})
+        rec["state"] = "active"
+        rec.pop("outcome", None)
+        rec.pop("reason", None)
+        await self.emit("task.updated", **rec)
+        await self.set_label("Working", detail="Action")
+
+    async def close_card(self, task_id: str, state: str, outcome: str, reason: str | None) -> None:
+        rec = self._tasks[task_id]
+        rec["state"] = state
+        rec["outcome"] = outcome
+        if reason:
+            rec["reason"] = reason
+        self.crew.ended(task_id, outcome)
+        await self.emit("task.updated", **rec)
+        await self.emit("task.outcome", task_id=task_id, state=state, outcome=outcome, reason=reason)
 
     async def _close_active_tasks(
         self,
@@ -1140,31 +1200,11 @@ class SkydiveAppSession:
         outcome: str | None = None,
         reason: str | None = None,
     ) -> None:
+        """Those of the default agent, unless its helpers are still at work on them."""
         eff_outcome = outcome or ("completed" if final_state == "done" else "cancelled")
-        closed_ids: list[str] = []
-
-        async def _finalize_rec(tid: str, rec: dict[str, Any]) -> None:
-            rec["state"] = final_state
-            rec["outcome"] = eff_outcome
-            if reason:
-                rec["reason"] = reason
-            await self.emit("task.updated", **rec)
-            await self.emit(
-                "task.outcome",
-                task_id=tid,
-                state=final_state,
-                outcome=eff_outcome,
-                reason=reason,
-            )
-
-        if self._active_task_id and self._active_task_id in self._tasks:
-            rec = self._tasks[self._active_task_id]
-            if rec.get("state") == "active":
-                await _finalize_rec(self._active_task_id, rec)
-                closed_ids.append(self._active_task_id)
-        for tid, rec in list(self._tasks.items()):
-            if tid not in closed_ids and rec.get("state") == "active":
-                await _finalize_rec(tid, rec)
+        for tid in sorted(self._tasks, key=lambda tid: tid != self._active_task_id):
+            if self._tasks[tid].get("state") == "active" and not self.crew.holds(tid):
+                await self.close_card(tid, final_state, eff_outcome, reason)
         self._active_task_id = None
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
@@ -1197,7 +1237,9 @@ class SkydiveAppSession:
             elif ev.type == "thought":
                 if ev.data["planner"]:  # the acting model's can be hundreds of lines
                     self.append_task_note(ev.data["text"])
-                await self.emit("thought", text=ev.data["text"])
+                await self.emit("thought", text=self.crew.mark(self.crew.default) + ev.data["text"])
+            elif ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
+                self.crew.notes_changed()
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "reflection.state_cleanup":
@@ -1304,28 +1346,52 @@ class SkydiveAppSession:
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
 
-    async def _agents_done(self, request: str, reports: str) -> None:
-        """Have the result told to the user, once nothing else is being done or said."""
-        while not self.runtime.is_idle or self._asr_in_flight or self.runtime.vad.in_speech:
+    async def show_made_modes(self, team: AgentTeam | None) -> str:
+        """Offer the user to keep the agents that were made for a task. Returns their names."""
+        made = team.tried_modes() if team is not None else []
+        for mode in made:
+            await self.emit("mode.made", mode={
+                "mode_name": mode.name, "agent_mode": mode.agent_mode, "fast_profile": mode.fast_profile,
+                "planner_profile": mode.planner_profile, "use_for": mode.use_for, "common_instructions": mode.common_instructions})
+        return ", ".join(mode.name for mode in made)
+
+    async def _agents_done(self, request: str, reports: str, lead: Lead | None = None) -> None:
+        """Have the lead of the task tell the user the result, once it does nothing else and nothing is being said."""
+        lead = lead or self.crew.default
+        while not lead.runtime.is_idle or self._asr_in_flight or self.runtime.vad.in_speech or self.crew.deciding:
             await asyncio.sleep(0.5)
-        text = _AGENT_REPORTS.format(request=request, reports=reports)
-        if made := self.runtime.agents.tried_modes() if self.runtime.agents else []:
-            for mode in made:
-                await self.emit("mode.made", mode={
-                    "mode_name": mode.name, "agent_mode": mode.agent_mode, "fast_profile": mode.fast_profile,
-                    "planner_profile": mode.planner_profile, "use_for": mode.use_for, "common_instructions": mode.common_instructions})
-            text += _MODES_MADE.format(names=", ".join(mode.name for mode in made))
-        await self._start_task(text, source="agents", title=request)
+        task = self.crew.task_of(lead)
+        text = _AGENT_REPORTS.format(request=task.request if task else request, reports=reports)
+        if names := await self.show_made_modes(lead.runtime.agents):
+            text += _MODES_MADE.format(names=names)
+        if task is not None:
+            await self.crew.work(task, text, "agents")
+        else:
+            await self._start_task(text, source="agents", title=request)
+
+    async def _to_task_manager(self, text: str, *, sure: bool = True, whole: bool = False) -> bool:
+        """Something is going on already, so the task manager decides what becomes of this. False = nothing is."""
+        if not self.crew.takes_requests or _STOP_PHRASE_RE.fullmatch(text):
+            return False
+        if clear := match_instant_clear(text):
+            await self._wire_executor.execute(clear, None)
+            return True
+        self.crew.hear(text, sure=sure, whole=whole)
+        await self.set_label("Working", detail="Planning")
+        return True
 
     async def _start_task(
-        self, text: str, *, source: str, continues: str | None = None, title: str | None = None
+        self, text: str, *, source: str, continues: str | None = None, title: str | None = None, card: str | None = None
     ) -> str | None:
-        """Run `text` and return its task id. `continues` = id of the task whose request this is the longer form of."""
+        """Run `text` and return its task id. `continues` = id of the task whose request this is the longer form of,
+        `card` = of the one that this is the next part of."""
         goal = text.strip()
         if not goal:
             return None
-        if self.runtime.agents is not None and _STOP_PHRASE_RE.fullmatch(goal):
-            await self.runtime.agents.stop()
+        if _STOP_PHRASE_RE.fullmatch(goal):
+            await self.crew.stop("user_stop")
+            if self.runtime.agents is not None:
+                await self.runtime.agents.stop()
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is already acting, let it land cleanly
@@ -1347,7 +1413,8 @@ class SkydiveAppSession:
             self._pending_asr_elapsed_ms = None
             self._voice_goal = ""
         # The same task goes on: take it out first, so it is not reported as superseded
-        notes = self._tasks.pop(continues, {}).get("notes", []) if continues else []
+        card = continues or card
+        notes = self._tasks.pop(card, {}).get("notes", []) if card else []
         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
         if not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
@@ -1376,12 +1443,12 @@ class SkydiveAppSession:
         if self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return None
-        if continues:
-            tid = continues
-        else:
-            self._task_serial += 1
-            tid = str(self._task_serial)
+        tid = card or self.next_task_id()
         self._active_task_id = tid
+        self.crew.begin(tid, title or goal, goal, goes_on=card is not None and not continues)
+        if news := self.crew.news():
+            self.runtime.memory.append_user(news, frame=None, tag="other_tasks")
+            self.runtime.memory.append_assistant("Understood.", tag="other_tasks_ack")
         rec = {"task_id": tid, "title": title or goal, "state": "active", "notes": notes}
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
@@ -1460,6 +1527,7 @@ class SkydiveAppSession:
                 if (
                     cfg_a.early_action_on_partial
                     and self.runtime._state != "running"  # a running task gets the whole utterance (`hear`)
+                    and not self.crew.takes_requests
                     and (
                         has_instant
                         or (
@@ -1543,13 +1611,22 @@ class SkydiveAppSession:
                         if live and self._realtime_active():
                             await self._start_task(transcript, source="text")
                             return
+                        sure = not live or called or started_at - self._called_at <= _CALL_S or goal != transcript
+                        # The rest of a command goes where its first part went
+                        if (goal == transcript or self._voice_task_id is None) and await self._to_task_manager(
+                            goal, sure=sure, whole=goal != transcript
+                        ):
+                            print("[ASR] For the task manager", flush=True)
+                            if sure:
+                                self._called_at = -math.inf
+                            if goal == transcript:
+                                self._voice_began_at = started_at
+                            self._voice_goal, self._voice_ended_at, self._voice_task_id = goal, ended_at, None
+                            return
                         # A running task goes on and judges for itself whether this was meant for it, unless that is
                         # certain: called by the wake word, a stop phrase, or the rest of the command
                         if (
-                            live
-                            and not called
-                            and started_at - self._called_at > _CALL_S
-                            and goal == transcript
+                            not sure
                             and not _STOP_PHRASE_RE.fullmatch(transcript)
                             and not match_instant_clear(transcript)
                             and self.runtime.hear(transcript)
@@ -1775,12 +1852,14 @@ class SkydiveAppSession:
                     self.runtime.cfg.agent.dry_run = True
                     if self.runtime.agents is not None:
                         await self.runtime.agents.stop()
+                    await self.crew.stop("drive_consent_revoked")
+                    await self._close_active_tasks("stopped", outcome="cancelled", reason="drive_consent_revoked")
                     self.runtime.sync_target_prompt()
             return
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
-            if text:
+            if text and not await self._to_task_manager(text):
                 await self._start_task(text, source="text")
             return
 
@@ -1861,6 +1940,7 @@ class SkydiveAppSession:
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason=f"nack:{scope}")
             await self.runtime.stop_current(reason=f"nack:{scope}")
+            await self.crew.stop(f"nack:{scope}")
             if self.runtime.agents is not None:
                 await self.runtime.agents.stop()
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
@@ -1879,7 +1959,10 @@ class SkydiveAppSession:
             rec = self._tasks.get(tid)
             if not rec:
                 return
-            await self.runtime.stop_current(reason=etype)
+            if etype != "task.activate" and self.crew.knows(tid):
+                await self.crew.stop_lead(tid)
+            else:
+                await self.runtime.stop_current(reason=etype)
             if etype == "task.activate":
                 await self._start_task(rec["title"], source="task_reactivate")
             else:
@@ -1918,12 +2001,15 @@ class SkydiveAppSession:
 
         # Active task: stream changed live frames at fast cadence (~6.5 FPS) into `wait` wakeup
         # and slow-thinking background frame archival without throttling to idle's slower interval.
-        if not self.runtime.is_idle:
+        if not self.runtime.is_idle or self.crew.working:
             if ratio < ag.active_stream_min_change_ratio:
                 return
             if (now - self._last_live_frame_push_at) < ag.active_stream_min_interval_s:
                 return
             self._last_live_frame_push_at = now
+            if self.crew.working or self.crew.shares():
+                self.crew.push(watch_frame)
+                return
             self.runtime.push_live_stream_update(frame=watch_frame, change_ratio=ratio)
             return
 
@@ -2064,7 +2150,7 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc."""
         self._calculator.typed = ""  # in the calculator that clears everything
-        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0)
+        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self.crew.working
         if not busy and not is_double:
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
@@ -2077,8 +2163,12 @@ class SkydiveAppSession:
             await self._realtime.cancel_current(reason="user_esc")
         await self.runtime.stop_current(reason="user_esc")
         # A single Esc is for whatever the user does on their screen meanwhile
-        if is_double and self.runtime.agents is not None:
-            await self.runtime.agents.stop()
+        if is_double:
+            await self.crew.stop("user_esc")
+            if self.runtime.agents is not None:
+                await self.runtime.agents.stop()
+        else:
+            await self.crew.pause("user_esc")
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
             if self.live_on:
@@ -2124,6 +2214,7 @@ class SkydiveAppSession:
             if self._realtime is not None:
                 await self._realtime.aclose()
                 self._realtime = None
+            await self.crew.aclose()
             if self.runtime.agents is not None:
                 await self.runtime.agents.stop()
             await self.runtime.aclose()

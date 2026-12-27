@@ -203,10 +203,19 @@ __AGENTS_FAST____APP_FAST__   - For desktop UI navigation/clicking: operate in a
 """
 
 
-def modes_prompt(agent: AgentConfig) -> str:
-    """The user's agents that can do a job in the background, and the AIs a new one can use."""
-    if not agent.modes:
-        return ""
+# For whoever leads a task, once several can run at the same time
+TASKS_PROMPT = """
+
+SEVERAL TASKS AT ONCE: other agents may lead other tasks of the user on this screen while you work on yours, taking turns with you at the same mouse and keyboard.
+- Work only in your own window. What is grey in a screenshot belongs to another task or to the user: leave it alone, whatever your request says about the rest of the screen. If your own task needs an app that the user had open already, bring it up with `open_app`.
+- The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were."""
+
+LEAD_PROMPT = """
+- You lead one task that the task manager has given you. You may have parts of it done in the background, but only you judge whether that helps: for a small task, or one that goes on in your window (a game, a document), call nobody. Do this task only. When it is done, tell the user the result yourself, in one `say` right before `done`. Until then, `say` only what the user has to know or decide, never what you are doing or your single moves."""
+
+
+def agents_list(agent: AgentConfig) -> tuple[str, str]:
+    """The user's agents, a line each, and the AIs a new one can use."""
     ais = {p.id: f"`{p.name}` ({p.llm.model})" for p in agent.profiles}
 
     def line(m: ModeProfile) -> str:
@@ -215,9 +224,17 @@ def modes_prompt(agent: AgentConfig) -> str:
         how = f"{acting} acts, {planning} plans and checks" if planning else f"{acting} alone"
         return f"\n       - `{m.name}`{' (you)' if m.chosen else ''}: {how}" + (f". For: {m.use_for}" if m.use_for else "")
 
+    return "".join(map(line, agent.modes)), ", ".join(ais.values())
+
+
+def modes_prompt(agent: AgentConfig) -> str:
+    """Which agents can do a job in the background."""
+    if not agent.modes:
+        return ""
+    agents, ais = agents_list(agent)
     return f"""
-     * Agents that can do a job in the background, each with its own AI. Begin a job with `[AGENT]` to give it to that one (`background "[AGENT] JOB"` as well); without it, one like you does it. A heavy AI is wasted on a simple lookup and a light one fails at hard work, so choose for each job by what an agent is for.{"".join(map(line, agent.modes))}
-       Only if none of them fits, make one for this request, on a line of its own before the jobs: `+ NAME | AI that acts | AI that plans, or - if one does it alone | what the agent is for | extra instructions, or -`. The AIs there are: {", ".join(ais.values())}. Such an agent is gone later unless the user keeps it in the settings, which only the user can do."""
+     * Agents that can do a job in the background, each with its own AI. Begin a job with `[AGENT]` to give it to that one (`background "[AGENT] JOB"` as well); without it, one like you does it. A heavy AI is wasted on a simple lookup and a light one fails at hard work, so choose for each job by what an agent is for.{agents}
+       Only if none of them fits, make one for this request, on a line of its own before the jobs: `+ NAME | AI that acts | AI that plans, or - if one does it alone | what the agent is for | extra instructions, or -`. The AIs there are: {ais}. Such an agent is gone later unless the user keeps it in the settings, which only the user can do."""
 
 
 def build_system_prompt(

@@ -1321,7 +1321,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     print(f"[WIN-INK] {exc!r}", flush=True)
             elif kind == "say":
                 say_txt = str(payload)
-                if getattr(self, "_rich_ui", False) and not getattr(self, "route_replies_to_captions", True):
+                if getattr(self, "_rich_ui", False) and (
+                    not getattr(self, "route_replies_to_captions", True) or self._joins_card(say_txt)):
                     self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
                 else:
                     self._show_caption(say_txt, 7000)

@@ -158,6 +158,7 @@ class CalculatorDictation:
             or session.mode == "dry-run"
             or session._resolved_target() != "windows"
             or (runtime._state == "running" and not continues)  # another task has the screen
+            or (session.crew.takes_requests and not (continues and session._voice_task_id))  # this goes to the task manager
         ):
             return False
         said = parse_dictation(text)

@@ -11,6 +11,7 @@ from test_wake_word import _HearsTwice, _say, _session
 from skydive_agent.actions import windows_executor
 from skydive_agent.api import calculator
 from skydive_agent.api.calculator import parse_dictation
+from skydive_agent.api.task_crew import Task
 from skydive_agent.types import ActionResult
 
 
@@ -221,6 +222,13 @@ def test_other_requests_and_other_windows_are_left_to_the_model(tmp_path):
         session._voice_goal = ""
         await say("7 더하기 8 빼기.")  # the task that runs has the screen
         assert calc.sent == ["C2+3-"]
+
+        session.runtime._state, session._active_task_id, heard = "idle", "9", []
+        session.crew._tasks.append(Task("9", "a trip", "a trip", session.crew.default))
+        session.crew.hear = lambda text, **_: heard.append(text)
+        session._voice_goal = ""
+        await say("7 더하기 8 빼기.")
+        assert calc.sent == ["C2+3-"] and heard == ["7 더하기 8 빼기."]
 
     asyncio.run(run())
 

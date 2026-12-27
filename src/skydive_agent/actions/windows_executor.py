@@ -1106,6 +1106,20 @@ def _find_windows_shortcut(name: str) -> str | None:
     return best_partial
 
 
+def open_in_new_window(url: str) -> bool:
+    """Show a web page in a window of its own, in the user's browser. False = it is not known how this browser does that."""
+    size = wintypes.DWORD(1024)
+    exe = ctypes.create_unicode_buffer(size.value)
+    # ASSOCSTR_EXECUTABLE
+    if ctypes.windll.shlwapi.AssocQueryStringW(0, 2, "https", "open", exe, ctypes.byref(size)):  # type: ignore[attr-defined]
+        return False
+    name = os.path.basename(exe.value).lower()
+    if name not in ("chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe"):
+        return False
+    subprocess.Popen([exe.value, "-new-window" if name == "firefox.exe" else "--new-window", url])
+    return True
+
+
 class WindowsExecutor:
     """Real Windows 10/11 desktop executor via Win32 `SendInput`."""
 

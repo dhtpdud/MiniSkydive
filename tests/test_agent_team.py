@@ -788,8 +788,10 @@ def test_the_mode_reaches_the_brain(tmp_path):
         assert client.app.state.agent_screen.texts == {"title": "AI 화면"}  # the brain opens it, in the user's language
         client.post("/v1/config", json={"max_agents": 500})
         client.post("/v1/config", json={"max_agents": "7", "own_screen": "no"})  # not the right kind: left as it was
+        client.post("/v1/config", json={"max_tasks": 0})
+        client.post("/v1/config", json={"max_tasks": "7"})
         shown = client.get("/v1/config").json()
-        assert (shown["max_agents"], shown["own_screen"]) == (99, True)
+        assert (shown["max_agents"], shown["own_screen"], shown["max_tasks"]) == (99, True, 1)
         client.post("/v1/config", json={"own_screen": False})
         told = rt.memory.messages()[0]["content"]
         assert "run_agents" in told and "second screen" not in told  # web pages and files need no screen

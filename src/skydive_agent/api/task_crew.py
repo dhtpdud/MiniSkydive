@@ -1,0 +1,426 @@
+"""The tasks of one app session and who leads each of them.
+
+The first request is a task of the default agent, as ever. What the user asks for while a task runs goes to the task
+manager (`agent/manager.py`), which starts further tasks: each has a lead of its own, a whole agent with memory, notes and
+helpers. All of them tell the user their results themselves.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import uuid
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from ..actions.executor import make_platform_executor
+from ..agent.manager import TaskManager, choose_manager
+from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
+from ..agent.runtime import _NOTE_VERBS, SkyDiveRuntime
+from ..agent.team import AgentTeam, config_of
+from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
+from ..config import ModeProfile
+from ..context.history_store import HistoryStore
+from ..types import ActionCommand, EngineEvent, ScreenFrame
+
+if TYPE_CHECKING:
+    from .skydive_session import SkydiveAppSession
+
+_KEPT_LEADS = 5  # that are done, in case the user comes back to their task
+_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_ADDED = "\nThe user has added this since:\n"
+_MEANWHILE = (
+    "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
+    "again with their reports, so do not wait for them or do their jobs. Do now only what the addition asks for already now.\n"
+    "Your task: {request}\nAdded now: {text}"
+)
+_AGAIN = "The user comes back to a task of yours that had ended.\nThe task was: {request}\nWhat they want now: {text}"
+
+
+@dataclass(eq=False)
+class Lead:
+    name: str
+    runtime: SkyDiveRuntime
+    working: bool = False
+
+
+@dataclass(eq=False)
+class Task:
+    id: str  # that of its card in the app
+    title: str
+    request: str  # with all that the user has added
+    lead: Lead
+    outcome: str = ""  # "" = it is not over
+    said: str = ""
+
+
+@dataclass(eq=False)
+class TaskCrew:
+    session: SkydiveAppSession
+    default: Lead
+    room: Any = None  # who has which window on the user's screen, once there is a task
+    manager: TaskManager | None = None
+    _tasks: list[Task] = field(default_factory=list)
+    _leads: list[Lead] = field(default_factory=list)  # besides the default agent, the oldest first
+    _unheard: list[tuple[str, bool, bool]] = field(default_factory=list)  # until there is a task manager
+    _appointing: asyncio.Task[None] | None = None
+    _news: list[str] = field(default_factory=list)  # that the default agent has not been told yet
+    _pushing: asyncio.Task[None] | None = None
+    _leaving: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    # What there is
+
+    @property
+    def enabled(self) -> bool:
+        """Whether several tasks at once are possible here: on Windows, whose windows can be arranged and shared."""
+        s = self.session
+        team = s.runtime.agents
+        return (s.runtime.cfg.agent.max_tasks > 1 and team is not None and s._resolved_target() == "windows"
+                and not s._realtime_active() and team.ready is True)
+
+    @property
+    def runtimes(self) -> list[SkyDiveRuntime]:
+        return [self.session.runtime, *(lead.runtime for lead in self._leads)]
+
+    def _works(self, lead: Lead) -> bool:
+        if lead is self.default:
+            return any(t.id == self.session._active_task_id for t in self._tasks)
+        return lead.working
+
+    def _runs(self, task: Task) -> bool:
+        """Its lead is at work, or waits for its helpers."""
+        team = task.lead.runtime.agents
+        return not task.outcome and (self._works(task.lead) or team is not None and team.busy)
+
+    @property
+    def takes_requests(self) -> bool:
+        """Whether a request goes to the task manager, since something is going on already."""
+        return any(map(self._runs, self._tasks))  # also if `enabled` was turned off meanwhile
+
+    @property
+    def deciding(self) -> bool:
+        return bool(self._unheard) or self.manager is not None and self.manager.busy
+
+    @property
+    def working(self) -> bool:
+        """Whether anybody but the default agent is at work."""
+        return self.deciding or any(lead.working for lead in self._leads)
+
+    def shares(self) -> bool:
+        return self.room is not None and self.room.shared
+
+    def knows(self, task_id: str) -> bool:
+        return any(t.id == task_id for t in self._tasks)
+
+    def holds(self, task_id: str) -> bool:
+        """Whether this task goes on, whatever the default agent does or has just ended."""
+        task = next((t for t in self._tasks if t.id == task_id), None)
+        if task is None:
+            return False
+        team = task.lead.runtime.agents
+        return not task.outcome and (task.lead is not self.default or team is not None and team.busy)
+
+    def task_of(self, lead: Lead) -> Task | None:
+        return next((t for t in reversed(self._tasks) if t.lead is lead and not t.outcome), None)
+
+    def mark(self, lead: Lead) -> str:
+        """What goes before everything a lead says, so that the user knows which task it is about."""
+        task = self.task_of(lead)
+        if task is None or (lead is self.default and not any(t is not task and self._runs(t) for t in self._tasks)):
+            return ""
+        title = " ".join(task.title.translate({ord("["): "(", ord("]"): ")"}).split())  # the app finds the mark by its brackets
+        return f"[{title if len(title) <= 24 else title[:23] + '…'}] "
+
+    def see(self, lead: Lead, frame: ScreenFrame | None) -> ScreenFrame | None:
+        return self.room.view(lead.name, frame) if frame is not None and self.shares() else frame
+
+    # The life of a task
+
+    def begin(self, task_id: str, title: str, request: str, *, goes_on: bool) -> None:
+        """The default agent starts on a task, or on the next part of one."""
+        if not self.enabled:
+            return
+        if self.room is None:
+            self.room = UsersRoom(UsersDesk(), self.session.runtime.cfg.agent.coord_space)
+        task = next((t for t in self._tasks if t.id == task_id), None)
+        if task is None:
+            for old in self._tasks:
+                if old.lead is self.default:
+                    old.outcome = old.outcome or "superseded"
+            self._tasks.append(Task(task_id, title, request, self.default))
+        else:
+            task.outcome = ""
+            if not goes_on:  # the user went on speaking
+                task.title, task.request = title, request
+        self.room.leads.add(self.default.name)
+
+    def ended(self, task_id: str, outcome: str) -> None:
+        """Its card has been closed."""
+        task = next((t for t in self._tasks if t.id == task_id), None)
+        if task is None or task.outcome:
+            return
+        task.outcome = outcome
+        self.room.release(task.lead.name)
+        if task.lead is not self.default:
+            self._news.append(f'- Another agent of yours led the task "{task.title}" ({outcome}). It said: {task.said or "nothing"}')
+        idle = [lead for lead in self._leads if self.task_of(lead) is None]
+        for lead in idle[:-_KEPT_LEADS]:
+            self._leads.remove(lead)
+            self._later(self._dismiss(lead))
+        self._tasks = [t for t in self._tasks if not t.outcome or t in self._tasks[-40:]]
+
+    def said(self, lead: Lead, text: str) -> None:
+        if task := self.task_of(lead):
+            task.said = text[:1500]
+
+    def news(self) -> str:
+        """What the default agent has to know of the rest, before its next request."""
+        told, self._news = self._news[-20:], []
+        return "[MEANWHILE, for your information only] While tasks were running, the task manager heard the user:\n" + "\n".join(told) if told else ""
+
+    def _later(self, work: Any) -> None:
+        task = asyncio.create_task(work)
+        self._leaving.add(task)
+        task.add_done_callback(self._leaving.discard)
+
+    async def _dismiss(self, lead: Lead) -> None:
+        if lead.runtime.agents is not None:
+            await lead.runtime.agents.stop()
+            lead.runtime.agents.disband()
+        await lead.runtime.aclose()
+
+    def _make_lead(self, name: str, mode: ModeProfile | None) -> Lead:
+        s, owner = self.session, self.session.runtime
+        team = owner.agents
+        assert team is not None
+        cfg = config_of(owner, mode)
+        history = HistoryStore(cfg.context.runs_dir, session_id=name)
+        # It may recall what was done before, and keep notes, just like the default agent
+        history.include_legacy_sessions = owner.history.include_legacy_sessions
+        history._entry_cache = owner.history._entry_cache
+        lead = Lead(name, None)  # type: ignore[arg-type]
+
+        async def look(seq: int) -> ScreenFrame | None:
+            return await asyncio.to_thread(self.see, lead, await s._capture_fresh_frame(seq))
+
+        rt = lead.runtime = SkyDiveRuntime(
+            cfg,
+            llm=owner.llm.for_session(name, cfg.llm) if hasattr(owner.llm, "for_session") else owner.llm,
+            asr=owner.asr,
+            executor=s.executor_for(lead),
+            history=history,
+            frame_provider=lambda seq: self.see(lead, s._provide_latest_frame(seq)),  # type: ignore[arg-type,return-value]
+            fresh_frame_provider=look,
+        )
+        rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
+        rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
+        rt.app_control = owner.app_control
+        rt.sync_target_prompt()
+        rt.on_event(functools.partial(self._on_event, lead))
+        return lead
+
+    async def work(self, task: Task, text: str, source: str) -> None:
+        """Have the lead of `task` start on it, or go on with it."""
+        s, lead = self.session, task.lead
+        if lead is self.default:
+            await s._start_task(text, source=source, title=task.title, card=task.id)
+            return
+        while not lead.runtime.is_idle:  # it has just ended its last run
+            await asyncio.sleep(0.02)
+        task.outcome, lead.working = "", True
+        self.room.leads.add(lead.name)
+        await s.open_card(task.id, task.title)
+        await lead.runtime.submit_text(text, source=source, wait=False)
+
+    async def _on_event(self, lead: Lead, ev: EngineEvent) -> None:
+        s, task = self.session, self.task_of(lead)
+        try:
+            if ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
+                self.notes_changed()
+            elif task is None:
+                return
+            elif ev.type == "action.emit":
+                print(f"[{lead.name} step={ev.data['step']}] {ev.data['verb']}", flush=True)
+            elif ev.type == "thought":
+                if ev.data["planner"]:
+                    s.append_task_note(ev.data["text"], task.id)
+                await s.emit("thought", text=self.mark(lead) + ev.data["text"])
+            elif ev.type == "reflection.json" and (plan := str((ev.data["decision"] or {}).get("next_action_plan") or "").strip()):
+                s.append_task_note(plan, task.id)
+            elif ev.type == "error":
+                await s.emit("error", code="runtime", message=self.mark(lead) + str(ev.data.get("message") or "Unknown error")[:200])
+            elif ev.type in ("task.completed", "task.stopped"):
+                lead.working = False
+                if not self.holds_for_helpers(task):
+                    await s.show_made_modes(lead.runtime.agents)
+                    status = str(ev.data.get("status") or "stopped")
+                    await s.close_card(task.id, "done" if status == "completed" else "stopped",
+                                       "cancelled" if status == "stopped" else status, str(ev.data.get("reason") or status))
+                await s._settle_label()
+        except Exception as exc:  # the connection may be gone
+            print(f"[{lead.name}] {type(exc).__name__}: {exc}", flush=True)
+
+    def holds_for_helpers(self, task: Task) -> bool:
+        team = task.lead.runtime.agents
+        return team is not None and team.busy
+
+    def notes_changed(self) -> None:
+        for rt in self.runtimes:
+            rt.sync_target_prompt()
+
+    def settings_changed(self) -> None:
+        """The leads end their tasks with the models they began with. The other settings are for them as well."""
+        cfg = self.session.runtime.cfg
+        for lead in self._leads:
+            for key in _LIVE_SETTINGS:
+                setattr(lead.runtime.cfg.agent, key, getattr(cfg.agent, key))
+            lead.runtime.cfg.voice = cfg.voice
+            lead.runtime.sync_target_prompt()
+        if self.manager is not None and not self.deciding:  # the next one is chosen among the agents there are now
+            self._later(self.manager.aclose())
+            self.manager = None
+
+    def push(self, frame: ScreenFrame) -> None:
+        """Show the leads what moves on the screen, each only its own part."""
+        if self._pushing is None or self._pushing.done():
+            self._pushing = asyncio.create_task(self._push(frame))
+
+    async def _push(self, frame: ScreenFrame) -> None:
+        least = self.session.runtime.cfg.agent.active_stream_min_change_ratio
+        for lead in (self.default, *self._leads):
+            if not self._works(lead):
+                continue
+            seen = await asyncio.to_thread(self.see, lead, frame)
+            assert seen is not None
+            last = lead.runtime._latest_frame
+            share = await asyncio.to_thread(SkyDiveRuntime._visual_diff_ratio, last.jpeg_bytes if last else None, seen.jpeg_bytes)
+            if share >= least and self._works(lead):
+                lead.runtime.push_live_stream_update(frame=seen, change_ratio=share)
+
+    # Stopping
+
+    async def pause(self, reason: str) -> None:
+        """Stop what happens on the user's screen. Helpers elsewhere go on, and their lead will report."""
+        self._unheard.clear()
+        if self._appointing is not None:
+            self._appointing.cancel()
+        if self.manager is not None:
+            await self.manager.stop()
+        await asyncio.gather(*(lead.runtime.stop_current(reason=reason) for lead in self._leads if lead.working))
+
+    async def stop(self, reason: str) -> None:
+        """Stop everything but the default agent and its helpers."""
+        await self.pause(reason)
+        for task in [t for t in self._tasks if not t.outcome and t.lead is not self.default]:
+            await self._stop(task, reason)
+
+    async def _stop(self, task: Task, reason: str) -> None:
+        if task.lead.runtime.agents is not None:
+            await task.lead.runtime.agents.stop()
+        await task.lead.runtime.stop_current(reason=reason)
+        if not task.outcome:  # it was waiting for its helpers
+            await self.session.close_card(task.id, "stopped", "cancelled", reason)
+
+    async def aclose(self) -> None:
+        await self.stop("shutdown")
+        if self.manager is not None:
+            await self.manager.aclose()
+        await asyncio.gather(*map(self._dismiss, self._leads), *self._leaving, return_exceptions=True)
+        self._leads.clear()
+
+    # The task manager and what it can do
+
+    def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
+        if sure:
+            self.session.runtime.history.log_user_input(text, source="task manager")
+            self._news.append(f'- The user said: "{text}"')
+        if self.manager is not None:
+            self.manager.hear(text, sure=sure, whole=whole)
+            return
+        self._unheard.append((text, sure, whole))
+        if self._appointing is None or self._appointing.done():
+            self._appointing = asyncio.create_task(self._appoint())
+
+    async def _appoint(self) -> None:
+        owner = self.session.runtime
+        try:
+            mode = await choose_manager(owner)
+            self.manager = TaskManager(self, owner, mode)
+            print(f"[MANAGER] Appointed ({'as the default agent' if mode is None else 'another agent'})", flush=True)
+            for text, sure, whole in self._unheard:
+                self.manager.hear(text, sure=sure, whole=whole)
+        except Exception as exc:
+            await self.manager_failed(f"No task manager could be started: {str(exc)[:100]}")
+            await self.manager_rests()
+        finally:
+            self._unheard.clear()
+
+    def tasks(self) -> list[dict[str, Any]]:
+        def state(task: Task) -> str:
+            if task.outcome:
+                return f"over ({task.outcome})"
+            return "its lead is at work" if self._works(task.lead) else "its helpers are at work in the background"
+
+        return [{"task": t.id, "title": t.title[:120], "state": state(t), "request": t.request[-800:], "last said": t.said[-400:],
+                 "lead": t.lead.name} for t in self._tasks if not t.outcome or t in self._tasks[-12:]]
+
+    def picture(self) -> ScreenFrame | None:
+        return self.session._provide_latest_frame(0)
+
+    def _find(self, task_id: str) -> Task:
+        for task in self._tasks:
+            if task.id == task_id:
+                return task
+        raise ValueError(f"there is no task {task_id}")
+
+    async def start_lead(self, title: str, job: str, mode: ModeProfile | None, window: str | None) -> str:
+        most = self.session.runtime.cfg.agent.max_tasks
+        if sum(map(self._runs, self._tasks)) >= most:
+            raise ValueError(f"no more than {most} tasks can run at the same time, which only the user can change in the settings")
+        lead = self._make_lead("task-" + uuid.uuid4().hex[:12], mode)
+        if window:
+            await self.room.give(window, lead.name)
+        self._leads.append(lead)
+        task = Task(self.session.next_task_id(), title, job, lead)
+        self._tasks.append(task)
+        if mode is not None and mode not in self.session.runtime.cfg.agent.modes:
+            lead.runtime.agents.tried(mode)  # type: ignore[union-attr]
+        await self.work(task, job, "task manager")
+        return task.id
+
+    async def tell_lead(self, task_id: str, text: str, window: str | None, later: bool) -> str:
+        task = self._find(task_id)
+        if self.task_of(task.lead) not in (None, task):
+            raise ValueError("its lead is busy with another task now, so start a new one for this")
+        if window:
+            await self.room.give(window, task.lead.name)
+            text += " (The window for this is open already and yours now: the one in the screenshot that is not grey.)"
+        waiting = not task.outcome and self.holds_for_helpers(task)
+        before, task.request = task.request, task.request + _ADDED + text
+        if waiting and later:
+            return "its lead does that once it has the results"
+        if task.outcome or not task.lead.runtime.add(text):
+            await self.work(task, (_MEANWHILE if waiting else _AGAIN).format(request=before, text=text), "task manager")
+        return "its lead goes on with it"
+
+    async def stop_lead(self, task_id: str) -> None:
+        task = self._find(task_id)
+        if not task.outcome:
+            await self._stop(task, "task_stopped")
+
+    async def open_window(self, what: str) -> str:
+        hands = make_platform_executor(target="windows", dry_run=False)
+
+        async def do(cmd: ActionCommand, frame: ScreenFrame | None) -> Any:
+            return await open_page(cmd, hands.execute)
+
+        return await self.room.open(what, do)
+
+    async def manager_says(self, text: str) -> None:
+        if text:
+            await self.session.emit("say", text=text)
+
+    async def manager_failed(self, message: str) -> None:
+        await self.session.emit("error", code="task_manager", message=message)
+
+    async def manager_rests(self) -> None:
+        await self.session._settle_label()
