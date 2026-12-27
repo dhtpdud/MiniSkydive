@@ -26,6 +26,7 @@ class ScreenFrame:
     ts: float = field(default_factory=time.time)
     mime_type: str = "image/jpeg"
     saved_path: str | None = None
+    bounds: tuple[int, int, int, int] | None = None  # The monitor it shows, where there can be several: x, y, width, height on the desktop
 
     @property
     def ts_str(self) -> str:

@@ -16,6 +16,7 @@ os.environ["SKYDIVE_NOTES_DIR"] = tempfile.mkdtemp()
 
 import pytest  # noqa: E402
 
+from skydive_agent.actions import windows_executor  # noqa: E402
 from skydive_agent.agent_screen import AgentScreen, browser  # noqa: E402
 
 
@@ -30,6 +31,14 @@ def nothing_real(request, monkeypatch):
         raise AssertionError("a test must not turn on the AI's own screen")
 
     monkeypatch.setattr(AgentScreen, "start", no_screen)
+    # One monitor, however many this machine has. tests/test_several_monitors.py has more
+    monkeypatch.setattr(windows_executor, "get_windows_virtual_bounds", lambda: windows_executor.get_windows_primary_bounds())
+
+    def one_monitor():
+        x, y, w, h = windows_executor.get_windows_primary_bounds()
+        return [windows_executor.WindowsMonitor((x, y, w, h), (x, y, x + w, y + h))]
+
+    monkeypatch.setattr(windows_executor, "get_windows_monitors", one_monitor)
     if "real_browser" not in request.keywords:
         def none():
             raise browser.BrowserError("a test must not start a browser")

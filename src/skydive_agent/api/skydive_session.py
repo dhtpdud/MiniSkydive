@@ -20,6 +20,7 @@ import struct
 import sys
 import time
 import uuid
+from dataclasses import replace
 from io import BytesIO
 from typing import Any
 
@@ -137,6 +138,11 @@ def _frame_size(frame: ScreenFrame | None) -> tuple[int, int]:
     )
 
 
+def _monitor_of(frame: ScreenFrame | None) -> dict[str, Any]:
+    """Which monitor a position is on, for a client that may have several. Positions are relative to the frame."""
+    return {"bounds": frame.bounds} if frame is not None and frame.bounds else {}
+
+
 def _pixel(value: float, size: int, coord_space: str) -> int:
     px = value if coord_space == "pixel" else value / 1000.0 * (size - 1)
     return max(0, min(size - 1, round(px)))
@@ -164,7 +170,7 @@ def _ink_payload(
     w, h = _frame_size(frame)
     src_w = model_frame.width if model_frame and model_frame.width > 0 else w
     src_h = model_frame.height if model_frame and model_frame.height > 0 else h
-    params.update(frame_w=w, frame_h=h)
+    params.update(frame_w=w, frame_h=h, **_monitor_of(frame))
 
     def _scaled_px(value: float, size: int, src_size: int) -> int:
         if coord_space == "pixel" and src_size != size:
@@ -414,6 +420,11 @@ class _SkydiveWireExecutor:
         elif task := self._session.crew.task_of(self._lead):
             self._session.append_task_note(text, task.id)
 
+    def _seen(self, frame: ScreenFrame | None) -> ScreenFrame | None:
+        """The app's own copy of the screenshot that a command was chosen from. It has none if that shows another monitor."""
+        app = self._session.latest_app_frame
+        return app if app is not None and (frame is None or frame.bounds in (None, app.bounds)) else frame
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         crew = self._session.crew
         if crew.room is None or self._session._resolved_target() != "windows" or cmd.verb.lower() in _NON_GUI_VERBS:
@@ -441,7 +452,7 @@ class _SkydiveWireExecutor:
         # Visual-only commands never wait for an OS command acknowledgement,
         # even in dry-run or before the first ScreenCaptureKit frame.
         if verb in _OVERLAY_VERBS:
-            use_frame = self._session.latest_app_frame or frame
+            use_frame = self._seen(frame)
             payload = _ink_payload(cmd, use_frame, self._runtime.cfg.agent.coord_space, model_frame=frame)
             await self._session.emit("ink.draw", **payload)
             if verb in ("caption", "label"):
@@ -478,7 +489,7 @@ class _SkydiveWireExecutor:
 
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
-            use_frame = frame if is_android else (self._session.latest_app_frame or frame)
+            use_frame = frame if is_android else self._seen(frame)
             if verb in ("stroke", "circle", "ellipse") and not is_android:
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
@@ -500,13 +511,14 @@ class _SkydiveWireExecutor:
                             ny=round(min(1.0, max(0.0, float(end_pt[1]) / max(1.0, float(fh)))), 4),
                             verb=verb,
                             display=self._session.display_id,
+                            **_monitor_of(use_frame),
                         )
                     await self._session.emit(
                         "ink.draw",
                         shape="path",
                         color=color,
                         ttl_ms=14000,
-                        params={"points": pts, "frame_w": fw, "frame_h": fh, "width": 4.8},
+                        params={"points": pts, "frame_w": fw, "frame_h": fh, "width": 4.8, **_monitor_of(use_frame)},
                     )
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
@@ -546,7 +558,7 @@ class _SkydiveWireExecutor:
                     )
             return await self._local_executor().execute(cmd, frame)
 
-        use_frame = self._session.latest_app_frame or frame
+        use_frame = self._seen(frame)
         wire_line, target = translate_command_to_skydive(
             cmd,
             use_frame,
@@ -576,6 +588,8 @@ class _SkydiveWireExecutor:
             "frame_seq": self._session.latest_app_seq,
             "mode": self._session.mode,
         }
+        if use_frame is not None and use_frame.bounds:
+            item["shown"] = {"width": use_frame.width, "height": use_frame.height, "bounds": use_frame.bounds}
         if target is not None:
             item["target"] = target
             if (
@@ -594,6 +608,7 @@ class _SkydiveWireExecutor:
                     ny=round(min(1.0, max(0.0, float(ty) / max(1.0, float(fh)))), 4),
                     verb=verb,
                     display=self._session.display_id,
+                    **_monitor_of(use_frame),
                 )
 
         sends_esc = verb in ("press", "hotkey") and not {"esc", "escape"}.isdisjoint(wire_line.split()[1].split("+"))
@@ -702,6 +717,7 @@ class SkydiveAppSession:
         self._pending: dict[str, asyncio.Future[Any]] = {}
 
         self.latest_app_frame: ScreenFrame | None = None
+        self._app_monitor: tuple[int, int, int, int] | None = None  # what the app's frames show from now on
         self.latest_app_seq: int = 0
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
@@ -747,10 +763,11 @@ class SkydiveAppSession:
                 session_id=memory_id,
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
             ),
-            frame_provider=lambda seq: self.crew.see(self.crew.default, self._provide_latest_frame(seq)),
+            frame_provider=lambda seq: self.crew.see(self.crew.default, self._provide_latest_frame(seq, self.crew.view_of(self.crew.default))),
             fresh_frame_provider=self._look_for_default,
         )
         self.crew = TaskCrew(self, Lead("default", self.runtime))
+        self.runtime.front_bounds = lambda: self.crew.front_bounds(self.crew.default)
         self.runtime.on_event(self._on_runtime_event)
         if agent_screen is not None and hidden_browser is not None:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)
@@ -789,7 +806,17 @@ class SkydiveAppSession:
         return _SkydiveWireExecutor(self, lead)
 
     async def _look_for_default(self, seq: int) -> ScreenFrame | None:
-        return await asyncio.to_thread(self.crew.see, self.crew.default, await self._capture_fresh_frame(seq))
+        lead = self.crew.default
+        return await asyncio.to_thread(self.crew.see, lead, await self.look(seq, await asyncio.to_thread(self.crew.view_of, lead)))
+
+    async def look(self, seq: int, bounds: tuple[int, int, int, int] | None) -> ScreenFrame | None:
+        """A fresh screenshot of the monitor that a task sees. The app sends only the one with the floating bar."""
+        app = self.latest_app_frame
+        if bounds is None or self.runtime.cfg.agent.dry_run or (app is not None and app.bounds == bounds):
+            fresh = await self._capture_fresh_frame(seq)
+            if fresh is None or bounds is None or fresh.bounds == bounds:
+                return fresh  # otherwise the bar has just been moved
+        return await asyncio.to_thread(self._provide_latest_frame, seq, bounds)
 
     def next_task_id(self) -> str:
         self._task_serial += 1
@@ -875,6 +902,7 @@ class SkydiveAppSession:
                 cfg_getter=lambda: self.runtime.cfg.llm,
                 coord_space_getter=lambda: self.runtime.cfg.agent.coord_space,
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
+                # shortcut: only ever the monitor with the floating bar. Give these models `monitor N` too if users ask for it
                 latest_frame_getter=lambda: self.latest_app_frame or self._provide_latest_frame(self.latest_app_seq),
                 fresh_frame_capturer=self._capture_fresh_frame,
                 action_executor=self._wire_executor.execute,
@@ -890,7 +918,9 @@ class SkydiveAppSession:
     def _resolved_target(self) -> str:
         return normalize_device_target(self.runtime.cfg.agent.device_target, platform_override=sys.platform)
 
-    def _capture_local_target(self, *, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame:
+    def _capture_local_target(
+        self, *, max_edge: int, jpeg_quality: int, seq: int, bounds: tuple[int, int, int, int] | None = None,
+    ) -> ScreenFrame:
         target = self._resolved_target()
         if target == "macos":
             return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
@@ -902,38 +932,33 @@ class SkydiveAppSession:
             seq=seq,
             adb_serial=cfg_a.adb_serial,
             adb_path=cfg_a.adb_path,
+            bounds=bounds,
         )
 
-    def _provide_latest_frame(self, seq: int) -> ScreenFrame:
+    def _provide_latest_frame(self, seq: int, bounds: tuple[int, int, int, int] | None = None) -> ScreenFrame:
+        """What the app has sent last. If a task sees another monitor (`bounds`), that one is captured here instead."""
         max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 48)
         target = self._resolved_target()
-        if target != "android" and self.latest_app_frame is not None:
-            f = self.latest_app_frame
-            f = SkyDiveRuntime._downscale_frame(f, max_edge)
-            return ScreenFrame(
-                jpeg_bytes=f.jpeg_bytes,
-                width=f.width,
-                height=f.height,
-                seq=seq,
-                ts=f.ts,
-                mime_type=f.mime_type,
-            )
+        app = self.latest_app_frame if target != "android" else None
         can_local = (
             (target == "android")
             or (target == "macos" and sys.platform == "darwin")
             or (target == "windows" and sys.platform == "win32")
             or (target == "linux" and sys.platform.startswith("linux"))
         )
-        if can_local and not self.runtime.cfg.agent.dry_run:
+        if can_local and not self.runtime.cfg.agent.dry_run and (app is None or bounds not in (None, app.bounds)):
             try:
                 return self._capture_local_target(
                     max_edge=max_edge,
                     jpeg_quality=quality,
                     seq=seq,
+                    bounds=bounds,
                 )
             except Exception as exc:
                 print(f"[SCREEN] Local {target} capture fallback failed: {exc}", flush=True)
+        if app is not None:
+            return replace(SkyDiveRuntime._downscale_frame(app, max_edge), seq=seq)
         # Fallback synthetic empty frame only if neither App nor local device capture succeeded
         im = Image.new("RGB", (896, 560), (24, 28, 36))
         buf = BytesIO()
@@ -1722,7 +1747,7 @@ class SkydiveAppSession:
                     w, h = im.size
             except Exception:
                 return
-            frame = ScreenFrame(jpeg_bytes=payload, width=w, height=h, seq=seq)
+            frame = ScreenFrame(jpeg_bytes=payload, width=w, height=h, seq=seq, bounds=self._app_monitor)
             self._app_frames_by_seq[seq] = frame
             if len(self._app_frames_by_seq) > 64:
                 for old_seq in sorted(self._app_frames_by_seq)[:-64]:
@@ -1831,6 +1856,10 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            return
+
+        if etype == "media.monitor":
+            self._app_monitor = tuple(d["bounds"]) if d.get("bounds") else None
             return
 
         if etype == "media.frame.meta":
@@ -2052,14 +2081,7 @@ class SkydiveAppSession:
                 self._last_bg_archive_at = now
                 compact = SkyDiveRuntime._downscale_frame(watch_frame, ag.watch_max_edge)
                 self.runtime._frame_seq += 1
-                archived = ScreenFrame(
-                    jpeg_bytes=compact.jpeg_bytes,
-                    width=compact.width,
-                    height=compact.height,
-                    seq=self.runtime._frame_seq,
-                    ts=compact.ts,
-                    mime_type=compact.mime_type,
-                )
+                archived = replace(compact, seq=self.runtime._frame_seq)
                 try:
                     await asyncio.to_thread(self.runtime.history.save_frame, archived, label="background_observe")
                 except OSError as exc:

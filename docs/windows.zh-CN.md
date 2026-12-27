@@ -6,6 +6,8 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 
 智能体还可以用整套绘画工具直接在屏幕上作画：钢笔、马克笔、铅笔、炭笔、蜡笔、画笔、油画、书法笔、霓虹、荧光笔、水彩与喷枪，各自具有真实的质感与透明度；图形可以填色，任何笔触都可以设置渐变和不透明度。既可以做简单标注（“把这句话用荧光笔标出来”），也可以画完整的画（“用油画画一幅群山日落”）；说“清除画笔”即可清除。这些质感目前仅在 Windows 上绘制：macOS 会把同样的命令画成普通的钢笔 / 马克笔轮廓，Linux 与 Android 应用暂不支持这些绘画工具。
 
+**多显示器。** 按住悬浮条的拖动手柄，即可像普通窗口一样把它拖到任意显示器。智能体看到的是悬浮条所在的显示器，因此截图大小与单显示器时相同。如果请求涉及其他显示器（“我的第二个屏幕上有什么？”），或所需内容不在当前显示器上，它会另外截取那台显示器，并在其上操作直到任务完成。同时运行多个任务时，每个任务看到的是自己窗口所在的显示器，也可以查看其他显示器。点击、文字和绘图可用于所有显示器。没有任务时，它只观察悬浮条所在的显示器；**OpenAI Realtime** 与 **Gemini Live** 则始终只能看到这台显示器：请把悬浮条拖到希望它们看到的显示器上。
+
 ## 方式一 · 单文件安装包（`.exe`）
 
 1. 前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest) 下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)）。

@@ -11,6 +11,7 @@ import json
 import uuid
 from typing import Any, Protocol
 
+from ..actions.windows_executor import get_windows_monitors
 from ..config import ModeProfile
 from ..context import saved_notes
 from ..context.memory import SharedKVCacheMemory32K
@@ -149,12 +150,13 @@ class TaskManager:
         names = {t.pop("lead"): t["task"] for t in tasks}
         for x in windows:
             x["task"] = names.get(x.pop("lead"))
+        picture = await asyncio.to_thread(self._crew.picture)
         prompt = (
             f"[{format_ts()}]\n{news}\n\nTasks, the newest last:\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tasks)
-            + "\nWindows, front to back:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in windows)
+            + self._monitors(picture) + "\nWindows, front to back:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in windows)
             + "\nAnswer with the JSON only."
         )
-        self.memory.append_user(prompt, frame=await asyncio.to_thread(self._crew.picture), tag="manager_request")
+        self.memory.append_user(prompt, frame=picture, tag="manager_request")
         self.memory.prune_old_images(keep_recent_frames=_KEEP_IMAGES)
         try:
             reply = (await self._llm.reflect_low_thinking(self.memory.messages())).content
@@ -166,6 +168,17 @@ class TaskManager:
         if not isinstance(actions, list):
             raise ValueError("its answer holds no actions")
         return actions
+
+    def _monitors(self, picture: ScreenFrame | None) -> str:
+        areas = self._crew.room.desk.areas()
+        if len(areas) < 2:
+            return ""
+        sizes = ", ".join(f"{n}{' (primary)' if n == 1 else ''} from X {left} to {right}, Y {top} to {bottom}"
+                          for n, (left, top, right, bottom) in enumerate(areas, 1))
+        shown = [m.bounds for m in get_windows_monitors()]
+        seen = f"The picture shows only monitor {shown.index(picture.bounds) + 1}. " if picture and picture.bounds in shown else ""
+        return (f"\nThe user has {len(areas)} monitors, and tasks can use all of them: each sees the one with its own window. As they are arranged: {sizes}. {seen}"
+                "`place` takes \"monitor\": NUMBER too, and its percent are of that one; without it the primary monitor is meant.")
 
     async def _carry_out(self, actions: list[Any]) -> str:
         """Returns what the model has to know: what went wrong, or what was left out because the user has said more."""
@@ -204,7 +217,10 @@ class TaskManager:
             at = action.get("at")
             if not (isinstance(at, list) and len(at) == 4 and all(type(v) in (int, float) for v in at)):
                 raise ValueError("`at` is [LEFT, TOP, WIDTH, HEIGHT]")
-            return f"it is at {await self._crew.room.place(window or '', at)}"
+            monitor = action.get("monitor") or 1
+            if type(monitor) is not int:
+                raise ValueError("`monitor` is a number")
+            return f"it is at {await self._crew.room.place(window or '', at, monitor)}"
         if op == "close":
             await self._crew.room.close(window or "")
             return "OK"
