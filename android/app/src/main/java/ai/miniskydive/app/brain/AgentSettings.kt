@@ -58,14 +58,23 @@ data class LlmConfig(
     val searchesWeb get() = webSearch && isClaude
 }
 
-data class AgentSettings(
-    val profiles: List<LlmProfile> = listOf(LlmProfile(name = PRESETS[0].label, url = PRESETS[0].url, model = PRESETS[0].model)),
+/** Which AIs work, how they do it together, and by which instructions. In the settings file, as in the desktop app, it is a "mode". */
+data class AgentProfile(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String = "", // blank until [AgentSettings.named]
+    val deep: Boolean = false, // the acting model alone
     val actingId: String = "", // unknown = the first one
     val planningId: String = "", // unknown = the same as the acting one
+    val useFor: String = "", // only kept for the desktop app, whose default agent gives jobs to the others by it
+    val instructions: String = "",
+)
+
+data class AgentSettings(
+    val profiles: List<LlmProfile> = listOf(LlmProfile(name = PRESETS[0].label, url = PRESETS[0].url, model = PRESETS[0].model)),
+    val agents: List<AgentProfile> = firstAgents(),
+    val agentId: String = "", // the one that the user talks to, unknown = the first one
     /** "profile id@server", "server" and "asr@server" -> key. A key was saved for one server and never goes to another. */
     val keys: Map<String, String> = emptyMap(),
-    val deepMode: Boolean = false,
-    val commonInstructions: String = "",
     val asrMode: String = "local", // "local" (bundled offline SenseVoice) | "remote" (OpenAI-compatible ASR)
     val asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
     val asrModel: String = "FunAudioLLM/SenseVoiceSmall",
@@ -78,10 +87,17 @@ data class AgentSettings(
     val routeMaxMb: Int = 10,
     val showThoughts: Boolean = true,
 ) {
-    val actingProfile get() = profiles.firstOrNull { it.id == actingId } ?: profiles.first()
-    val planningProfile get() = profiles.firstOrNull { it.id == planningId } ?: actingProfile
+    val agent get() = agents.firstOrNull { it.id == agentId } ?: agents.first()
+    val deepMode get() = agent.deep
+    val commonInstructions get() = agent.instructions
+    val actingProfile get() = actingOf(agent)
+    val planningProfile get() = planningOf(agent)
     val acting get() = config(actingProfile)
     val planning get() = config(planningProfile)
+
+    fun actingOf(agent: AgentProfile) = profiles.firstOrNull { it.id == agent.actingId } ?: profiles.first()
+
+    fun planningOf(agent: AgentProfile) = profiles.firstOrNull { !agent.deep && it.id == agent.planningId } ?: actingOf(agent)
 
     fun keyOf(profile: LlmProfile): String {
         val origin = urlOrigin(profile.url)
@@ -115,12 +131,25 @@ data class AgentSettings(
         profile.run { LlmConfig(url, model, key, dialect, effort, webSearch, instructions) }
 
     /** The lists show only names, so two profiles must not share one. */
-    fun freeName(wanted: String, exceptId: String = ""): String {
-        val taken = profiles.filter { it.id != exceptId }.map { it.name }
-        return (sequenceOf(wanted) + generateSequence(2) { it + 1 }.map { "$wanted $it" }).first { it !in taken }
+    fun freeName(wanted: String, exceptId: String = "") = free(wanted, profiles.filter { it.id != exceptId }.map { it.name })
+
+    fun freeAgentName(wanted: String, exceptId: String = "") = free(wanted, agents.filter { it.id != exceptId }.map { it.name })
+
+    /** Every agent with a name of its own: [normal] or [deep] where there was none. */
+    fun named(normal: String, deep: String) = agents.fold(copy(agents = emptyList())) { s, a ->
+        s.copy(agents = s.agents + a.copy(name = s.freeAgentName(a.name.ifBlank { if (a.deep) deep else normal })))
     }
 
     companion object {
+        /** For someone who had none yet: one for each of the two modes there were then. In the deep one the planner did it all. */
+        fun firstAgents(actingId: String = "", planningId: String = "", instructions: String = "") = listOf(
+            AgentProfile("normal", actingId = actingId, planningId = planningId, instructions = instructions),
+            AgentProfile("deep", deep = true, actingId = planningId.ifEmpty { actingId }, instructions = instructions),
+        )
+
+        private fun free(wanted: String, taken: List<String>) =
+            (sequenceOf(wanted) + generateSequence(2) { it + 1 }.map { "$wanted $it" }).first { it !in taken }
+
         // The variants are what the speech recognition writes when the soft "h" is lost in noise.
         val DEFAULT_WAKE_WORDS = listOf("헤이 스카이", "페이 스카이", "케이 스카이", "에이 스카이", "hey sky")
         private val COMMAS = Regex("[,，、]")
@@ -150,19 +179,27 @@ object SettingsFile {
         "id" to WORD, "name" to ANY, "dialect" to WORD_OR_BLANK, "url" to ANY, "model" to ANY,
         "effort" to WORD_OR_BLANK, "web_search" to SWITCH, "instructions" to ANY,
     )
+    private val METHOD = Regex("normal|deep")
+    private val AGENT = mapOf(
+        "id" to WORD, "mode_name" to ANY, "agent_mode" to METHOD, "fast_profile" to WORD_OR_BLANK, "planner_profile" to WORD_OR_BLANK,
+        "use_for" to ANY, "common_instructions" to ANY,
+    )
     private val FORM = mapOf(
-        "fast_profile" to WORD_OR_BLANK, "planner_profile" to WORD_OR_BLANK, "agent_mode" to Regex("normal|deep"),
+        "mode" to WORD_OR_BLANK, "fast_profile" to WORD_OR_BLANK, "planner_profile" to WORD_OR_BLANK, "agent_mode" to METHOD,
         "common_instructions" to ANY, "asr_mode" to WORD_OR_BLANK, "asr_endpoint" to ANY, "asr_model" to ANY,
         "asr_api_key" to ANY, "wake_enabled" to SWITCH, "wake_words" to ANY,
         "wake_idle" to Regex("\\d{1,4}(\\.\\d+)?"), "wake_standby" to SWITCH,
     )
 
     fun write(s: AgentSettings, withKeys: Boolean): JSONObject {
+        fun JSONObject.putAgent(a: AgentProfile) = this
+            .put("fast_profile", s.actingOf(a).id)
+            .put("planner_profile", if (s.planningOf(a).id == a.planningId) a.planningId else "")
+            .put("agent_mode", if (a.deep) "deep" else "normal")
+            .put("common_instructions", a.instructions)
         val settings = JSONObject()
-            .put("fast_profile", s.actingProfile.id)
-            .put("planner_profile", if (s.planningProfile == s.actingProfile) "" else s.planningProfile.id)
-            .put("agent_mode", if (s.deepMode) "deep" else "normal")
-            .put("common_instructions", s.commonInstructions)
+            .put("mode", s.agent.id)
+            .putAgent(s.agent) // all that older versions know
             .put("asr_mode", if (s.asrMode == "remote") "http" else "local")
             .put("asr_endpoint", s.asrEndpoint)
             .put("asr_model", s.asrModel)
@@ -183,12 +220,14 @@ object SettingsFile {
             if (withKeys) o.put("token", s.keyOf(p))
             profiles.put(o)
         }
-        return JSONObject().put("app", APP).put("settings", settings).put("profiles", profiles)
+        val agents = JSONArray(s.agents.map { JSONObject().put("id", it.id).put("mode_name", it.name).put("use_for", it.useFor).putAgent(it) })
+        return JSONObject().put("app", APP).put("settings", settings).put("profiles", profiles).put("modes", agents)
     }
 
     /**
      * The settings in a file that anyone may have written, over those in [current]. The Int is how many realtime
-     * profiles were left out: they need a live socket that this app does not have.
+     * profiles were left out, and the agents that act with them: they need a live socket that this app does not have.
+     * Agents without a name in the file have none yet, see [AgentSettings.named].
      * @throws IllegalArgumentException when anything in it does not fit
      */
     fun read(text: String, current: AgentSettings): Pair<AgentSettings, Int> {
@@ -204,7 +243,8 @@ object SettingsFile {
         for (key in listOf("keep_requests", "show_thoughts")) require(!f.has(key) || f.get(key) is Boolean) { "bad $key" }
         for (key in listOf("route_min_actions", "route_max_mb")) require(!f.has(key) || f.get(key) is Int) { "bad $key" }
 
-        val all = (0 until list.length()).map { requireNotNull(list.optJSONObject(it)) { "bad profile" } }
+        fun objects(array: JSONArray) = (0 until array.length()).map { requireNotNull(array.optJSONObject(it)) { "bad profile" } }
+        val all = objects(list)
         for (p in all) {
             for ((key, pattern) in PROFILE) check(p, key, pattern)
             if (p.has("token")) check(p, "token", ANY)
@@ -212,14 +252,31 @@ object SettingsFile {
         require(all.map { it.getString("id") }.toSet().size == all.size) { "two profiles with one id" }
         val usable = all.filter { it.getString("dialect") !in REALTIME }
         require(usable.isNotEmpty()) { "no usable profile" }
+        val modes = if (data.has("modes")) objects(requireNotNull(data.optJSONArray("modes")) { "bad modes" }) else emptyList()
+        for (m in modes) for ((key, pattern) in AGENT) check(m, key, pattern)
+        require(modes.map { it.getString("id") }.toSet().size == modes.size) { "two agents with one id" }
 
         fun text(key: String, old: String) = if (f.has(key)) f.getString(key) else old
+        val ids = usable.map { it.getString("id") }
+        val realtime = all.map { it.getString("id") } - ids.toSet()
+        val agents = modes.filter { it.getString("fast_profile") !in realtime }.map {
+            AgentProfile(
+                id = it.getString("id"),
+                name = it.getString("mode_name").trim(),
+                deep = it.getString("agent_mode") == "deep",
+                actingId = it.getString("fast_profile"),
+                planningId = it.getString("planner_profile"),
+                useFor = it.getString("use_for"),
+                instructions = it.getString("common_instructions"),
+            )
+        }
         var s = current.copy(
             profiles = emptyList(),
-            actingId = text("fast_profile", ""),
-            planningId = text("planner_profile", ""),
-            deepMode = text("agent_mode", if (current.deepMode) "deep" else "normal") == "deep",
-            commonInstructions = text("common_instructions", current.commonInstructions),
+            agents = agents.ifEmpty { // from an older version
+                fun known(key: String) = text(key, "").takeIf { it in ids }.orEmpty()
+                AgentSettings.firstAgents(known("fast_profile"), known("planner_profile"), text("common_instructions", current.commonInstructions))
+            },
+            agentId = if (agents.isEmpty()) text("agent_mode", if (current.deepMode) "deep" else "normal") else text("mode", ""),
             asrMode = if (text("asr_mode", current.asrMode) in setOf("http", "remote")) "remote" else "local",
             asrEndpoint = text("asr_endpoint", current.asrEndpoint),
             asrModel = text("asr_model", current.asrModel),

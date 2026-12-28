@@ -2,6 +2,7 @@ package ai.miniskydive.app
 
 import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.ActionParser
+import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
@@ -39,7 +40,7 @@ class TaskLoopTest {
 
     private val fast = LlmProfile(id = "fast", name = "Fast", url = "http://10.0.0.2:1/v1", model = "fast")
     private val planner = LlmProfile(id = "plan", name = "Plan", url = "http://10.0.0.2:2/v1", model = "plan", effort = "high")
-    private var settings = AgentSettings(profiles = listOf(fast, planner), actingId = "fast", planningId = "plan", wakeEnabled = false)
+    private var settings = AgentSettings(profiles = listOf(fast, planner), agents = AgentSettings.firstAgents("fast", "plan"), wakeEnabled = false)
 
     private val executed = mutableListOf<String>()
     private val spoken = mutableListOf<String>()
@@ -377,12 +378,15 @@ class TaskLoopTest {
     }
 
     @Test
-    fun inDeepModeThePlannerActsItself() = runTest {
-        settings = settings.copy(deepMode = true)
+    fun anotherAgentWorksWithItsOwnModelAndInstructions() = runTest {
+        val solo = AgentProfile("solo", deep = true, actingId = "plan", planningId = "fast", instructions = "반말로 해")
+        settings = settings.copy(agents = settings.agents + solo, agentId = "solo")
         acts = { n -> if (n == 1) "click 7 7" else "done \"ok\"" }
         brain().onUserUtterance("체스 둬 줘")
         advanceUntilIdle()
         assertTrue(actionCalls.all { it.first.model == "plan" && it.first.effort == "high" && "DEEP_ACTION" in it.second })
+        assertTrue(plannerCalls.all { it.first.model == "plan" })
+        assertTrue(systemPrompts.all { "반말로 해" in it })
     }
 
     @Test

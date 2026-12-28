@@ -1,5 +1,6 @@
 package ai.miniskydive.app
 
+import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.LlmProfile
@@ -91,9 +92,9 @@ class SettingsTest {
         cipher.works = false
         val unreadable = prefs.load()
         assertEquals("", unreadable.acting.key)
-        assertTrue(prefs.save(unreadable.copy(deepMode = true)))
+        assertTrue(prefs.save(unreadable.copy(agentId = "deep")))
         assertEquals(secrets, values["secrets"])
-        assertFalse(prefs.save(unreadable.copy(deepMode = true).withKey(profile, "new-secret")))
+        assertFalse(prefs.save(unreadable.copy(agentId = "deep").withKey(profile, "new-secret")))
         assertFalse(values.toString().contains("new-secret"))
 
         cipher.works = true
@@ -123,8 +124,55 @@ class SettingsTest {
 
         val withoutKeys = SettingsFile.write(s, withKeys = false)
         assertFalse("k1" in withoutKeys.toString())
-        assertEquals(s.copy(planningId = ""), SettingsFile.read(SettingsFile.write(s, withKeys = true).toString(), AgentSettings()).first)
+        assertEquals(s, SettingsFile.read(SettingsFile.write(s, withKeys = true).toString(), AgentSettings()).first)
         assertNull(withoutKeys.getJSONArray("profiles").getJSONObject(0).opt("token"))
+    }
+
+    private fun profile(id: String, dialect: String = "openai") =
+        """{"id": "$id", "name": "$id", "dialect": "$dialect", "url": "https://$id.example/v1", "model": "m", "effort": "low", "web_search": "0", "instructions": ""}"""
+
+    private fun agent(id: String, acting: String, planning: String = "", method: String = "normal") =
+        """{"id": "$id", "mode_name": "$id", "agent_mode": "$method", "fast_profile": "$acting", "planner_profile": "$planning",
+            "use_for": "간단한 검색", "common_instructions": "$id 지침"}"""
+
+    @Test
+    fun theOnlyRolesOfAnOlderVersionBecomeAgentsThatWorkAsBefore() {
+        fun stored(method: String) = """{"app": "MiniSkydive", "settings": {"fast_profile": "a", "planner_profile": "b", "agent_mode": "$method",
+            "common_instructions": "짧게"}, "profiles": [${profile("x")}, ${profile("a")}, ${profile("b")}]}"""
+        fun load(method: String) = AppPreferences(fakePrefs(mutableMapOf("settings" to stored(method))), FakeCipher(), "일반", "심층").load()
+
+        val normal = load("normal")
+        assertEquals(listOf("일반", "심층"), normal.agents.map { it.name })
+        assertEquals(listOf("a", "b", "짧게"), listOf(normal.actingProfile.id, normal.planningProfile.id, normal.commonInstructions))
+        val deep = load("deep")
+        assertTrue(deep.deepMode)
+        assertEquals("the planner did it all in that mode", listOf("b", "b"), listOf(deep.actingProfile.id, deep.planningProfile.id))
+    }
+
+    @Test
+    fun theAgentsOfTheWindowsAppComeAlong() {
+        val file = """{"app": "MiniSkydive", "settings": {"mode": "fast", "fast_profile": "a", "planner_profile": "b", "agent_mode": "normal"},
+            "profiles": [${profile("a")}, ${profile("b")}, ${profile("live", "gemini_live")}],
+            "modes": [${agent("talk", "live")}, ${agent("fast", "a", "b")}, ${agent("alone", "b", method = "deep")}, ${agent("half", "a", "live")}]}"""
+        val s = SettingsFile.read(file, AgentSettings()).first
+        assertEquals("one that talks in real time cannot work here", listOf("fast", "alone", "half"), s.agents.map { it.id })
+        assertEquals("fast", s.agent.id)
+        assertEquals("fast 지침", s.commonInstructions)
+        assertEquals("a planner that cannot be used here", "a", s.planningOf(s.agents[2]).id)
+        assertEquals("b", s.copy(agentId = "alone").acting.url.substringAfter("//").substringBefore('.'))
+
+        assertEquals("the next profile takes over", "b", s.without(s.profiles[0]).run { actingOf(agents[0]).id })
+
+        val prefs = AppPreferences(fakePrefs(mutableMapOf()), FakeCipher())
+        val edited = s.copy(agents = s.agents.dropLast(1), agentId = "alone")
+        assertTrue(prefs.save(edited))
+        assertEquals("nothing gets lost, not even what only the Windows app uses", edited, prefs.load())
+    }
+
+    @Test
+    fun everyAgentHasANameOfItsOwn() {
+        val agents = listOf(AgentProfile("a", "일반"), AgentProfile("b"), AgentProfile("c", deep = true), AgentProfile("d", "일반"))
+        assertEquals(listOf("일반", "일반 2", "심층", "일반 3"), AgentSettings(agents = agents).named("일반", "심층").agents.map { it.name })
     }
 
     @Test
@@ -139,6 +187,9 @@ class SettingsTest {
             """{"app": "MiniSkydive", "settings": {"wake_idle": "soon"}, "profiles": [$profile]}""",
             """{"app": "MiniSkydive", "settings": {"route_max_mb": "5"}, "profiles": [$profile]}""",
             """{"app": "MiniSkydive", "settings": {}, "profiles": [{"id": "../x"}]}""",
+            """{"app": "MiniSkydive", "settings": {}, "profiles": [$profile], "modes": {}}""",
+            """{"app": "MiniSkydive", "settings": {}, "profiles": [$profile], "modes": [{"id": "m", "mode_name": "M"}]}""",
+            """{"app": "MiniSkydive", "settings": {}, "profiles": [$profile], "modes": [${agent("m", "p")}, ${agent("m", "p")}]}""",
         )) assertThrows(bad, IllegalArgumentException::class.java) { SettingsFile.read(bad, AgentSettings()) }
     }
 }

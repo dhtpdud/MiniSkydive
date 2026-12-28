@@ -1,6 +1,7 @@
 package ai.miniskydive.app.ui
 
 import ai.miniskydive.app.R
+import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.EFFORTS
@@ -46,6 +47,8 @@ class SettingsForm(
     private var draft = prefs.load()
     private var editedId = draft.actingProfile.id
     private val edited get() = draft.profiles.firstOrNull { it.id == editedId } ?: draft.actingProfile
+    private var editedAgentId = draft.agent.id
+    private val editedAgent get() = draft.agents.firstOrNull { it.id == editedAgentId } ?: draft.agent
 
     private val showers = mutableListOf<() -> Unit>()
     private var voiceShower: () -> Unit = {}
@@ -58,7 +61,7 @@ class SettingsForm(
     private val importFrom = ui.registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::import) }
 
     fun addTo(root: LinearLayout) {
-        listOf(profileCard(), rolesCard(), speechCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
+        listOf(defaultAgentCard(), agentCard(), profileCard(), speechCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
         show()
     }
 
@@ -95,6 +98,10 @@ class SettingsForm(
 
     private fun edit(profile: LlmProfile) {
         draft = draft.copy(profiles = draft.profiles.map { if (it.id == profile.id) profile else it })
+    }
+
+    private fun edit(agent: AgentProfile) {
+        draft = draft.copy(agents = draft.agents.map { if (it.id == agent.id) agent else it })
     }
 
     private fun toast(text: String) = Toast.makeText(ui, text, Toast.LENGTH_LONG).show()
@@ -154,23 +161,57 @@ class SettingsForm(
         addView(text(R.string.lbl_instructions, { ui.getString(R.string.ph_instructions) }, { edited.instructions }, lines = 4) { edit(edited.copy(instructions = it.trim())) })
     }
 
-    private fun rolesCard() = ui.sectionCard(ui.getString(R.string.section_roles)).apply {
-        addView(choice(R.string.lbl_acting, { draft.profiles.map { it.name } }, { draft.profiles.indexOf(draft.actingProfile) }) {
-            val same = draft.planningProfile == draft.actingProfile
-            draft = draft.copy(actingId = draft.profiles[it].id, planningId = if (same) "" else draft.planningId)
+    private fun method(agent: AgentProfile) = ui.getString(if (agent.deep) R.string.method_deep else R.string.method_normal)
+
+    private fun defaultAgentCard() = ui.sectionCard(ui.getString(R.string.section_default_agent)).apply {
+        addView(choice(R.string.lbl_agent, { draft.agents.map { it.name } }, { draft.agents.indexOf(draft.agent) }, info = ui.getString(R.string.desc_default_agent)) {
+            draft = draft.copy(agentId = draft.agents[it].id)
         })
-        addView(choice(
-            R.string.lbl_planning,
-            { listOf(ui.getString(R.string.opt_same_as_acting)) + draft.profiles.map { it.name } },
-            { if (draft.planningProfile == draft.actingProfile) 0 else draft.profiles.indexOf(draft.planningProfile) + 1 },
-        ) { draft = draft.copy(planningId = if (it == 0) "" else draft.profiles[it - 1].id) })
-        val modes = listOf(R.string.agent_mode_normal, R.string.agent_mode_deep).map(ui::getString)
-        val explained = listOf(R.string.desc_agent_mode_normal, R.string.desc_agent_mode_deep).map(ui::getString)
-        val about = modes.zip(explained).joinToString("\n\n") { (mode, text) -> "$mode: $text" }
-        addView(choice(R.string.lbl_agent_mode, { modes }, { if (draft.deepMode) 1 else 0 }, info = about) { draft = draft.copy(deepMode = it == 1) })
+        addView(note { "${method(draft.agent)} · ${setOf(draft.actingProfile, draft.planningProfile).joinToString(" + ") { it.name }}" })
         addView(switch(R.string.sw_thoughts, { draft.showThoughts }) { draft = draft.copy(showThoughts = it) })
-        addView(text(R.string.lbl_common_instructions, { ui.getString(R.string.ph_common_instructions) }, { draft.commonInstructions }, lines = 4) {
-            draft = draft.copy(commonInstructions = it.trim())
+    }
+
+    /** None of this changes which one is used. */
+    private fun agentCard() = ui.sectionCard(ui.getString(R.string.section_agents)).apply {
+        fun shown(agent: AgentProfile) = if (agent == draft.agent) "${agent.name} ${ui.getString(R.string.mark_default)}" else agent.name
+        fun append(agent: AgentProfile) {
+            draft = draft.copy(agents = draft.agents + agent.copy(id = AgentProfile().id, name = draft.freeAgentName(agent.name)))
+            editedAgentId = draft.agents.last().id
+        }
+        addView(choice(R.string.lbl_edited_agent, { draft.agents.map(::shown) }, { draft.agents.indexOf(editedAgent) }) { editedAgentId = draft.agents[it].id })
+        val add = ui.actionChip(ui.getString(R.string.btn_add_agent)) {
+            change { append(draft.agent.copy(name = ui.getString(R.string.agent_new), deep = false, useFor = "", instructions = "")) }
+        }
+        val duplicate = ui.actionChip(ui.getString(R.string.btn_duplicate)) { change { append(editedAgent) } }
+        val delete = ui.actionChip(ui.getString(R.string.btn_delete)) {
+            change {
+                draft = draft.copy(agents = draft.agents - editedAgent)
+                editedAgentId = draft.agent.id
+            }
+        }
+        showers += { delete.visibility = if (draft.agents.size > 1) View.VISIBLE else View.GONE }
+        addView(rowOf(add, duplicate, delete))
+        addView(text(R.string.lbl_profile_name, { "" }, { editedAgent.name }) {
+            edit(editedAgent.copy(name = draft.freeAgentName(it.trim().ifEmpty { method(editedAgent) }, exceptId = editedAgent.id)))
+        })
+        val methods = listOf(R.string.method_normal, R.string.method_deep).map(ui::getString)
+        val explained = listOf(R.string.desc_agent_mode_normal, R.string.desc_agent_mode_deep).map(ui::getString)
+        val about = methods.zip(explained).joinToString("\n\n") { (method, text) -> "$method: $text" }
+        addView(choice(R.string.lbl_method, { methods }, { if (editedAgent.deep) 1 else 0 }, info = about) { edit(editedAgent.copy(deep = it == 1)) })
+        addView(choice(R.string.lbl_acting, { draft.profiles.map { it.name } }, { draft.profiles.indexOf(draft.actingOf(editedAgent)) }) {
+            val same = draft.planningOf(editedAgent) == draft.actingOf(editedAgent)
+            edit(editedAgent.copy(actingId = draft.profiles[it].id, planningId = if (same) "" else editedAgent.planningId))
+        })
+        addView(group({ !editedAgent.deep }) {
+            addView(choice(
+                R.string.lbl_planning,
+                { listOf(ui.getString(R.string.opt_same_as_acting)) + draft.profiles.map { it.name } },
+                { if (draft.planningOf(editedAgent) == draft.actingOf(editedAgent)) 0 else draft.profiles.indexOf(draft.planningOf(editedAgent)) + 1 },
+                info = ui.getString(R.string.desc_planning),
+            ) { edit(editedAgent.copy(planningId = if (it == 0) "" else draft.profiles[it - 1].id)) })
+        })
+        addView(text(R.string.lbl_common_instructions, { ui.getString(R.string.ph_common_instructions) }, { editedAgent.instructions }, lines = 4) {
+            edit(editedAgent.copy(instructions = it.trim()))
         })
     }
 
@@ -327,8 +368,9 @@ class SettingsForm(
         }
         AlertDialog.Builder(ui).setMessage(R.string.import_confirm)
             .setPositiveButton(R.string.btn_import) { _, _ ->
-                draft = settings
+                draft = prefs.named(settings)
                 editedId = draft.actingProfile.id
+                editedAgentId = draft.agent.id
                 show()
                 if (skipped > 0) toast(ui.getString(R.string.import_skipped, skipped))
                 if (save()) toast(ui.getString(R.string.settings_saved))

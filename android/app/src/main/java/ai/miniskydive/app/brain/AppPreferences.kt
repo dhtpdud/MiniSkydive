@@ -1,5 +1,6 @@
 package ai.miniskydive.app.brain
 
+import ai.miniskydive.app.R
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
@@ -58,13 +59,21 @@ class KeystoreCipher : SecretCipher {
 class AppPreferences(
     private val prefs: SharedPreferences,
     private val cipher: SecretCipher,
+    private val normalName: String = "Normal",
+    private val deepName: String = "Deep",
 ) {
     constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences("miniskydive_prefs", Context.MODE_PRIVATE),
         KeystoreCipher(),
+        context.getString(R.string.agent_mode_normal),
+        context.getString(R.string.agent_mode_deep),
     )
 
-    fun load(): AgentSettings {
+    fun named(s: AgentSettings) = s.named(normalName, deepName)
+
+    fun load() = named(stored())
+
+    private fun stored(): AgentSettings {
         val stored = prefs.getString(SETTINGS, null) ?: return if (prefs.contains("llm_base_url")) migrate() else AgentSettings()
         val base = AgentSettings(keys = readKeys().orEmpty())
         return try {
