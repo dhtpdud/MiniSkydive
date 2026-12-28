@@ -6,6 +6,7 @@ import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.EFFORTS
+import ai.miniskydive.app.brain.LANGUAGES
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.PRESETS
@@ -55,6 +56,7 @@ class SettingsForm(
     private val onEnroll: () -> Unit,
 ) {
     private var draft = prefs.load()
+    private val shown = draft.language to draft.theme // what this screen was built with
     private var editedId = draft.actingProfile.id
     private val edited get() = draft.profiles.firstOrNull { it.id == editedId } ?: draft.actingProfile
     private var editedAgentId = draft.agent.id
@@ -73,7 +75,7 @@ class SettingsForm(
     private val importFrom = ui.registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::import) }
 
     fun addTo(root: LinearLayout) {
-        listOf(defaultAgentCard(), agentCard(), profileCard(), speechCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
+        listOf(defaultAgentCard(), agentCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
         show()
     }
 
@@ -97,6 +99,7 @@ class SettingsForm(
         if (!prefs.save(draft)) toast(ui.getString(R.string.keys_not_saved))
         show()
         onSaved()
+        if (shown != draft.language to draft.theme) ui.recreate()
     }
 
     fun show() = showers.forEach { it() }
@@ -192,7 +195,6 @@ class SettingsForm(
             draft = draft.copy(agentId = draft.agents[it].id)
         })
         addView(note { "${method(draft.agent)} · ${setOf(draft.actingProfile, draft.planningProfile).joinToString(" + ") { it.name }}" })
-        addView(switch(R.string.sw_thoughts, { draft.showThoughts }) { draft = draft.copy(showThoughts = it) })
     }
 
     /** None of this changes which one is used. */
@@ -266,6 +268,8 @@ class SettingsForm(
             addView(switch(R.string.lbl_wake_standby, { draft.autoStandby }, R.string.desc_wake_standby) { draft = draft.copy(autoStandby = it) })
         })
 
+        addView(switch(R.string.lbl_ignore_speaker, { draft.ignoreSpeaker }, R.string.desc_ignore_speaker) { draft = draft.copy(ignoreSpeaker = it) })
+
         addView(name(R.string.lbl_my_voice, ui.getString(R.string.desc_my_voice)))
         val enroll = ui.actionChip(ui.getString(R.string.btn_enroll)) { onEnroll() }
         val forget = ui.actionChip(ui.getString(R.string.btn_delete)) {
@@ -279,6 +283,26 @@ class SettingsForm(
         }
         showers += voiceShower
         addView(rowOf(enroll, forget))
+    }
+
+    private fun lookCard() = ui.sectionCard(ui.getString(R.string.section_look)).apply {
+        val languages = listOf("auto") + LANGUAGES
+        val names = listOf(ui.getString(R.string.opt_auto), "English", "한국어", "简体中文")
+        addView(choice(R.string.lbl_language, { names }, { languages.indexOf(draft.language) }) { draft = draft.copy(language = languages[it]) })
+        val themes = listOf("auto", "dark", "light", "glass")
+        val looks = listOf(R.string.opt_auto, R.string.opt_dark, R.string.opt_light, R.string.opt_glass).map(ui::getString)
+        addView(choice(R.string.lbl_theme, { looks }, { themes.indexOf(draft.theme) }) { draft = draft.copy(theme = themes[it]) })
+    }
+
+    private fun captureCard() = ui.sectionCard(ui.getString(R.string.section_capture), ui.getString(R.string.desc_capture)).apply {
+        addView(number(R.string.lbl_capture_edge, R.string.opt_px, listOf(640, 960, 1280, 1600, 1920, 2560, 3840), { draft.captureMaxEdge }) { draft = draft.copy(captureMaxEdge = it) })
+        addView(number(R.string.lbl_capture_quality, R.string.opt_percent, listOf(40, 50, 62, 75, 85, 95), { draft.jpegQuality }) { draft = draft.copy(jpegQuality = it) })
+    }
+
+    private fun behaviorCard() = ui.sectionCard(ui.getString(R.string.section_behavior)).apply {
+        addView(switch(R.string.sw_touch_marks, { draft.touchMarks }) { draft = draft.copy(touchMarks = it) })
+        addView(switch(R.string.sw_captions, { draft.captions }) { draft = draft.copy(captions = it) })
+        addView(switch(R.string.sw_thoughts, { draft.showThoughts }) { draft = draft.copy(showThoughts = it) })
     }
 
     private fun memoryCard() = ui.sectionCard(ui.getString(R.string.section_memory), ui.getString(R.string.desc_routes)).apply {
@@ -547,7 +571,7 @@ class SettingsForm(
     }
 
     private fun note(text: () -> String) = TextView(ui).apply {
-        setTextColor(Color.parseColor("#94A3B8"))
+        setTextColor(Look.color("#94A3B8"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         setPadding(0, 0, 0, ui.dp(8))
         showers += {

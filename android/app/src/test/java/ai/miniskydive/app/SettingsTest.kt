@@ -10,16 +10,17 @@ import ai.miniskydive.app.brain.SettingsFile
 import ai.miniskydive.app.brain.TermuxSetup
 import ai.miniskydive.app.brain.urlOrigin
 import android.content.SharedPreferences
+import java.io.File
+import java.lang.reflect.Proxy
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.lang.reflect.Proxy
-import java.util.Base64
-import java.util.zip.GZIPInputStream
 
 class FakeCipher(var works: Boolean = true) : SecretCipher {
     override fun encrypt(plain: String) = if (works) plain.reversed() else error("no Keystore")
@@ -172,6 +173,29 @@ class SettingsTest {
         assertNull(withoutKeys.getJSONArray("profiles").getJSONObject(0).opt("token"))
     }
 
+    @Test
+    fun theLookAndTheCaptureComeAlongButNotBeyondWhatTheyCanBe() {
+        val chosen = AgentSettings(
+            language = "ko", theme = "glass", captureMaxEdge = 1920, jpegQuality = 80, captions = false, touchMarks = false, ignoreSpeaker = true,
+        ).named("일반", "심층")
+        assertEquals(chosen, SettingsFile.read(SettingsFile.write(chosen, withKeys = false).toString(), AgentSettings()).first.copy(agentId = "", agents = chosen.agents))
+        fun read(settings: String) = SettingsFile.read(
+            """{"app": "MiniSkydive", "settings": $settings, "profiles": [${JSONObject(SettingsFile.write(chosen, false).toString()).getJSONArray("profiles").get(0)}]}""", AgentSettings(),
+        ).first
+        assertEquals(3840 to 30, read("""{"capture_max_edge": "99999", "capture_jpeg_quality": "1"}""").run { captureMaxEdge to jpegQuality })
+        assertEquals(1280 to 62, read("""{"capture_max_edge": "", "capture_jpeg_quality": "", "ui_language": "xx"}""").run { captureMaxEdge to jpegQuality })
+        assertThrows(IllegalArgumentException::class.java) { read("""{"theme": "pink"}""") }
+    }
+
+    @Test
+    fun everyTextExistsInEveryLanguage() {
+        fun texts(folder: String) = Regex("<string name=\"([^\"]+)\"(.*?)>(.*?)</string>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(File("src/main/res/$folder/strings.xml").readText()).filter { "translatable" !in it.groupValues[2] }
+            .associate { it.groupValues[1] to Regex("%\\d\\$[^a-z]*[a-z]").findAll(it.groupValues[3]).map { f -> f.value }.sorted().toList() }
+        assertEquals(texts("values"), texts("values-ko"))
+        assertEquals(texts("values"), texts("values-zh"))
+    }
+
     private fun profile(id: String, dialect: String = "openai") =
         """{"id": "$id", "name": "$id", "dialect": "$dialect", "url": "https://$id.example/v1", "model": "m", "effort": "low", "web_search": "0", "instructions": ""}"""
 
@@ -267,6 +291,6 @@ class SettingsTest {
         val here = AgentSettings(profiles = listOf(LlmProfile(id = "here", name = "H", url = "https://h.example/v1", model = "m")))
         val (live, skipped) = SettingsFile.read(file("live", "", profile("live", "wss://x.example", "gemini_live")), here)
         assertEquals(1, skipped)
-        assertEquals("a file with nothing but realtime profiles takes no agent away", here, live)
+        assertEquals("a file with nothing but realtime profiles takes no agent away", here.copy(language = "ko"), live)
     }
 }

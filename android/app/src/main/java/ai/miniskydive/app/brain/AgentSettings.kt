@@ -94,6 +94,13 @@ data class AgentSettings(
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,
     val showThoughts: Boolean = true,
+    val captions: Boolean = true, // what was heard, and short answers
+    val touchMarks: Boolean = true,
+    val ignoreSpeaker: Boolean = false,
+    val captureMaxEdge: Int = 1280,
+    val jpegQuality: Int = 62,
+    val language: String = "auto", // of the app's own texts
+    val theme: String = "auto",
 ) {
     val agent get() = agents.firstOrNull { it.id == agentId } ?: agents.first()
     val deepMode get() = agent.deep
@@ -187,6 +194,9 @@ fun urlOrigin(url: String): String {
     return http.toHttpUrlOrNull()?.run { "$scheme://$host:$port" }.orEmpty()
 }
 
+/** The app's own texts, besides "auto". */
+val LANGUAGES = listOf("en", "ko", "zh-CN")
+
 /** The format of the Windows app's exported file, so one opens in the other. Also how the settings are stored here. */
 object SettingsFile {
     private const val APP = "MiniSkydive"
@@ -210,8 +220,12 @@ object SettingsFile {
         "mode" to WORD_OR_BLANK, "fast_profile" to WORD_OR_BLANK, "planner_profile" to WORD_OR_BLANK, "agent_mode" to METHOD,
         "common_instructions" to ANY, "asr_mode" to WORD_OR_BLANK, "asr_endpoint" to ANY, "asr_model" to ANY,
         "asr_api_key" to ANY, "wake_enabled" to SWITCH, "wake_words" to ANY,
-        "wake_idle" to Regex("\\d{1,4}(\\.\\d+)?"), "wake_standby" to SWITCH,
+        "wake_idle" to Regex("\\d{1,4}(\\.\\d+)?"), "wake_standby" to SWITCH, "capture_max_edge" to ANY, "capture_jpeg_quality" to ANY,
+        "theme" to Regex("auto|light|dark|glass"), "ui_language" to Regex("[\\w-]+"),
     )
+    private val SWITCHES = listOf("keep_requests", "show_thoughts", "route_replies_to_captions", "virtual_cursor", "ignore_speaker")
+    val CAPTURE_EDGES = 640..3840
+    val JPEG_QUALITIES = 30..95
 
     fun write(s: AgentSettings, withKeys: Boolean): JSONObject {
         fun JSONObject.putAgent(a: AgentProfile) = this
@@ -233,6 +247,13 @@ object SettingsFile {
             .put("route_min_actions", s.routeMinActions)
             .put("route_max_mb", s.routeMaxMb)
             .put("show_thoughts", s.showThoughts)
+            .put("route_replies_to_captions", s.captions)
+            .put("virtual_cursor", s.touchMarks)
+            .put("ignore_speaker", s.ignoreSpeaker) // the desktop app chooses an output device instead, and knows no such key
+            .put("capture_max_edge", s.captureMaxEdge.toString())
+            .put("capture_jpeg_quality", s.jpegQuality.toString())
+            .put("ui_language", s.language)
+            .put("theme", s.theme)
         if (withKeys) settings.put("asr_api_key", s.asrKey())
         val profiles = JSONArray()
         for (p in s.profiles) {
@@ -262,7 +283,7 @@ object SettingsFile {
         val f = requireNotNull(data.optJSONObject("settings")) { "no settings" }
         val list = requireNotNull(data.optJSONArray("profiles")) { "no profiles" }
         for ((key, pattern) in FORM) if (f.has(key)) check(f, key, pattern)
-        for (key in listOf("keep_requests", "show_thoughts")) require(!f.has(key) || f.get(key) is Boolean) { "bad $key" }
+        for (key in SWITCHES) require(!f.has(key) || f.get(key) is Boolean) { "bad $key" }
         for (key in listOf("route_min_actions", "route_max_mb")) require(!f.has(key) || f.get(key) is Int) { "bad $key" }
 
         fun objects(array: JSONArray) = (0 until array.length()).map { requireNotNull(array.optJSONObject(it)) { "bad profile" } }
@@ -315,6 +336,14 @@ object SettingsFile {
             routeMinActions = f.optInt("route_min_actions", current.routeMinActions).coerceAtLeast(1),
             routeMaxMb = f.optInt("route_max_mb", current.routeMaxMb).coerceIn(1, 100),
             showThoughts = f.optBoolean("show_thoughts", current.showThoughts),
+            captions = f.optBoolean("route_replies_to_captions", current.captions),
+            touchMarks = f.optBoolean("virtual_cursor", current.touchMarks),
+            ignoreSpeaker = f.optBoolean("ignore_speaker", current.ignoreSpeaker),
+            // Blank where the desktop app did not know them.
+            captureMaxEdge = text("capture_max_edge", "").toIntOrNull()?.coerceIn(CAPTURE_EDGES) ?: current.captureMaxEdge,
+            jpegQuality = text("capture_jpeg_quality", "").toIntOrNull()?.coerceIn(JPEG_QUALITIES) ?: current.jpegQuality,
+            language = text("ui_language", current.language).takeIf { it in LANGUAGES } ?: "auto",
+            theme = text("theme", current.theme),
         )
         for (p in usable) {
             val url = p.getString("url")

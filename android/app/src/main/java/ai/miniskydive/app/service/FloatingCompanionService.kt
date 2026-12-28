@@ -13,8 +13,10 @@ import ai.miniskydive.app.brain.SkydiveMobileBrain
 import ai.miniskydive.app.brain.TermuxSetup
 import ai.miniskydive.app.ui.Box
 import ai.miniskydive.app.ui.InkOverlayView
+import ai.miniskydive.app.ui.Look
 import ai.miniskydive.app.ui.MainActivity
 import ai.miniskydive.app.ui.addFocusRings
+import ai.miniskydive.app.ui.inChosenLanguage
 import ai.miniskydive.app.ui.isTelevision
 import ai.miniskydive.app.ui.scaledForTelevision
 import android.Manifest
@@ -28,6 +30,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.content.res.Resources
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -50,10 +54,10 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 class FloatingCompanionService : Service(), ExecutorBridge {
 
@@ -81,6 +85,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     /** What the capsule shows only while it is unfolded. */
     private val foldedAway = mutableListOf<View>()
     private var unfolded = false
+
+    /** This service lives longer than one choice of language. */
+    private var translated: Context? = null
 
     /** The microphone also hears while another app is in front. */
     private var micInForeground = false
@@ -111,6 +118,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.scaledForTelevision())
 
+    override fun getResources(): Resources = translated?.resources ?: super.getResources()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -118,6 +127,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         isRunningService = true
         prefs = AppPreferences(this)
         settings = prefs.load()
+        dress()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         brain = SkydiveMobileBrain(
@@ -139,7 +149,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                         else -> return@post // not said to the assistant, so it is not shown either
                     }
                     // A command that is carried out here at once has already shown its own answer.
-                    if (brain.isRunning()) { // apart from the bubble, where an answer may still be read
+                    if (settings.captions && brain.isRunning()) { // apart from the bubble, where an answer may still be read
                         progressStaysUntil = SystemClock.uptimeMillis() + 2500L
                         inkView?.showProgress("🎙 $heard")
                     }
@@ -176,7 +186,17 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val before = settings
         settings = prefs.load() // the settings screen starts the service again after every change
+        if (before.language != settings.language || before.theme != settings.theme) {
+            dress()
+            removeOverlayWindows()
+            installOverlayWindows()
+        }
+        if (before.ignoreSpeaker != settings.ignoreSpeaker && brain.isLiveListening()) {
+            voiceController.stop()
+            voiceController.start()
+        }
         brain.refreshState()
         when (intent?.action) {
             ACTION_OPEN_INPUT -> openForRemote()
@@ -194,6 +214,21 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun dress() {
+        translated = baseContext.inChosenLanguage(settings.language)
+        Look.use(baseContext, settings.theme)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val look = Look.name
+        dress()
+        if (look == Look.name) return
+        removeOverlayWindows()
+        installOverlayWindows()
+        brain.refreshState()
     }
 
     private fun shutdownAndExit() {
@@ -360,7 +395,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         val bubble = TextView(this).apply {
             visibility = View.GONE
-            setTextColor(Color.WHITE)
+            setTextColor(Look.color("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             maxLines = 12
             ellipsize = TextUtils.TruncateAt.END
@@ -391,7 +426,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         val badge = TextView(this).apply {
             text = getString(R.string.state_listening)
-            setTextColor(Color.parseColor("#10B981"))
+            setTextColor(Look.color("#10B981"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             paint.isFakeBoldText = true
             setPadding(dp(10), dp(5), dp(10), dp(5))
@@ -448,7 +483,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
         val closeBtn = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#FDA4AF"))
+            setTextColor(Look.color("#FDA4AF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             paint.isFakeBoldText = true
             setPadding(dp(9), dp(5), dp(9), dp(5))
@@ -496,8 +531,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
         val input = EditText(this).apply {
             hint = getString(R.string.prompt_hint)
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            setTextColor(Color.WHITE)
+            setHintTextColor(Look.color("#94A3B8"))
+            setTextColor(Look.color("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
@@ -614,7 +649,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun pillIconButton(label: String, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Look.color("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(9), dp(5), dp(9), dp(5))
             background = roundedBg("#1E293B", "#475569", radiusDp = 15f, strokeDp = 1f)
@@ -683,7 +718,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override suspend fun captureScreen(): ScreenSnapshot? {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return null
         screenWentOff = false
-        return svc.captureScreenSnapshot()
+        return svc.captureScreenSnapshot(settings.captureMaxEdge, settings.jpegQuality)
     }
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
@@ -692,7 +727,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         agentTouches++
         try {
             return svc.performCommand(cmd, snapshot) { px, py ->
-                inkView?.showTouchRipple(px, py)
+                if (settings.touchMarks) inkView?.showTouchRipple(px, py)
             }
         } finally {
             mainHandler.postDelayed({ agentTouches-- }, 300L) // the touch may be reported to us a little later
@@ -717,7 +752,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun onAssistantSay(text: String) {
         mainHandler.post {
-            showFloatingBubble(text, autoHideMs = 10_000L)
+            val ink = inkView
+            if (ink != null && settings.captions && text.length <= CAPTION_CHARS && '\n' !in text) {
+                bubbleCard?.visibility = View.GONE
+                progressStaysUntil = SystemClock.uptimeMillis() + 4000L
+                ink.showProgress(text)
+            } else {
+                showFloatingBubble(text, autoHideMs = 10_000L)
+            }
         }
     }
 
@@ -757,14 +799,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 BrainState.IDLE -> Triple(getString(R.string.state_idle), "#94A3B8", "#64748B")
             }
             badge.text = title
-            badge.setTextColor(Color.parseColor(fg))
+            badge.setTextColor(Look.color(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
             stopButton?.visibility = if (busy) View.VISIBLE else View.GONE
         }
     }
 
     override fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot =
-        MiniSkydiveAccessibilityService.annotateCrosshairOnJpeg(snapshot, frameX, frameY)
+        MiniSkydiveAccessibilityService.annotateCrosshairOnJpeg(snapshot, frameX, frameY, settings.jpegQuality)
 
     override fun onExitRequested() {
         mainHandler.post { shutdownAndExit() }
@@ -777,11 +819,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusDp * resources.displayMetrics.density
-            setColor(Color.parseColor(fillHex))
-            setStroke((strokeDp * resources.displayMetrics.density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
+            setColor(Look.color(fillHex))
+            setStroke((strokeDp * resources.displayMetrics.density).toInt().coerceAtLeast(1), Look.color(strokeHex))
         }
 
     companion object {
+        /** Fits on the two lines of a caption. */
+        private const val CAPTION_CHARS = 60
+
         private const val CHANNEL_ID = "miniskydive_companion"
         private const val NOTIF_ID = 8790
 

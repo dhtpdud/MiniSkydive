@@ -99,7 +99,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
+    suspend fun captureScreenSnapshot(maxEdge: Int, jpegQuality: Int): ScreenSnapshot? {
         val rawBitmap = try {
             // Frames and not a fixed time, because a slow device needs longer until the capsule is off the screen.
             withTimeoutOrNull(1000L) {
@@ -597,7 +597,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "相册" to listOf("com.google.android.apps.photos", "com.android.gallery3d"),
         )
 
-        fun annotateCrosshairOnJpeg(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot {
+        fun annotateCrosshairOnJpeg(snapshot: ScreenSnapshot, frameX: Float, frameY: Float, jpegQuality: Int): ScreenSnapshot {
             val src = BitmapFactory.decodeByteArray(snapshot.jpegBytes, 0, snapshot.jpegBytes.size) ?: return snapshot
             val mutable = src.copy(Bitmap.Config.ARGB_8888, true) ?: return snapshot
             src.recycle()
@@ -613,7 +613,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             canvas.drawLine(cx - 24f, cy, cx + 24f, cy, paint)
             canvas.drawLine(cx, cy - 24f, cx, cy + 24f, paint)
             val out = ByteArrayOutputStream(snapshot.jpegBytes.size + 4096)
-            mutable.compress(Bitmap.CompressFormat.JPEG, 65, out)
+            mutable.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             mutable.recycle()
             return snapshot.copy(jpegBytes = out.toByteArray())
         }

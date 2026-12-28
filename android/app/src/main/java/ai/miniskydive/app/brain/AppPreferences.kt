@@ -63,7 +63,7 @@ class AppPreferences(
     private val deepName: String = "Deep",
 ) {
     constructor(context: Context) : this(
-        context.applicationContext.getSharedPreferences("miniskydive_prefs", Context.MODE_PRIVATE),
+        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE),
         KeystoreCipher(),
         context.getString(R.string.agent_mode_normal),
         context.getString(R.string.agent_mode_deep),
@@ -139,6 +139,7 @@ class AppPreferences(
 
     companion object {
         private const val TAG = "AppPreferences"
+        private const val FILE = "miniskydive_prefs"
         private const val SETTINGS = "settings"
         private const val SECRETS = "secrets"
         private val LEGACY_FIELDS = listOf(
@@ -147,6 +148,14 @@ class AppPreferences(
         )
         private val UNICODE_DASHES = Regex("[\\u2010-\\u2015\\u2212\\uFE58\\uFE63\\uFF0D]")
         private val NON_VISIBLE_ASCII = Regex("[^\\x21-\\x7E]+")
+
+        /** One setting of a word, for a moment when nothing else can be read yet. */
+        fun option(context: Context, key: String): String = try {
+            val stored = context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(SETTINGS, null)
+            stored?.let { JSONObject(it).optJSONObject("settings")?.optString(key) }.orEmpty().ifEmpty { "auto" }
+        } catch (_: org.json.JSONException) {
+            "auto"
+        }
 
         /** Convert Chinese/mobile IME smart dashes (`–`, `—`, `－`) to ASCII `-` and strip non-ASCII/invisible chars. */
         fun sanitizeAsciiField(raw: String): String =
