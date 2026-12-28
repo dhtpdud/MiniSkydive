@@ -1082,7 +1082,7 @@ def capture_windows_screen(
 ) -> ScreenFrame:
     """Capture one Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
 
-    `edit` changes the full-size picture before it is scaled down. `bounds`: of the display, None = the primary one.
+    `edit` changes the scaled picture, once secrets are hidden in it. `bounds`: of the display, None = the primary one.
     `hide_secrets`: without passwords and card numbers, as every picture for an AI or the disk has to be if the user wants that.
     """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
@@ -1105,7 +1105,7 @@ def capture_windows_screen(
 
         if rgb is None:
             rgb = _grab_display(display)
-        return rgb if edit is None else edit(rgb)
+        return rgb
 
     def shrink(rgb: Image.Image) -> Image.Image:
         pw, ph = rgb.size
@@ -1121,6 +1121,8 @@ def capture_windows_screen(
         rgb = cover(take, shrink, display)
     else:
         rgb = shrink(take())
+    if edit is not None:
+        rgb = edit(rgb.copy())  # `cover` keeps the other one to compare with
 
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)

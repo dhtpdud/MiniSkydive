@@ -37,8 +37,10 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'Windows tips: use `open_app "App Name"` directly instead of pressing the Windows key / Start search; '
             "use `ctrl+...` shortcuts (not `cmd+...`); "
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
-            "Keep `wait` short (300–1500 ms). "
-            "Black boxes in the screenshots hide passwords and card numbers on purpose. They are not on the real screen: click and type "
+            "Keep `wait` short (300–1500 ms)."
+        ),
+        "hidden": (
+            " Black boxes in the screenshots hide passwords and card numbers on purpose. They are not on the real screen: click and type "
             "there as usual. A hidden field looks the same empty and filled, so rely on your `type` and do not repeat it."
         ),
         "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
@@ -195,7 +197,7 @@ You operate in THREE strictly separated modes indicated by the final user messag
      forget M3            (delete saved note M3 or skill S3; `forget #2` deletes task route #2)__QUICK_OPEN____CONFIRM__
      noop
      done "brief summary"
-   - __PLATFORM_TIPS____CONTROLS_RULE__
+   - __PLATFORM_TIPS____HIDDEN____CONTROLS_RULE__
    - Ground actions in what is visible on screen or discovered via search and navigation — do not guess unverified URLs, IDs, or paths from memory.
    - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.__LABEL_PLACEMENT__
    - **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting a local code project/repo/directory, reading files, checking git history, searching logs, running shell/Python scripts, or querying earlier archived session memory (past requests, actions, screenshots): do **NOT** guess from memory and do **NOT** click around blindly! Emit `escalate "what to inspect via bash or memory"` immediately (optionally preceded by a brief `say "Checking..."`) so the Slow Planner takes over right away with `run_bash` and `recall_history`!
@@ -294,7 +296,7 @@ _SEVERAL_PER_REPLY = """   - For desktop UI navigation/clicking: operate in a fa
 
 def build_system_prompt(
     target: str = "macos", *, host_platform: str | None = None, agents: int | None = None, apps: bool = False, modes: str = "",
-    app_control: bool = False, controls: bool = True, asks_first: bool = False,
+    app_control: bool = False, controls: bool = True, asks_first: bool = False, hides_secrets: bool = True,
 ) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
@@ -305,6 +307,7 @@ def build_system_prompt(
     `app_control`: whether `skydive-agent app` can change the settings of the app the user talks to.
     `controls`: whether it is told what can be pressed, where that is known at all.
     `asks_first`: whether the user is asked before something is sent, paid or deleted.
+    `hides_secrets`: whether passwords and card numbers are painted over in the screenshots, where that is possible at all.
     """
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
@@ -332,6 +335,7 @@ def build_system_prompt(
         .replace("__DEVICE_INTRO__", profile["device_intro"])
         .replace("__STROKE_HINT__", profile["stroke_hint"])
         .replace("__PLATFORM_TIPS__", profile["platform_tips"])
+        .replace("__HIDDEN__", profile.get("hidden", "") if hides_secrets else "")
         .replace("__OVERLAY_SURFACE_RULE__", profile["overlay_surface_rule"])
         .replace("__CANVAS_APP_EXAMPLE__", profile["canvas_app_example"])
         .replace("__LABEL_STYLE__", profile.get("label_style", ""))

@@ -102,7 +102,7 @@ def test_a_row_in_a_program_that_does_not_know_display_scaling_has_one_place(mon
 @pytest.mark.parametrize("levels", [1, 8])  # `focused`, and `at` and `now`
 def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, levels):
     """As above, for a display that is not scaled."""
-    has = {uia._TYPE: 50007, uia._NAME: "Row", uia._RUNTIME_ID: (1, 2)}
+    has = {uia._TYPE: 50007, uia._NAME: "Row", uia._RUNTIME_ID: (1, 2), uia._PID: 5}
     first, asked_for = {**has, uia._BOUNDS: (80, 80, 80, 16)}, {**has, uia._BOUNDS: (100, 100, 100, 20)}
     reader = uia._Reader.__new__(uia._Reader)
     reader.cache = reader.walker = None
@@ -111,6 +111,13 @@ def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, level
     refs = type("Refs", (), {"get": lambda _, method, *__: None if method is uia._parent else asked_for})()
     assert [c.bounds for c in reader._outwards(refs, first, 7, levels)] == [(100, 100, 100, 20)]
     assert reader._outwards(refs, None, 7, levels) == []  # nothing has the keyboard
+
+    class Gone:
+        def get(self, prop):
+            raise OSError(-2147220991, "the page has just replaced it")
+
+    asked_for = Gone()
+    assert [c.name for c in reader._outwards(refs, first, 7, levels)] == ["Row"]
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

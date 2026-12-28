@@ -17,11 +17,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import uia
+from . import windows_executor as win
 from .uia import Control, Window
 
 Box = tuple[int, int, int, int]  # left, top, right, bottom
 
 _READ_S = 0.3  # for the fields of all windows together
+_OWN_S = 0.5  # for what MiniSkydive itself is just asking about the controls, or the questions about secrets would have to wait
 _LATE_S = 0.65  # so old may be what a browser says about places
 _SURE_S = 4.0  # and on a slow PC. Until then the pixels count more
 _WAKE_S = 0.4  # until a browser tells what is in its page when it is asked for the first time
@@ -63,11 +65,14 @@ def cover(take: Callable[[], Image.Image], shrink: Callable[[Image.Image], Image
         return _covered(shot, display)
     except Exception as exc:
         print(f"[SECRETS] Nothing was hidden in a screenshot: {type(exc).__name__}: {exc}", flush=True)
+        _seen.pop(display, None)  # or the next one may fail in the same way
         return first[0] if first else shrink(take())
 
 
 def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple[int, int, int, int]) -> Image.Image:
     known = _seen.get(display, {})
+    if not uia.busy():
+        uia.settle(_OWN_S)
     for attempt in range(3):
         windows = _windows(display)
         full, small = take()
@@ -81,20 +86,30 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
             return (max(0, math.floor((x - margin) * kx)), max(0, math.floor((y - margin) * ky)),
                     min(on.width, math.ceil((x + w + margin) * kx)), min(on.height, math.ceil((y + h + margin) * ky)))
 
+        def in_front(window: Window, part: Box, on: Image.Image = full) -> list[Box]:
+            """What other windows hide of a part of a picture, counted from its corner."""
+            hidden = (_both(part, area(x.bounds, on=on)) for x in windows[:windows.index(window)] if _solid(x.handle))
+            return [(x[0] - part[0], x[1] - part[1], x[2] - part[0], x[3] - part[1]) for x in hidden if x]
+
+        def as_before(window: Window, bounds: tuple[int, int, int, int]) -> bool:
+            """Whether a part of a window that has not been moved looks the same as in the last picture."""
+            old, part = known.get(window.handle), area(bounds)
+            return old is not None and old.bounds == window.bounds and _same(old.small, small, part, in_front(window, part, small))
+
         found: dict[int, list[Control]] = {}
         silent: set[int] = set()
         lost = False
-        for w in sorted(windows, key=lambda w: w.handle in _slow):
+        for w in sorted(windows, key=lambda w: (w.handle in _slow, w.handle in known)):  # The pixels follow what is known, so that can wait
             old = known.get(w.handle)
             # What is out of sight may have come in without Windows telling it yet
-            if old and old.sure and all(c.shown for c in old.fields) and old.bounds == w.bounds and _same(old.small, small, area(w.bounds)):
+            if old and old.sure and all(c.shown for c in old.fields) and as_before(w, w.bounds):
                 found[w.handle] = old.fields
             elif (fields := _read(w, taken + _READ_S - time.monotonic())) is not None:
                 there = {c.id for c in fields}
                 missing = [c for c in old.fields if c.password and c.shown and c.id not in there] if old else []
                 lost = lost or bool(missing)
                 # A page that has been left just now is still in the picture
-                found[w.handle] = fields + [c for c in missing if old and old.bounds == w.bounds and _same(old.small, small, area(c.bounds))]
+                found[w.handle] = fields + [c for c in missing if as_before(w, c.bounds)]
             else:
                 found[w.handle] = old.fields if old else []
                 silent.add(w.handle)
@@ -115,11 +130,6 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         (left, top, right, bottom), box = frame(window, field, on), area(field.bounds, _MARGIN, on)
         return max(left, box[0]), top, min(right, box[2]), bottom
 
-    def in_front(window: Window, part: Box) -> list[Box]:
-        """What other windows hide of a part of a full picture, counted from its corner."""
-        hidden = (_both(part, area(x.bounds, on=full)) for x in windows[:windows.index(window)] if _solid(x.handle))
-        return [(x[0] - part[0], x[1] - part[1], x[2] - part[0], x[3] - part[1]) for x in hidden if x]
-
     def place(window: Window, field: Control) -> Control | None:
         """The field where it is in the picture. None = the pixels do not say."""
         old = known.get(window.handle)
@@ -136,7 +146,8 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
             look = old.full.crop(spot)
             same = _close(field.bounds, here.bounds)
             for now in [here] if same else [replace(field, bounds=_moved(field.bounds, 0, off)) for off in (0, -1, 1)]:  # Windows rounds
-                if (same or look.getcolors(1) is None) and _alike(look, full.crop(area(now.bounds, on=full))):
+                there = area(now.bounds, on=full)
+                if (same or look.getcolors(1) is None) and _both(there, there) and _alike(look, full.crop(there)):
                     return now
         if window.bounds[2:] != old.bounds[2:] or abs(field.bounds[0] - here.bounds[0]) > 2:
             return None
@@ -172,6 +183,12 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         over = over or all(now is not None and _bounds(now) != _bounds(found[h]) for h, now in late.items())
     still = take()[0] if unsure else full
 
+    def stays(window: Window, field: Control, now: Control) -> bool:
+        """Whether a field has not moved since the picture, whatever else does on its page: neither does Windows say so, nor do the pixels."""
+        spot = _both(area(field.bounds, on=full), column(window, field, full))
+        return (_close(field.bounds, now.bounds) and spot is not None and not in_front(window, spot)
+                and full.crop(spot).getcolors(1) is None and _alike(full.crop(spot), still.crop(spot)))
+
     boxes: dict[int, list[Box]] = {}
     for w in windows:
         secrets = [c for c in found[w.handle] if c.password]
@@ -190,8 +207,11 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
             if now is None:
                 changed = True
                 now = told.get(c.id)
-                part = column(w, now or c, full)
-                if now is None or _scrolled(full.crop(part), still.crop(part), -_MARGIN, -_MARGIN, in_front(w, part)) != 0:
+                part = _around(column(w, c, full), column(w, now or c, full))
+                if not _both(part, part):  # Neither was nor is it on this display
+                    fields.append(now or c)
+                    continue
+                if now is None or not stays(w, c, now) and not _same(full, still, part, in_front(w, part)):
                     columns.append(_around(column(w, c), column(w, now or c)))
                     continue
             changed = changed or c.id not in before or now.bounds != before[c.id].bounds
@@ -201,9 +221,11 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         boxes[w.handle] = parts + columns
         if not columns and w.handle not in silent:  # or a window would count as one without secrets until its picture changes
             since = taken if changed else old.since if old else 0.0
-            looks_so = old.looks_so if old and old.bounds == w.bounds and _same(old.small, small, area(w.bounds)) else taken
+            looks_so = old.looks_so if old and as_before(w, w.bounds) else taken
             known = {**known, w.handle: _Seen(w.bounds, small, full, fields, _bounds(late.get(w.handle) or found[w.handle]), proven, since,
                                               looks_so, taken - looks_so > _SURE_S)}
+    for gone in set(_seen) - {m.bounds for m in win.get_windows_monitors()}:
+        _seen.pop(gone, None)
     # Those of windows that are hidden just now are kept, or a place would count as new when they come up
     _seen[display] = {h: s for h, s in known.items() if h in boxes or s.told and ctypes.windll.user32.IsWindow(wintypes.HWND(h))}  # type: ignore[attr-defined]
     return _paint(small, [(area(w.bounds) if w not in restless and _solid(w.handle) else None, boxes[w.handle]) for w in windows])
@@ -235,10 +257,17 @@ def _around(*areas: Box) -> Box:
     return min(lefts), min(tops), max(rights), max(bottoms)
 
 
-def _same(a: Image.Image, b: Image.Image, area: Box) -> bool:
+def _same(a: Image.Image, b: Image.Image, area: Box, in_front: list[Box]) -> bool:
+    """Whether a part of two pictures is the same but for what lies `in_front` of it."""
     if area[0] >= area[2] or area[1] >= area[3]:
         return True
-    return a.size == b.size and a.crop(area).tobytes() == b.crop(area).tobytes()
+    if a.size != b.size:
+        return False
+    one, two = a.crop(area), b.crop(area)
+    for box in in_front:
+        one.paste((0, 0, 0), box)
+        two.paste((0, 0, 0), box)
+    return one.tobytes() == two.tobytes()
 
 
 def _alike(a: Image.Image, b: Image.Image) -> bool:
@@ -311,13 +340,16 @@ def _read(window: Window, budget_s: float) -> list[Control] | None:
     again, pause = _slow.get(window.handle, (0.0, 0.25))
     if budget_s <= 0 or time.monotonic() < again or ctypes.windll.user32.IsHungAppWindow(wintypes.HWND(window.handle)):  # type: ignore[attr-defined]
         return None
-    while (found := uia.typed(window.handle, budget_s=until - time.monotonic())) is None:
+    while True:
+        others = uia.busy()  # with a question about another window, which is not the fault of this one
+        if (found := uia.typed(window.handle, budget_s=until - time.monotonic())) is not None:
+            _slow.pop(window.handle, None)
+            return [c for c in found if c.password or c.kind == "text"]
         if time.monotonic() >= until - 0.02:
-            _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
+            if not others:
+                _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
             return None
-        time.sleep(0.02)  # `uia` is still busy with somebody else's question
-    _slow.pop(window.handle, None)
-    return [c for c in found if c.password or c.kind == "text"]
+        time.sleep(0.02)
 
 
 def _class(window: Window) -> str:
@@ -334,7 +366,8 @@ def _wake(windows: list[Window], found: dict[int, list[Control]]) -> bool:
     for w in asleep:
         while all(c.password for c in _read(w, _READ_S) or []):
             if time.monotonic() >= until:
-                _pageless.add(w.handle)
+                if not uia.busy():  # or it may only be slow to answer
+                    _pageless.add(w.handle)
                 break
             time.sleep(0.05)
     return bool(asleep)
