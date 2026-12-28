@@ -509,7 +509,7 @@ class RealtimeSessionBridge:
             }
         )
 
-    async def submit_text(self, text: str) -> bool:
+    async def submit_text(self, text: str, title: str | None = None) -> bool:
         goal = text.strip()
         if not goal:
             return False
@@ -527,7 +527,7 @@ class RealtimeSessionBridge:
         await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)
         self._active_turn_opened_task = True
-        await self._open_task(goal)
+        await self._open_task(title or goal)
         await self._set_label("Working", "Action")
 
         frame = self._get_latest_frame()

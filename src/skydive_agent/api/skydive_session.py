@@ -1549,7 +1549,7 @@ class SkydiveAppSession:
             except TimeoutError:
                 pass
         if self._realtime_active() and source != "voice":
-            await self._ensure_realtime_bridge().submit_text(goal)
+            await self._ensure_realtime_bridge().submit_text(goal, title)
             return None
         tid = card or self.next_task_id()
         self._active_task_id = tid

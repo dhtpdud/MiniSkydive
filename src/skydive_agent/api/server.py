@@ -72,6 +72,7 @@ class SessionManager:
         self._app_sessions: dict[str, SkydiveAppSession] = {}
         self._waited: dict[str, float] = {}  # until when a scheduled run had to wait for something else
         self._quiet_since = math.inf
+        self._undone: list[str] = []  # of sessions that have ended before the user was told
 
     def get(self, session_id: str | None) -> SkyDiveRuntime:
         sid = _sanitize_session_id(session_id)
@@ -100,7 +101,8 @@ class SessionManager:
         self._app_sessions[session.session_id] = session
 
     def unregister_app_session(self, session_id: str) -> None:
-        self._app_sessions.pop(session_id, None)
+        if (session := self._app_sessions.pop(session_id, None)) is not None:
+            self._undone += session.undone
 
     def apps(self) -> list[SkydiveAppSession]:
         """The newest first; the console page is a client as well, but not the app."""
@@ -109,7 +111,7 @@ class SessionManager:
     async def run_due(self) -> None:
         """Start the next scheduled run as soon as that interrupts nothing, or tell the user which could not be done. Called every second."""
         runs, app = schedules.due(), next(iter(self.apps()), None)
-        if app is None or app.mode == "dry-run" or not (runs or app.undone) or windows_locked():
+        if app is None or app.mode == "dry-run" or not (runs or self._undone or app.undone) or windows_locked():
             self._quiet_since = math.inf
             return
         now, ready, missed = schedules.clock(), [], []
@@ -131,8 +133,8 @@ class SessionManager:
         # Not while nobody is there to read it: the user has moved the mouse since all was quiet
         self._quiet_since = min(self._quiet_since, time.monotonic())
         if time.monotonic() - self._quiet_since > seconds_since_input():
-            undone = app.undone + [schedules.missed(run) for run in missed if run.once and schedules.take(run)]
-            app.undone = []
+            undone = self._undone + app.undone + [schedules.missed(run) for run in missed if run.once and schedules.take(run)]
+            self._undone, app.undone = [], []
             if undone:
                 self._notes_changed()
                 await app.tell_undone(undone)

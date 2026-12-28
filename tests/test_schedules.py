@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.testclient import TestClient
 
-from skydive_agent.actions.parser import LineActionParser, command_lines, parse_action_line
+from skydive_agent.actions.parser import LineActionParser, command_lines, match_instant_partial_prep, parse_action_line
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import SCHEDULED_RUN
 from skydive_agent.api import server
@@ -112,15 +112,21 @@ def test_a_time_that_cannot_be_is_refused(when):
     assert not schedules.prompt()
 
 
-def test_the_same_is_kept_once_and_there_is_an_end(monkeypatch):
+def test_the_same_is_kept_once_and_there_is_an_end(clock, monkeypatch):
     monkeypatch.setattr(schedules, "_MAX", 2)
     for what in (MAIL, MAIL, "물 마시라고 알려 줘"):
         schedules.add("daily 09:00", what)
     with pytest.raises(ValueError, match="already"):
         schedules.add("daily 09:00", "하나 더")
+    monkeypatch.setattr(schedules, "_MAX", 3)
+    schedules.add("in 10m", "창문 닫기")
+    clock.now += 5
+    schedules.add("in 10m", "창문 닫기")  # the AI repeats itself
+    assert len(_next()) == 3 and schedules.remove("T3")
+    monkeypatch.setattr(schedules, "_MAX", 2)
     assert schedules.remove("T2").endswith("물 마시라고 알려 줘") and [line[:4] for line in _next()] == ["T1 2"]
     schedules.add("daily 10:00", "하나 더")
-    assert _next()[1].startswith("T3 ")  # never a number again that the conversation may still mention
+    assert _next()[1].startswith("T4 ")  # never a number again that the conversation may still mention
 
 
 def test_nine_stays_nine_when_the_clocks_change(tmp_path):
@@ -189,6 +195,33 @@ def test_only_a_request_of_the_user_can_schedule(tmp_path, source, kept):
         assert len(saved_notes._read("T")["notes"]) == len(shown) == kept
         assert kept or "only when the user asks for it" in str(llm.prompts + llm.checks + rt.memory.messages())
         await rt.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("said, opens", [
+    ("in 10 minutes open youtube", False), ("open youtube tomorrow at 9", False), ("every morning open youtube", False),
+    ("in half an hour launch chrome", False), ("10分钟后打开b站", False), ("明天九点打开浏览器", False), ("10분 뒤에 유튜브 열어 줘", False),
+    ("open youtube now", True), ("打开b站", True), ("유튜브 열어 줘", True),
+])
+def test_what_is_for_later_does_not_open_while_it_is_said(said, opens):
+    assert (match_instant_partial_prep(said, target="windows") is not None) is opens
+    assert match_instant_partial_prep(said, target="macos") is not None or "10분" in said  # which cannot schedule
+
+
+def test_a_realtime_model_is_told_and_the_user_sees_only_what_is_done(tmp_path, monkeypatch):
+    async def run():
+        manager, [app], _ = _manager(tmp_path)
+        said = []
+
+        class _Bridge:
+            async def submit_text(self, text, title=None):
+                said.append((text, title))
+
+        monkeypatch.setattr(app, "_realtime_active", lambda: True)
+        monkeypatch.setattr(app, "_ensure_realtime_bridge", _Bridge)
+        await app.run_scheduled(MAIL)
+        assert said == [(f"{SCHEDULED_RUN}: {MAIL}", f"⏰ {MAIL}")]
 
     asyncio.run(run())
 
@@ -400,6 +433,8 @@ def test_the_user_hears_later_what_was_not_done_because_nobody_answered(tmp_path
             await _tick(manager)
             await app.finish()
         assert app.undone and not app.told()
+        manager.unregister_app_session(app.session_id)  # the PC goes to sleep, and the app connects again
+        app = _App(manager, manager.base)
         monkeypatch.setattr(server, "seconds_since_input", lambda: 0.0)
         await _tick(manager)
         await _tick(manager)

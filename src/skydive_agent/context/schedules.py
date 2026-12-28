@@ -106,7 +106,8 @@ def add(when: str, what: str) -> str:
     when = _tidy(when, now)
     data = saved_notes._read("T")
     run = Run("", when, what, _next(when, now))
-    if not any((same.when, same.what) == (when, what) for same in _runs(data["notes"])):
+    # `in 10m` said again a step later is no second one either
+    if not any(old.what == what and (old.when == when or old.once and run.once and abs(old.due - run.due) < 60) for old in _runs(data["notes"])):
         if len(data["notes"]) >= _MAX:
             raise ValueError(f"there are {_MAX} already: ask the user which to delete")
         data["notes"][f"T{data['next_id']}"] = json.dumps({"when": when, "what": what, "after": now}, ensure_ascii=False)

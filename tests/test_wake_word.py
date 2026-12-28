@@ -842,7 +842,7 @@ def test_realtime_provider_hears_nothing_before_the_wake_word(tmp_path):
         async def push_audio_24k(pcm):
             streamed.append(pcm)
 
-        async def submit_text(text):
+        async def submit_text(text, title=None):
             texts.append(text)
 
         bridge = SimpleNamespace(push_audio_24k=push_audio_24k, submit_text=submit_text)

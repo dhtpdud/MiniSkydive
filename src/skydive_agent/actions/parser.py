@@ -840,12 +840,22 @@ def match_quick_open(text: str, *, target: str | None = None, whole: bool = Fals
     return None
 
 
+# "In ten minutes open YouTube" is for then, and Windows can schedule it. In Korean the name has to come first anyway
+_LATER_RE = re.compile(
+    r"\bin (?:\w+ ){1,3}(?:seconds?|minutes?|mins?|hours?|days?)\b|\b(?:tomorrow|tonight|every|daily|at \d)"
+    r"|明天|今晚|每[天周隔]|(?:分钟|小时|天)后|[\d一二三四五六七八九十]点",
+    re.IGNORECASE,
+)
+
+
 def match_instant_partial_prep(partial_text: str, *, target: str | None = None) -> ActionCommand | None:
     """Zero-LLM overlay clear or speculative reversible app/site open mid-sentence."""
     text = (partial_text or "").strip()
     if clear := match_instant_clear(text):
         return clear
     if not text or _DESTRUCTIVE_PARTIAL_RE.search(text):
+        return None
+    if _resolve_instant_target(target) == "windows" and _LATER_RE.search(text):
         return None
     if named := match_quick_open(text, target=target):
         return named
