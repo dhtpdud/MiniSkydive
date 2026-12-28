@@ -72,6 +72,12 @@ class SkydiveMobileBrainTest {
         for (text in others) assertEquals(text, null, ActionParser.matchOpen(text, "카톡"))
         assertEquals(null, ActionParser.matchOpen("open chatgpt", "chat"))
         assertEquals("계산기", ActionParser.matchOpen("계산기 앱 좀 열어 줘."))
+        for (text in listOf("카톡 열고", "카톡 열어", "야, 카톡 좀 열어서 엄마한테", "open 카톡 and call", "카톡 켜")) assertNotNull(text, ActionParser.matchOpening(text, "카톡"))
+        for (text in listOf("카톡", "카톡 열", "카톡 설정 열어", "카톡 열어 둔 거", "카톡 열어줘 했는데 왜", "카톡 열고 다 지워", "카톡 열지 마")) {
+            assertEquals(text, null, ActionParser.matchOpening(text, "카톡"))
+        }
+        assertEquals("유튜브", ActionParser.matchOpening("유튜브 열고 고양이 찾아"))
+        assertEquals("the name may go on", null, ActionParser.matchOpening("open YouTube"))
         assertEquals("Play Store", ActionParser.matchOpen("Open the Play Store app, please"))
         assertEquals("that may ask for more than the app", null, ActionParser.matchOpen("라디오 켜 줘"))
     }

@@ -1,6 +1,10 @@
 package ai.miniskydive.app.brain
 
 import ai.miniskydive.app.R
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -19,9 +23,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 
 enum class BrainState {
     IDLE,
@@ -75,6 +76,11 @@ interface ExecutorBridge {
     /** What there is to know since the last call that the next screenshot does not show. */
     fun takeNotes(): String = ""
 
+    suspend fun calculatorInFront(): Boolean = false
+
+    /** Presses these keys of the calculator that is in front, after clearing it if `clear`. False = nothing was pressed, or not all. */
+    suspend fun pressInCalculator(keys: String, clear: Boolean): Boolean = false
+
     /** So many helpers are at work in the background now. */
     fun onHelpers(working: Int) {}
 }
@@ -115,7 +121,20 @@ class SkydiveMobileBrain(
             history?.add("SAY", text)
             bridge.onAssistantSay(text)
         }
+
+        // Its window may not have been seen yet when the same is asked for once more.
+        override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
+            val again = early?.takeIf { it !== cmd && cmd.verb == "open_app" && (cmd.text == it.text || cmd.target.isNotEmpty() && cmd.target == it.target) }
+            return again != null || bridge.executeAction(cmd, snapshot)
+        }
     }
+
+    /** The app that was opened for the request while the user was still speaking, and when they had begun. */
+    private var early: ActionCommand? = null
+    private var earlyAt = 0.0
+
+    private val calculator = CalculatorDictation(this.bridge, clock, stopTask = { if (isRunning()) cancelTask() }, note = ::noteEarly).also { gate.goesOn = it::goesOn }
+    private var dictating: Job? = null
 
     private enum class Outcome { COMPLETED, BLOCKED }
 
@@ -237,6 +256,9 @@ class SkydiveMobileBrain(
         reported.clear()
         requestsJob?.cancel() // or its late answer would bring back what is cleared here
         gate.forgetCommand()
+        dictating?.cancel()
+        calculator.forget()
+        early = null
         if (wasActive) {
             memory.recordUserCancellation(reason)
             history?.add("STOPPED", "by the user")
@@ -253,8 +275,20 @@ class SkydiveMobileBrain(
     fun onSpeech(text: String, startedAt: Double, endedAt: Double): Heard {
         if (isShutdown.get()) return Heard.Ignored
         val heard = gate.judge(text, startedAt, endedAt, running = overheard != null)
+        if (heard !is Heard.Command || abs(startedAt - earlyAt) > SAME_SPEECH_S) early = null
         when (heard) {
-            is Heard.Command -> start(heard.text, voice = true, continued = heard.continued)
+            is Heard.Command -> if (calculator.concerns(heard.text, ended = true) && (!isRunning() || heard.continued) && !bridge.isLocked) {
+                dictating = scope.launch {
+                    if (calculator.follow(heard.text, startedAt, heard.continued, ended = true)) {
+                        history?.add("USER", heard.text)
+                        refreshState()
+                    } else {
+                        start(heard.text, voice = true, continued = heard.continued)
+                    }
+                }
+            } else {
+                start(heard.text, voice = true, continued = heard.continued)
+            }
             is Heard.Overheard -> {
                 overheard?.add(heard.text)
                 speechSignal.trySend(Unit)
@@ -263,6 +297,29 @@ class SkydiveMobileBrain(
             Heard.Ignored -> Unit
         }
         return heard
+    }
+
+    /**
+     * What is being said right now, as far as it has been understood: opens the app that is named, and types into the calculator.
+     * [onSpeech] gets all of it once it has been said. False = hearing more of it before that is of no use.
+     */
+    suspend fun onPartialSpeech(text: String, startedAt: Double): Boolean {
+        if (isShutdown.get() || !liveListening || bridge.isLocked) return false
+        val heard = gate.peek(text, startedAt, isRunning()) ?: return text.count { it.isLetterOrDigit() } < CALL_LETTERS
+        if (calculator.follow(heard.text, startedAt, heard.continued, ended = false) || isRunning()) return true
+        val cmd = opening(heard.text, ActionParser::matchOpening) ?: return true
+        if (early?.target == cmd.target) return true
+        early = cmd // at once, or the end of the sentence would open it as well
+        earlyAt = startedAt
+        if (bridge.executeAction(cmd, null)) noteEarly(heard.text, cmd.raw) else early = null
+        return true
+    }
+
+    /** For the AI, which finds it in the conversation as its own action. */
+    private fun noteEarly(speech: String, did: String) {
+        memory.appendUser("[MODE: FAST_ACTION]\nThe user is still speaking: $speech")
+        memory.appendAssistant(did)
+        history?.add("ACTIONS", "$did (while the user was still speaking)")
     }
 
     /** A request that was typed. */
@@ -325,7 +382,7 @@ class SkydiveMobileBrain(
         overheard = mutableListOf()
         history?.add(if (reports) "HELPERS" else "USER", text)
         val task = if (reports) recent.firstOrNull { it.request == reported.first().first } else TaskItem(text).also {
-            if (continued) recent.removeFirstOrNull() // the first part of the same request
+            if (continued && recent.firstOrNull()?.let { text.startsWith(it.request.trimEnd('.', '。', ' ')) } == true) recent.removeAt(0) // the first part of it
             recent.add(0, it)
             if (recent.size > MOST_RECENT) recent.removeAt(MOST_RECENT)
         }
@@ -353,6 +410,7 @@ class SkydiveMobileBrain(
             overheard = null // from here on speech is a new request
             added = null
             routeInUse = null
+            early = null
             if (reports) reported.removeFirstOrNull()
         }
         activeJob = job
@@ -367,20 +425,24 @@ class SkydiveMobileBrain(
 
     /** Opens what the request names, if it asks for nothing else, without the AI. False = the AI has to do it. */
     private suspend fun openAtOnce(request: String): Boolean {
-        val named = withContext(ioDispatcher) { notes?.quickOpens().orEmpty() }.entries.sortedByDescending { it.key.length }
-            .firstOrNull { ActionParser.matchOpen(request, it.key) != null }
-        val name = named?.key ?: ActionParser.matchOpen(request) ?: return false
-        val target = named?.value ?: try {
-            bridge.findApp(name)
-        } catch (_: IllegalArgumentException) {
-            return false
-        }
-        val cmd = ActionCommand("open_app", "open_app \"$name\"", text = name, target = target)
+        val cmd = opening(request, ActionParser::matchOpen) ?: return false
         if (!bridge.executeAction(cmd, null)) return false
         // for the AI, in case the user goes on speaking or says that it was the wrong one
         memory.appendUser("[MODE: FAST_ACTION]\nUser request: $request")
         memory.appendAssistant(cmd.raw)
         return true
+    }
+
+    /** The command for what `request` names to be opened. `asks` finds the name, or whether it is the given one. */
+    private suspend fun opening(request: String, asks: (String, String?) -> String?): ActionCommand? {
+        val named = withContext(ioDispatcher) { notes?.quickOpens().orEmpty() }.entries.sortedByDescending { it.key.length }.firstOrNull { asks(request, it.key) != null }
+        val name = named?.key ?: asks(request, null) ?: return null
+        val target = named?.value ?: try {
+            bridge.findApp(name)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return ActionCommand("open_app", "open_app \"$name\"", text = name, target = target)
     }
 
     /** Null = it could not even begin, and the user has been told why. */
@@ -464,6 +526,9 @@ class SkydiveMobileBrain(
             if (step == 1) {
                 val intro = if (continued) "The user went on speaking. Their whole request so far (do NOT repeat actions already executed for it)" else "User request"
                 prompt.append("$intro: $goal\n")
+                early?.let {
+                    prompt.append("Already opened for this request while the user was still speaking: ${it.text}. It may not be on the screenshot yet: do NOT open it again or tap its icon. If nothing else is asked for, `done`; else `wait` for it.\n")
+                }
                 if (standing.isNotEmpty()) {
                     prompt.append("The user's ongoing requests, not ended yet. Keep following them too:\n${standing.joinToString("\n") { "- $it" }}\n")
                 }
@@ -537,6 +602,7 @@ class SkydiveMobileBrain(
             if (noted.isNotEmpty()) instructions = instructions()
             sinceCheck += noted + results
             history?.add("ACTIONS", describe(noted + results))
+            if (results.isNotEmpty()) calculator.forget()
             worked += results.filter { it.second }.map { it.first }
             if (results.isNotEmpty()) settled = null
             val actions = results.map { it.first }.filter { it.verb != "wait" }
@@ -951,6 +1017,12 @@ class SkydiveMobileBrain(
         const val MOST_RECENT = 20
         const val MAX_FAST_BURST = 12
         const val MAX_WAITS = 8
+
+        /** The beginning of a piece of speech is not always found at the same place. */
+        const val SAME_SPEECH_S = 1.0
+
+        /** The wake word comes within so many letters. */
+        const val CALL_LETTERS = 14
 
         /** Planner checks in a row without one action that worked. */
         const val MAX_TALK_ROUNDS = 3

@@ -68,7 +68,8 @@ class TaskLoopTest {
     private var helps: (String) -> String = { "say \"답\"\ndone \"ok\"" }
     private val working = mutableListOf<Int>()
     private var pages = 0
-    private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
+    private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator", "유튜브" to "com.youtube")
+    private val calculator = mutableListOf<String>() // the keys it got, C = cleared first
     private val opened = mutableListOf<String>() // what each `open_app` led to
 
     private fun verdict(done: Boolean = false, next: Boolean = false, plan: String = "") =
@@ -87,6 +88,12 @@ class TaskLoopTest {
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1, look = look)
         override suspend fun findApp(name: String) = requireNotNull(apps[name]) { "no app is called exactly \"$name\"" }
         override fun appLabel(packageName: String) = apps.entries.first { it.key.isNotEmpty() && it.value == packageName }.key
+        override suspend fun calculatorInFront() = "com.calculator" in opened || "open_app \"계산기\"" in executed
+        override suspend fun pressInCalculator(keys: String, clear: Boolean): Boolean {
+            calculator += (if (clear) "C" else "") + keys
+            return true
+        }
+
         override fun onProgress(text: String) {
             progress += text
         }
@@ -421,6 +428,62 @@ class TaskLoopTest {
             advanceUntilIdle()
         }
         assertEquals(listOf("찾아볼게요", "started", "res:${R.string.brain_model_error}\n1. (completed) 가격 => 답", "res:${R.string.brain_model_error}\n1. (completed) 둘째 일 => 답"), spoken)
+    }
+
+    @Test
+    fun anAppIsOpenedWhileTheUserIsStillSpeakingAndNotAgainAfterwards() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { n -> listOf("open_app \"유튜브\"", "click 1 1").getOrElse(n - 1) { "done \"ok\"" } }
+        val brain = brain()
+        assertTrue("the wake word may still come", brain.onPartialSpeech("음 저기", 10.0))
+        assertFalse("this is not for the assistant", brain.onPartialSpeech("유튜브 열고 고양이 영상 찾아 봐 그거 재밌더라", 10.0))
+        assertEquals(emptyList<String>(), executed)
+
+        assertTrue(brain.onPartialSpeech("헤이 스카이 유튜브 열고", 20.0))
+        assertTrue(brain.onPartialSpeech("헤이 스카이 유튜브 열고 고양이", 20.1))
+        assertEquals(listOf("open_app \"유튜브\""), executed)
+        brain.onSpeech("헤이 스카이 유튜브 열고 고양이 찾아 줘", 20.2, 22.0)
+        advanceUntilIdle()
+        assertEquals(listOf("open_app \"유튜브\"", "click 1 1"), executed)
+        assertTrue(actionCalls[0].second, "Already opened for this request while the user was still speaking: 유튜브" in actionCalls[0].second)
+
+        brain.onPartialSpeech("유튜브 열어", 60.0)
+        brain.onSpeech("유튜브 열어 줘", 60.0, 61.0)
+        advanceUntilIdle()
+        assertEquals(3, executed.size)
+        assertEquals("without the AI", 3, actionCalls.size)
+        brain.onSpeech("유튜브 열어 줘", 90.0, 91.0)
+        advanceUntilIdle()
+        assertEquals("asked for again", 4, executed.size)
+    }
+
+    @Test
+    fun arithmeticIsTypedWhileItIsDictatedAndTheAiOnlyReadsTheResult() = runTest {
+        acts = { "say \"10822예요\"\ndone \"ok\"" }
+        val brain = brain()
+        var at = 0.0
+        suspend fun say(whole: String, partly: String? = null, pause: Double = 1.0) {
+            at += pause
+            partly?.let { brain.onPartialSpeech(it, at) }
+            brain.onSpeech(whole, at, at + 1)
+            advanceUntilIdle()
+            at += 1
+        }
+        brain.wake()
+        say("계산기 열고.")
+        assertEquals(listOf("open_app \"계산기\""), executed)
+        say("1 더하기.")
+        say("1932 곱하기 52.", partly = "1932 곱하기 5")
+        assertEquals("nothing for the AI yet", 0, actionCalls.size)
+        assertEquals(listOf("C1+", "1932*", "52"), calculator)
+        say("아니 아니 빼기 52 플러스 8941은.", pause = 12.0)
+        assertEquals("C1+1932-52+8941=", calculator.last())
+        assertEquals("10822예요", spoken.last())
+        assertTrue("so it does not type that again", "type \\\"1+1932-52+8941=" in brain.memory.buildOpenAIMessages("").toString())
+
+        say("은행 열어 줘", pause = 12.0)
+        assertEquals("a request of its own", 4, calculator.size)
+        assertEquals(2, actionCalls.size)
     }
 
     @Test

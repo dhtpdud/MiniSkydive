@@ -1,6 +1,7 @@
 package ai.miniskydive.app.service
 
 import ai.miniskydive.app.brain.ActionCommand
+import ai.miniskydive.app.brain.CalculatorDictation
 import ai.miniskydive.app.brain.CoordinateMapper
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.ui.isTelevision
@@ -327,6 +328,31 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             return node.takeIf { it.isClickable }
         }
         return find(rootInActiveWindow)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+    }
+
+    private val calculators by lazy {
+        val named = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALCULATOR)
+        CALCULATORS + packageManager.queryIntentActivities(named, 0).map { it.activityInfo.packageName }
+    }
+
+    /** The buttons of the calculator that is in front, by [CalculatorDictation.keyOf]. Null = there is none. */
+    fun calculatorKeys(): Map<Char, AccessibilityNodeInfo>? {
+        val root = rootInActiveWindow?.takeIf { it.packageName?.toString() in calculators } ?: return null
+        val keys = mutableMapOf<Char, AccessibilityNodeInfo>()
+        fun collect(node: AccessibilityNodeInfo) {
+            if (node.isVisibleToUser && node.isClickable) {
+                CalculatorDictation.keyOf(node.viewIdResourceName.orEmpty(), node.text?.toString().orEmpty(), node.contentDescription?.toString().orEmpty())?.let { keys.putIfAbsent(it, node) }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let(::collect)
+        }
+        collect(root)
+        return keys
+    }
+
+    suspend fun pressInCalculator(keys: String): Boolean {
+        val buttons = calculatorKeys() ?: return false
+        val pressed = keys.map { buttons[it] ?: return false }
+        return pressed.all { button -> button.performAction(AccessibilityNodeInfo.ACTION_CLICK).also { delay(20L) } }
     }
 
     private fun pressDpad(globalAction: Int, direction: Int): Boolean {

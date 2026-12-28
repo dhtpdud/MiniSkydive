@@ -159,6 +159,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
                     }
                 }
             },
+            onPartial = { text, startedAt -> withContext(Dispatchers.Main) { isRunningService && brain.onPartialSpeech(text, startedAt) } },
             onNotice = { text, ms ->
                 mainHandler.post {
                     if (isRunningService) showFloatingBubble(text, autoHideMs = ms)
@@ -763,6 +764,11 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
             mainHandler.postDelayed({ agentTouches-- }, 300L) // the touch may be reported to us a little later
         }
     }
+
+    override suspend fun calculatorInFront() = MiniSkydiveAccessibilityService.activeInstance?.calculatorKeys()?.containsKey('1') == true
+
+    override suspend fun pressInCalculator(keys: String, clear: Boolean): Boolean =
+        screenUsable() && MiniSkydiveAccessibilityService.activeInstance?.pressInCalculator((if (clear) "C" else "") + keys) == true
 
     override suspend fun wakeClaudeCode() {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return
