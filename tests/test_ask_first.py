@@ -7,16 +7,20 @@ import sys
 import time
 
 import pytest
+from test_agent_team import _owner, _Screen, _Web
 from test_task_crew import _World
 from test_wake_word import _say, _session
 
 from skydive_agent.actions import risky, uia
 from skydive_agent.actions.parser import LineActionParser, parse_action_line
 from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.team import AgentTeam, _Helper
 from skydive_agent.agent_screen.shared import UsersRoom
 from skydive_agent.api import skydive_session
 from skydive_agent.api.skydive_session import _answer_in
-from skydive_agent.types import ScreenFrame
+from skydive_agent.config import LLMConfig
+from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
+from skydive_agent.types import ActionResult, ScreenFrame
 
 ASKS = {
     "send": ("Send", "Send now", "Send message", "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 \u202a(Ctrl-Enter)\u202c", "&Send",
@@ -193,7 +197,6 @@ def test_a_terminal_is_no_way_around(pc):
 
 # The question
 
-YES, NO = True, False
 SEND = 'click 5 5'
 
 
@@ -572,3 +575,96 @@ def test_one_task_asks_while_another_goes_on(tmp_path, monkeypatch, pc):
         await world.close()
 
     asyncio.run(run())
+
+
+def test_helpers_leave_it_undone_and_report_it(tmp_path, monkeypatch, pc):
+    """Nobody can be asked from the hidden browser and the AI's own screen."""
+    ran = []
+
+    async def shell(command, **_):
+        ran.append(command)
+        return "ran"
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.run_safe_bash", shell)
+
+    class Web(_Web):
+        async def pressed(self, *_):
+            return button
+
+    async def run():
+        nonlocal button
+        rt, screen, web = _owner(tmp_path, ""), _Screen(), Web()
+        rt.agents = AgentTeam(screen, web, rt, _nobody)
+        helper = _Helper(rt, rt.agents, "a", None)
+        hands, helper._hands.job = helper._hands, "ChatGPT에 물어봐"
+        frame = ScreenFrame(b"", 100, 100)
+
+        async def go(line):
+            return (await hands.execute(parse_action_line(line), frame)).error
+
+        async def everything():
+            errors = [await go("click 5 5"), await go("press enter")]
+            hands._place = "screen"
+            screen.room._typed.clear()
+            errors += [await go("open_app kakaotalk"), await go('type "늦어요"'), await go("press enter")]
+            hands._place = ""
+            await go("open_url x.example")
+            return errors, (await helper._run_bash("del a.txt"))
+
+        await go("open_url x.example")
+        monkeypatch.setattr(screen, "on", True)
+        assert (await everything())[0] == [None] * 5  # the user has not asked to be asked
+        rt.ask_user = _nobody
+        errors, bash = await everything()
+        assert errors == [risky.NEEDS_YES, risky.NEEDS_YES, None, None, risky.NEEDS_YES] and risky.NEEDS_YES in bash.format_text()
+        assert await go('confirm "x"') == risky.NEEDS_YES
+        button = ["Send prompt", "button", True]
+        assert await go("click 5 5") is None
+        button = None
+        assert await go("click 5 5") is None
+        rt.cfg.agent.confirm_actions = False
+        button = ["Pay now", "button", False]
+        assert await go("click 5 5") is None
+
+    button = ["Send", "button", True]
+    asyncio.run(run())
+
+
+async def _nobody(*_):
+    return None
+
+
+def test_a_realtime_model_is_told_that_the_user_refused():
+    done, sent = [], []
+
+    async def execute(cmd, _frame):
+        done.append(cmd.raw or cmd.verb)
+        return ActionResult(cmd, ok=cmd.verb != "click", error=risky.NO if cmd.verb == "click" else None)
+
+    async def send(message):
+        sent.append(json.dumps(message, ensure_ascii=False))
+
+    async def run():
+        frame = ScreenFrame(b"", 100, 100)
+        bridge = RealtimeSessionBridge(
+            cfg_getter=lambda: LLMConfig(dialect="openai_realtime"), coord_space_getter=lambda: "pixel", max_steps_getter=lambda: 9,
+            latest_frame_getter=lambda: frame, fresh_frame_capturer=_nobody, action_executor=execute, event_emitter=_nobody, label_setter=_nobody,
+            on_task_open=_nobody, on_task_close=_nobody, pcm24_to_16k=bytes, common_instructions_getter=lambda: "")
+        bridge.provider, bridge._ws_send, bridge._attach_openai_screen_item_if_needed = "openai_realtime", send, _nothing
+        for line in ("click 5 5", 'say "sent"', 'done "sent"', None):
+            bridge._exec_queue.put_nowait(line)
+        worker = asyncio.create_task(bridge._action_worker_loop())
+        async with asyncio.timeout(3):
+            while len(sent) < 2:
+                await asyncio.sleep(0.005)
+            assert risky.NO in json.loads(sent[0])["item"]["content"][0]["text"] and len(done) == 1
+            bridge._exec_queue.put_nowait('say "not sent"')  # its answer to that is heard
+            while len(done) < 2:
+                await asyncio.sleep(0.005)
+        worker.cancel()
+
+    asyncio.run(run())
+
+
+async def _nothing(*_, **__):
+    return None

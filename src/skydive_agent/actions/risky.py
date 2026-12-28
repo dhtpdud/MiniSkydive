@@ -215,7 +215,7 @@ def _value(focus: uia.Control | None) -> str:
     return focus.value if focus is not None and focus.kind == "field" else ""
 
 
-def _asked_for_ai(app: str, control: str, goal: str) -> bool:
+def asked_for_ai(app: str, control: str, goal: str) -> bool:
     """Whether this sends a prompt to an AI that the user has named. The page of a chat may only have the title of that chat."""
     names = _AIS.get(app) or (sum(_AIS.values(), ()) if re.search("prompt|프롬프트", control, re.IGNORECASE) else ())
     said = goal.casefold().replace(" ", "")
@@ -268,7 +268,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
             what, control = "delete", focus.name if focus is not None else ""
         elif app == "terminal" and enter and of_shell(text):
             what = "delete"
-    if what == "send" and not must and _asked_for_ai(app, control, goal):
+    if what == "send" and not must and asked_for_ai(app, control, goal):
         return None
     if not (what or must):
         return None
