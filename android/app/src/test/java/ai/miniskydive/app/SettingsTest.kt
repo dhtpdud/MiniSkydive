@@ -166,6 +166,9 @@ class SettingsTest {
         assertTrue(prefs.save(planning))
         assertEquals("it is kept with its address, for the way back to the PC", planning, prefs.load())
 
+        val named = SettingsFile.read(file("good", "good", good), AgentSettings()).first
+        assertEquals("good", SettingsFile.write(named, withKeys = false).getJSONObject("settings").getString("planner_profile"))
+
         val here = AgentSettings(profiles = listOf(LlmProfile(id = "here", name = "H", url = "https://h.example/v1", model = "m")), actingId = "here")
         val (live, skipped) = SettingsFile.read(file("live", "", profile("live", "wss://x.example", "gemini_live")), here)
         assertEquals(1, skipped)

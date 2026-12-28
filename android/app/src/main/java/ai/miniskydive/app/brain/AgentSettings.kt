@@ -163,7 +163,7 @@ object SettingsFile {
     fun write(s: AgentSettings, withKeys: Boolean): JSONObject {
         val settings = JSONObject()
             .put("fast_profile", s.actingProfile.id)
-            .put("planner_profile", if (s.planningProfile == s.actingProfile) "" else s.planningProfile.id)
+            .put("planner_profile", if (s.planningProfile.id == s.planningId) s.planningId else "") // as it was, or the desktop app takes it for another agent
             .put("agent_mode", if (s.deepMode) "deep" else "normal")
             .put("common_instructions", s.commonInstructions)
             .put("asr_mode", if (s.asrMode == "remote") "http" else "local")
