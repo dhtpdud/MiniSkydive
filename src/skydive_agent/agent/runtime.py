@@ -60,7 +60,7 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
-from .controls import READ_S, Controls, find, in_picture, useful
+from .controls import Controls, find, in_picture, read_controls
 from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
@@ -661,11 +661,9 @@ class SkyDiveRuntime:
             window = self.own_window()
             if not window or self._unread[window] > 1:  # not again in this task, or every step waits for it in vain
                 return None
-            found = uia.read(window, budget_s=READ_S)
-            if found is None:
-                self._unread[window] += 1
-                return None
-            return useful([c for c in found if self.is_own(c.window)], {w.handle: w.bounds for w in uia.visible_windows()})
+            found = read_controls(window, self.is_own)
+            self._unread[window] += found is None
+            return found
 
         if self._reads_controls:
             self._reading = asyncio.create_task(asyncio.to_thread(read))
@@ -1417,7 +1415,8 @@ class SkyDiveRuntime:
 
             self.looks_at, self.looks_away = None, False
             if not instant and not proactive_watch:
-                self._unread.clear()
+                if not early_partial:
+                    self._unread.clear()
                 self._look_at_controls()
             # Capture/prepare initial screenshot for this turn
             if instant:

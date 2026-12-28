@@ -70,6 +70,13 @@ def useful(controls: list[Control], windows: dict[int, _Rect]) -> list[Control]:
             and id(c) not in frame and not (c.kind in _WRAPPERS and wraps(n))]
 
 
+def read_controls(window: int, is_own: Callable[[int], bool]) -> list[Control] | None:
+    """What can be pressed in a window and its open menus. None = it does not tell, or not in time. `is_own`: whether a window belongs to the task."""
+    win.enable_windows_dpi_awareness()  # or the first places are not those of the screenshot
+    found = uia.read(window, budget_s=READ_S)
+    return found and useful([c for c in found if is_own(c.window)], {w.handle: w.bounds for w in uia.visible_windows()})
+
+
 def _runs(numbers: Iterable[int]) -> str:
     """`#3 #5-#9`"""
     runs: list[list[int]] = []
