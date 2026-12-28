@@ -5,6 +5,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/** The desktop app's address for the Claude Code on the same machine. Here that is the one in Termux, behind termux/bridge.py. */
+const val CLAUDE_CODE = "claude-code://local"
+// shortcut: another app could listen there while Termux is closed, and be sent the screen; have the bridge prove that it knows the key if that ever matters.
+const val CLAUDE_CODE_PORT = 47113
+private const val CLAUDE_CODE_BRIDGE = "http://127.0.0.1:$CLAUDE_CODE_PORT/v1"
+
 val EFFORTS = listOf("none", "low", "medium", "high", "xhigh", "max")
 
 /** `model` blank = the user picks from the server's own list; it must accept images. */
@@ -20,6 +26,7 @@ val PRESETS = listOf(
     Preset("OpenAI", "https://api.openai.com/v1", "gpt-6-luna", "https://platform.openai.com/api-keys"),
     Preset("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash", "https://aistudio.google.com/apikey"),
     Preset("Anthropic Claude", "https://api.anthropic.com/v1", "claude-opus-5-6", "https://platform.claude.com/settings/keys"),
+    Preset("Claude Code (Termux)", CLAUDE_CODE, "sonnet"), // signed in by itself, so no key
     Preset("OpenRouter", "https://openrouter.ai/api/v1", "", "https://openrouter.ai/keys"),
     Preset("Groq", "https://api.groq.com/openai/v1", "", "https://console.groq.com/keys"),
     Preset("DeepSeek", "https://api.deepseek.com/v1", "", "https://platform.deepseek.com/api_keys"),
@@ -53,9 +60,10 @@ data class LlmConfig(
     val webSearch: Boolean = false,
     val instructions: String = "",
 ) {
-    val isClaude get() = urlOrigin(url) == "https://api.anthropic.com:443"
+    val isClaudeCode get() = isClaudeCode(url)
+    val isClaude get() = isClaudeCode || urlOrigin(url) == "https://api.anthropic.com:443"
     val isGemini get() = "generativelanguage.googleapis.com" in url.lowercase()
-    val searchesWeb get() = webSearch && isClaude
+    val searchesWeb get() = webSearch && isClaude && !isClaudeCode
 }
 
 data class AgentSettings(
@@ -130,9 +138,14 @@ data class AgentSettings(
     }
 }
 
+fun isClaudeCode(url: String) = url.trim().startsWith("claude-code:", ignoreCase = true)
+
+/** The address that requests go to, without characters that cannot be in one. */
+fun serverUrl(url: String): String = if (isClaudeCode(url)) CLAUDE_CODE_BRIDGE else AppPreferences.sanitizeAsciiField(url)
+
 /** The server a saved key belongs to, read by the same parser that sends the request. "" when it cannot be read. */
 fun urlOrigin(url: String): String {
-    val clean = AppPreferences.sanitizeAsciiField(url)
+    val clean = serverUrl(url)
     val http = if (clean.startsWith("ws", ignoreCase = true)) "http" + clean.drop(2) else clean // wss://host is the same server
     return http.toHttpUrlOrNull()?.run { "$scheme://$host:$port" }.orEmpty()
 }

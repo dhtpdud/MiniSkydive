@@ -1,5 +1,7 @@
 package ai.miniskydive.app
 
+import ai.miniskydive.app.brain.CLAUDE_CODE
+import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,6 +19,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.ConnectException
 
 class LlmClientTest {
 
@@ -41,6 +44,30 @@ class LlmClientTest {
         .put(JSONObject().put("role", "user").put("content", JSONArray()
             .put(JSONObject().put("type", "text").put("text", "Look"))
             .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,QUJD")))))
+
+    @Test
+    fun claudeCodeIsAskedThroughTheBridgeInTermux() {
+        val llm = LlmConfig(CLAUDE_CODE, "sonnet", "key", webSearch = true)
+        val client = client { Triple(200, "text/event-stream", """data: {"type": "content_block_delta", "delta": {"text": "click 5 5\n"}}""") }
+        val heard = mutableListOf<String>()
+        client.streamAction(llm, messages) { heard += it }
+        assertEquals("actions start while it is still writing", listOf("click 5 5\n"), heard)
+        val (request, body) = requests.single()
+        assertEquals("http://127.0.0.1:47113/v1/messages", request.url.toString())
+        assertEquals("key", request.header("x-api-key"))
+        assertFalse(body.has("tools"))
+
+        // how the bridge says that Claude Code died in the middle: what is there of the reply must not count as one
+        val cut = client { Triple(200, "text/event-stream", """data: {"type": "error", "error": {"message": "stopped"}}""") }
+        assertThrows(IOException::class.java) { cut.streamAction(llm, messages) {} }
+
+        fun failing(why: String) = client { throw ConnectException("Failed to connect to /127.0.0.1:47113").apply { initCause(IOException(why)) } }
+        val closed = failing("connect failed: ECONNREFUSED (Connection refused)")
+        assertThrows(ClaudeCodeClosed::class.java) { closed.streamAction(llm, messages) {} }
+        assertThrows(ConnectException::class.java) { closed.streamAction(llm.copy(url = "http://10.0.0.2:8000/v1"), messages) {} }
+        val forbidden = assertThrows(IOException::class.java) { failing("connect failed: EPERM").streamAction(llm, messages) {} }
+        assertEquals("opening Termux would not help", "connect failed: EPERM", forbidden.message)
+    }
 
     @Test
     fun fieldsThatTheServerRefusesAreLeftOutAndRemembered() {

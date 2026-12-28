@@ -66,6 +66,9 @@ interface ExecutorBridge {
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
 
+    /** Has Claude Code in Termux answer again, if Android has ended it. */
+    suspend fun wakeClaudeCode() {}
+
     /** Implemented by [android.content.Context.getString] in the service. */
     fun getString(resId: Int, vararg formatArgs: Any?): String
 }
@@ -233,6 +236,8 @@ class SkydiveMobileBrain(
                 throw e
             } catch (_: ScreenWasOff) {
                 bridge.onAssistantSay(bridge.getString(R.string.brain_screen_was_off))
+            } catch (_: ClaudeCodeClosed) {
+                bridge.onAssistantSay(bridge.getString(R.string.claude_code_closed))
             } catch (e: Exception) {
                 val msg = (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140)
                 bridge.onAssistantSay(bridge.getString(R.string.brain_model_error, msg))
@@ -276,6 +281,7 @@ class SkydiveMobileBrain(
             bridge.onAssistantSay(bridge.getString(R.string.brain_model_not_configured))
             return
         }
+        if (listOf(planner, actor).any { it.isClaudeCode && it.key.isNotEmpty() }) bridge.wakeClaudeCode()
         val openedSkills = mutableSetOf<String>()
         val seenOld = mutableSetOf<String>()
         // In the system prompt and not in the conversation, because a long task drops its first turns.

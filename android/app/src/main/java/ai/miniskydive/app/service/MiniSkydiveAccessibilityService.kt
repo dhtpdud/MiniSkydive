@@ -31,6 +31,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.android.awaitFrame
@@ -380,6 +381,48 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             ?: Intent(Settings.ACTION_SETTINGS).setPackage(pkg).takeIf { it.resolveActivity(packageManager) != null }
     }
 
+    /**
+     * Types `line` into a new shell of Termux, as a keyboard would, and leaves Termux once `done` makes something of the text on its screen.
+     * Null when it cannot type there (before Android 13, or no prompt appears) or when that takes too long.
+     */
+    suspend fun <T : Any> runInTermux(line: String, timeoutMs: Long, done: suspend (screen: String) -> T?): T? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        // ACTION_RUN opens a new shell: one that is there already shows its text only once it prints something, and may be busy.
+        // CLEAR_TASK, because Termux shows no text at all in a window from before this service was running.
+        startActivity(
+            Intent(Intent.ACTION_RUN).setClassName(TERMUX, "$TERMUX.app.TermuxActivity")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        )
+        val result = withTimeoutOrNull(timeoutMs) {
+            val typed = withTimeoutOrNull(TERMUX_PROMPT_MS) { // it unpacks itself first when it is new
+                do delay(TERMUX_LOOK_MS) while (!LOCAL_PROMPT.containsMatchIn(termuxScreen()) || !typeIntoTermux(line))
+                true
+            }
+            var found: T? = null
+            while (typed != null && found == null) {
+                delay(TERMUX_LOOK_MS)
+                found = done(termuxScreen())
+            }
+            found
+        }
+        for (i in 1..3) { // the first one may only close the keyboard
+            if (rootInActiveWindow?.packageName != TERMUX) break
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            delay(500L)
+        }
+        return result
+    }
+
+    private fun termuxScreen(): String = rootInActiveWindow?.takeIf { it.packageName == TERMUX }
+        ?.findAccessibilityNodeInfosByViewId("$TERMUX:id/terminal_view")?.firstOrNull()?.contentDescription?.toString().orEmpty().trimEnd()
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun typeIntoTermux(line: String): Boolean {
+        val keyboard = inputMethod?.takeIf { it.currentInputEditorInfo?.packageName == TERMUX }?.currentInputConnection ?: return false
+        keyboard.commitText("$line\n", 1, null)
+        return true
+    }
+
     private fun launchPackage(pkg: String): Boolean {
         startActivity((launchIntent(pkg) ?: return false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return true
@@ -475,6 +518,13 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         /** For a TV: BACK is being held on the remote control. While this is null, that key is left alone. */
         @Volatile
         var backHeldHook: (() -> Unit)? = null
+
+        const val TERMUX = "com.termux"
+        private const val TERMUX_LOOK_MS = 250L
+        private const val TERMUX_PROMPT_MS = 60_000L
+
+        /** Termux's own "~/some/folder $" at the end. */
+        private val LOCAL_PROMPT = Regex("(^|\\n)[~/.][^\\n]* \\$$")
 
         private const val BACK_HELD_MS = 600L
         private const val HIDDEN_AFTER_FRAMES = 3 // the app draws, then the screen follows

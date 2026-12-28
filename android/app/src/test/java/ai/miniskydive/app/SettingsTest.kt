@@ -2,9 +2,11 @@ package ai.miniskydive.app
 
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
+import ai.miniskydive.app.brain.CLAUDE_CODE
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.SecretCipher
 import ai.miniskydive.app.brain.SettingsFile
+import ai.miniskydive.app.brain.TermuxSetup
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,7 +14,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.Proxy
+import java.util.Base64
+import java.util.zip.GZIPInputStream
 
 class FakeCipher(var works: Boolean = true) : SecretCipher {
     override fun encrypt(plain: String) = if (works) plain.reversed() else error("no Keystore")
@@ -44,6 +49,34 @@ class SettingsTest {
                 else -> error(name)
             }
         }
+    }
+
+    @Test
+    fun claudeCodeInTermuxKeepsItsAddressAndItsKey() {
+        val claude = LlmProfile(id = "c", name = "C", url = CLAUDE_CODE, model = "sonnet", webSearch = true)
+        val s = AgentSettings(profiles = listOf(claude)).withKey(claude, "secret")
+        val read = SettingsFile.read(SettingsFile.write(s, withKeys = true).toString(), AgentSettings()).first
+        assertEquals("the desktop app opens this file too", CLAUDE_CODE, read.acting.url)
+        assertEquals("secret", read.acting.key)
+        assertTrue(read.acting.isClaude)
+        assertFalse("it has no tools", read.acting.searchesWeb)
+    }
+
+    @Test
+    fun theCommandForTermuxCarriesTheFilesAndASafeKey() {
+        val key = TermuxSetup.key("'; rm -rf ~; '")
+        assertTrue(key, key.matches(Regex("[A-Za-z0-9_-]{32}")))
+        assertEquals("a second copy must not lock the app out", key, TermuxSetup.key(key))
+
+        val files = mapOf("claude_code.py" to File("../../src/skydive_agent/llm/claude_code.py")).withDefault { File("../termux/$it") }
+        val command = TermuxSetup.command(key, "4711") { files.getValue(it).readText() }
+        assertFalse(command.contains('\n'))
+        val packed = Base64.getDecoder().decode(command.substringAfter("echo ").substringBefore(" |"))
+        val script = GZIPInputStream(packed.inputStream()).reader().readText()
+        for (part in listOf("echo '$key' >", "async def serve(", "class ClaudeCodeTransport(")) assertTrue(part, part in script)
+        assertFalse(script.contains(Regex("@[A-Z]+@|\r")))
+        assertNull("the typed command is on the screen too", TermuxSetup.outcome(command, "4711"))
+        assertEquals("failed", TermuxSetup.outcome("MiniSkydive: OK 1234\n~ $\nMiniSkydive: failed 4711\nMiniSkydive: x 4711", "4711"))
     }
 
     @Test
