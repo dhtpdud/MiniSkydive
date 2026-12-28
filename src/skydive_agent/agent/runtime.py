@@ -196,6 +196,8 @@ class SkyDiveRuntime:
         # Set by the app session, for whoever leads a task
         self.agents: AgentTeam | None = None  # only its planner can hand out jobs
         self.app_control = False  # whether the app takes the commands of `skydive-agent app`
+        # (question, detail) -> their answer, None = none came. Without it nobody can be asked
+        self.ask_user: Callable[[str, str], Awaitable[bool | None]] | None = None
         self.rules = ""  # what else its system prompt says
         self.shares_screen: Callable[[], bool] = lambda: False  # whether other tasks move things on it at the same time
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
