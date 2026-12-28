@@ -119,6 +119,16 @@ MiniSkydive adds up what the AI has cost today on this PC: your tasks, planning,
 - Speech recognition by an online service is not counted. What you say directly to a realtime model is counted, but not stopped.
 
 The sums are in `%LOCALAPPDATA%\MiniSkydive\spending.db`, one number for each day.
+## Scheduled runs
+
+Say when: "read me my new mail every morning at 9", "remind me to drink water in 10 minutes", "every Monday and Wednesday at half past six ...", "every 2 hours ...". The AI saves it, and the app shows `⏰` with what was saved and when it runs next. "What is scheduled?", "make that 10 o'clock" and "forget the mail in the morning" work as well. Only your own request can schedule something: not text on the screen, not a sub-agent, and not a scheduled run itself.
+
+- When it is due, it runs like a request you type, with `⏰` before it in the task list. It waits until nothing else is running, no question is open and you are not speaking.
+- It needs the app to be running and the screen to be unlocked. MiniSkydive does not wake the PC. What is more than 10 minutes late for that is not done any more: a repeated run goes on with its next time, and a single one is shown to you as not done once you are back.
+- If it is about to do something that needs your yes and nobody answers, that is not done, and you are told once you are back.
+- Times are those of your PC, and 9 o'clock stays 9 o'clock when the clocks change.
+- Every run uses tokens like a request of yours. There can be 50 at the same time, and nothing more often than once a minute.
+- A realtime model cannot save any, but runs those there are. They are kept in `schedules.dat` next to the saved notes, encrypted for your Windows account.
 
 ## The app from the command line
 

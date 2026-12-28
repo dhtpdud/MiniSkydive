@@ -953,11 +953,12 @@ def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config
 
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_checkbox", "_save_settings_fn",
-                 "_post_config", "_draw_settings"):
+                 "_post_config", "_draw_settings", "_warning"):
         setattr(client, name, MagicMock())
     client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
     client.ui_language_pref, client.theme_pref = "ko", "dark"
     client.route_min_actions, client.route_max_mb, client.history_days = 2, 7, 0
+    client._price_unknown = lambda: False
     client._general_fields(MagicMock())
     (_, times, now, pick_times), (_, sizes, size, pick_size) = [c.args for c in client._segmented.call_args_list[-2:]]
     assert ([v for v, _ in times], now) == (["1", "2", "3", "5"], "2")
@@ -975,10 +976,11 @@ def test_history_is_only_deleted_sooner_after_a_yes(monkeypatch):
 
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_checkbox", "_save_settings_fn",
-                 "_post_config", "_draw_settings", "_settings_win"):
+                 "_post_config", "_draw_settings", "_settings_win", "_warning"):
         setattr(client, name, MagicMock())
     client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
     client.ui_language_pref, client.theme_pref, client.route_min_actions, client.route_max_mb = "ko", "dark", 3, 10
+    client._price_unknown = lambda: False
     ask = MagicMock(return_value=False)
     monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(messagebox=SimpleNamespace(askokcancel=ask)))
 

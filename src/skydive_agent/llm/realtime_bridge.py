@@ -528,7 +528,7 @@ class RealtimeSessionBridge:
             await self._emit("error", code="realtime", message=str(exc))
             return False
 
-    async def submit_text(self, text: str, *, allowed: bool = False) -> bool:
+    async def submit_text(self, text: str, title: str | None = None, *, allowed: bool = False) -> bool:
         goal = text.strip()
         if not goal:
             return False
@@ -540,7 +540,7 @@ class RealtimeSessionBridge:
 
             async def ask() -> None:
                 if await self._may_go_on():
-                    await self.submit_text(goal, allowed=True)
+                    await self.submit_text(goal, title, allowed=True)
 
             await self.cancel_current(reason="superseded_by_new_input")
             self._asking = asyncio.create_task(ask())  # the answer comes over the connection that waits for this method
@@ -556,7 +556,7 @@ class RealtimeSessionBridge:
         await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)
         self._active_turn_opened_task = True
-        await self._open_task(goal)
+        await self._open_task(title or goal)
         await self._set_label("Working", "Action")
 
         frame = self._get_latest_frame()
