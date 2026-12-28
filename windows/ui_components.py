@@ -319,7 +319,7 @@ class RichWindowsUIMixin:
         frame.bind("<Configure>", paint)
         return content
 
-    def _button(self, parent, text, command, *, kind="secondary", size=12, icon=None):
+    def _button(self, parent, text, command, *, kind="secondary", size=12, icon=None, fill=None):
         p, sp = self.p, self._sp
         primary = kind == "primary"
         text_only = kind in ("link", "danger", "quiet")
@@ -333,7 +333,7 @@ class RichWindowsUIMixin:
         btn.configure(compound="none")
         if icon:
             w = h
-        normal = p["blue"] if primary else (parent["bg"] if text_only else p["selected"])
+        normal = p["blue"] if primary else (parent["bg"] if text_only else fill or p["selected"])
 
         def redraw(active=False):
             fill = theme.blend_hex("#FFFFFF" if primary else p["fg"], normal, .1) if active else normal
@@ -1204,7 +1204,7 @@ class RichWindowsUIMixin:
         row = self._frame(card)
         row.pack(fill="x", pady=(sp(10), 0))
         self._button(row, self._t("btn_yes"), lambda: answer(True), kind="primary").pack(side="right")
-        self._button(row, self._t("btn_no"), lambda: answer(False)).pack(side="right", padx=sp(8))
+        self._button(row, self._t("btn_no"), lambda: answer(False), fill=p["hover"]).pack(side="right", padx=sp(8))
         if self.live_on:
             self._label(row, self._t("confirm_by_voice"), 12, color="secondary").pack(side="left")
         self._show_card(win)

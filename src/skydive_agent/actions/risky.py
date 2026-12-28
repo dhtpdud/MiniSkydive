@@ -170,7 +170,7 @@ def _tells_later(window: int) -> bool:
 
 def _at(point: tuple[int, int], window: int) -> uia.Control | None:
     """A browser, or an app made of web pages, only begins to tell its controls when it is first asked, up to 0.5 s later."""
-    at, now = uia.at(*point), time.monotonic()
+    at, now = uia.at(*point) or uia.at(*point, budget_s=1.0), time.monotonic()  # a busy PC may only be late
     if now - _looked.get(window, -math.inf) > 60 and _tells_later(window):
         while (at is None or not at.name and at.kind == "text") and time.monotonic() < now + 0.8:
             time.sleep(0.05)
@@ -236,10 +236,14 @@ def _value(focus: uia.Control | None) -> str:
     return focus.value if focus is not None and focus.kind == "field" else ""
 
 
-def _selected() -> str:
-    """The files that are selected in the window in front."""
-    there = uia.read(budget_s=1.0) or []  # slow, but the user is about to be asked
-    return "\n".join(c.name for c in there if c.kind in ("listitem", "row") and c.state == "selected")
+def _selected(window: int) -> str:
+    """The files that are selected in this window, or in the one in front whose menu it is."""
+    front = uia.front_window()
+    for shown in (window, front) if front and uia._pid(front) == uia._pid(window) else (window,):
+        there = uia.read(shown, budget_s=1.0) or []  # slow, but the user is about to be asked
+        if names := [c.name for c in there if c.kind in ("listitem", "row") and c.state == "selected"]:
+            return "\n".join(names)
+    return ""
 
 
 def asked_for_ai(app: str, control: str, goal: str) -> bool:
@@ -270,16 +274,16 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         what = of_name(name, at.kind, typed=bool(waits)) if at is not None and name else ""
         if app == "files" and what != "delete":
             what = ""  # its "보내기(N)" is "Send to"
-        if app == "chat" and waits and not name and (at is None or at.kind in _PRESSED):
+        if waits and (app in ("chat", "mail") and at is None or app == "chat" and not name and at.kind in _PRESSED):  # type: ignore[union-attr]
             what = "send"  # it does not tell its buttons
         control = name if at is not None and at.kind in _PRESSED else ""
         harmless = at is not None and at.kind in ("field", "combobox")
         if what == "send":
-            focus = uia.focused()
+            focus = uia.focused() if uia.front_window() == window else None  # or it is what the user types in another window
             if focus is None or not focus.password:
                 text = _value(focus) or (waits if app in ("chat", "mail") else "")
         elif what and app == "files":
-            text = _selected()
+            text = _selected(window)
     else:
         window = uia.front_window() or 0
         program, title = of_window(window)
@@ -287,7 +291,8 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         keys, line = _vks(cmd), str(cmd.args.get("text", "")) if cmd.verb == "type" else ""
         enter = "\n" in line or _ENTER in keys and not keys & {_SHIFT, _ALT}
         in_field = focus is not None and focus.kind in ("field", "combobox")
-        text = (_value(focus) or waits) + line
+        secret = focus is not None and focus.password
+        text = "" if secret else (_value(focus) or waits) + line
         if (enter and not line.strip() or keys == {_SPACE}) and focus is not None and focus.kind in _PRESSED and focus.kind != "text":
             control, text = focus.name, ""
             what = of_name(focus.name, focus.kind, typed=bool(waits))
@@ -296,7 +301,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         elif app == "mail" and ({_CTRL, _ENTER} <= keys or program in _MAILERS and {_ALT, 0x53} <= keys):
             what = "send"  # Enter on its own is a new line there
         elif app == "files" and not in_field and (_DELETE in keys or {_CTRL, 0x44} <= keys):
-            what, text = "delete", _selected() or (focus.name if focus is not None else "")
+            what, text = "delete", _selected(window) or (focus.name if focus is not None else "")
         elif app == "terminal" and enter and of_shell(text):
             what = "delete"
     if what == "send" and not must and asked_for_ai(app, control, goal):
@@ -319,7 +324,7 @@ def note(cmd: ActionCommand, risk: Risk | None, typed: dict[int, str]) -> None:
         return
     if sent:
         typed.pop(window, None)
-    if left := text.rpartition("\n")[2] or ("(Ctrl+V)" if pasted else ""):
+    if (left := text.rpartition("\n")[2] or ("(Ctrl+V)" if pasted else "")) and not ((focus := uia.focused()) and focus.password):
         typed[window] = (typed.get(window, "") + left)[-2000:]
 
 

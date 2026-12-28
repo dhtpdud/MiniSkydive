@@ -104,9 +104,10 @@ def pc(monkeypatch):
     monkeypatch.setattr(risky, "window_at", lambda x, y: pc.front)
     monkeypatch.setattr(risky, "of_window", lambda window: pc.windows[window])
     monkeypatch.setattr(uia, "front_window", lambda: pc.front)
-    monkeypatch.setattr(uia, "at", lambda x, y: pc.at)
+    monkeypatch.setattr(uia, "at", lambda x, y, **_: pc.at)
     monkeypatch.setattr(uia, "focused", lambda: pc.focus)
-    monkeypatch.setattr(uia, "read", lambda **_: pc.all)
+    monkeypatch.setattr(uia, "read", lambda window, **_: pc.all if window == pc.front else [])
+    monkeypatch.setattr(uia, "_pid", lambda window: window)
     monkeypatch.setattr(risky, "_tells_later", lambda window: window == SHOP)
     risky._looked.clear()
     return pc
@@ -164,10 +165,42 @@ def test_other_programs_ask_nothing_for_enter_but_for_a_button(pc):
     assert look("drag 5 5 300 300") is None and look("click 5 5 right") is None
 
 
+def test_a_password_is_neither_kept_nor_shown(pc):
+    typed, pc.focus = {}, control("field", "Password", password=True)
+    risky.note(parse_action_line('type "hunter2"'), None, typed)
+    assert typed == {} and look("press enter", {CHAT: "me@x.example"}) is None and look('type "hunter2\\n"', typed) is None
+    assert look("press enter", typed, must=True) == ("", "")
+
+
+def test_what_the_user_types_in_another_window_is_not_shown_as_sent(pc, monkeypatch):
+    pc.at, pc.focus = control("button", "보내기"), control("field", "", "private")
+    assert look("click 5 5", {CHAT: "늦어요"}) == ("send", "private")
+    monkeypatch.setattr(uia, "front_window", lambda: NOTES)
+    assert look("click 5 5", {CHAT: "늦어요"}) == ("send", "늦어요")
+
+
+def test_a_control_that_is_not_told_in_time(pc, monkeypatch):
+    budgets = []
+
+    def at(*_, budget_s=0.2):
+        budgets.append(budget_s)
+        return control("button", "결제하기") if budget_s > 0.5 else None
+
+    monkeypatch.setattr(uia, "at", at)
+    pc.front = SHOP
+    assert look("click 5 5") == look("click 5 5") == ("pay", "") and budgets == [0.2, 1.0] * 2
+    # Not told at all: by the program and by what was typed there
+    monkeypatch.setattr(uia, "at", lambda *_, **__: None)
+    pc.windows[SHOP] = ("chrome", "Inbox - me@gmail.com - Gmail - Google Chrome")
+    assert look("click 5 5", {SHOP: "Hello"}) == ("send", "Hello") and look("click 5 5") is None
+    pc.at, pc.front = None, NOTES
+    assert look("click 5 5", {NOTES: "Hello"}) is None
+
+
 def test_a_browser_is_given_time_to_tell_its_buttons_once(pc, monkeypatch):
     pc.front, told = SHOP, []
 
-    def at(*_):
+    def at(*_, **__):
         told.append(1)
         return control("button", "결제하기") if len(told) == 3 else control("text")
 
