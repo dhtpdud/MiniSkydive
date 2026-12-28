@@ -14,6 +14,9 @@ from ..types import ActionCommand
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "background"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _QUOTED_NAME_RE = re.compile(r"""^(["'])([^"']*)\1\s*[:：]\s*(["']?)(.*)\3$""")  # `"NAME": STEPS`, as models like to write a skill
+# `#12`, `#12 right`, `#12 button "NAME"` as the list has it, or `"NAME"`
+_CONTROL_RE = re.compile(
+    r"""(?:#(\d+)(?:\s+(?!left|right|middle)[a-z]+)?(?:\s+(["']).*\2)?|(["'])((?:(?!\3).)+)\3)(?:\s+(left|right|middle))?""", re.IGNORECASE)
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
 
@@ -343,6 +346,11 @@ def _parse_overlay(verb: str, body: str, line: str, tool: str | None = None) -> 
     return ActionCommand(verb=verb, args=args, raw=line)
 
 
+def names_control(cmd: ActionCommand) -> bool:
+    """Whether it says by number or name what to click, not where. Only the runtime of a task on Windows can find that."""
+    return cmd.verb in ("click", "double_click", "right_click") and not {"x", "y"} <= cmd.args.keys()
+
+
 def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
@@ -398,6 +406,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         names = [name.strip() for name in m[2].split(",") if name.strip()]
         where = {"text": m[6]} if m[6] else {"x": round(float(m[3])), "y": round(float(m[4]))}
         return ActionCommand(verb="quick_open", args={"names": names, **where}, raw=line)
+    if first_verb in ("click", "double_click", "right_click") and len(parts) == 2 and (m := _CONTROL_RE.fullmatch(parts[1])):
+        args = {"control": m[1]} if m[1] else {"name": m[4]}
+        if first_verb == "click" and m[5]:
+            args["button"] = m[5].lower()
+        return ActionCommand(verb=first_verb, args=args, raw=line)
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
     if first_verb == "find_old" and len(parts) == 2:
@@ -525,7 +538,7 @@ _DSML_PARAM_RE = re.compile(
 # `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
 _NOTHING_ELSE_RE = re.compile(
     r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?"
-    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSR]\d+|\w+=\S+))*""",
+    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSR]\d+|#\d+(?:\s+[a-z]+(?=\s+["']))?|\w+=\S+))*""",
     re.IGNORECASE,
 )
 

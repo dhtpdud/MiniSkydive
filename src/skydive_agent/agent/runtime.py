@@ -16,12 +16,14 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 
+from ..actions import uia
 from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
@@ -36,6 +38,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import (
+    _DESTRUCTIVE_PARTIAL_RE,
     LineActionParser,
     command_lines,
     hold_ms,
@@ -43,6 +46,7 @@ from ..actions.parser import (
     match_instant_clear,
     match_instant_partial_prep,
     match_quick_open,
+    names_control,
     parse_action_line,
     parse_agents_directive,
 )
@@ -56,6 +60,7 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .controls import READ_S, Controls, find, in_picture, useful
 from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
@@ -211,6 +216,13 @@ class SkyDiveRuntime:
         self.looks_at: tuple[int, int, int, int] | None = None
         self.looks_away = False  # it has asked for a monitor that its window is not on
         self.front_bounds: Callable[[], tuple[int, int, int, int] | None] = windows_front_bounds  # the monitor with its window
+        self.own_window: Callable[[], int | None] = uia.front_window  # whose controls it is told of
+        self.is_own: Callable[[int], bool] = lambda window: True  # or another task's
+        self.controls = Controls()
+        self._reading: asyncio.Task[list[uia.Control] | None] | None = None  # of them, since the last screenshot
+        self._read: list[uia.Control] | None = None  # by the last one
+        self._read_at = -math.inf
+        self._unread: Counter[int] = Counter()  # how often a window has not told them in time
         self._initial_frame_recorded: bool = False
         self._frame_seq: int = getattr(self.history, "last_frame_seq", 0)
         if self.cfg.context.restore_recent_memory and hasattr(self.history, "build_startup_digest"):
@@ -440,7 +452,7 @@ class SkyDiveRuntime:
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
-            app_control=self.app_control and self.cfg.agent.allow_slow_bash)
+            app_control=self.app_control and self.cfg.agent.allow_slow_bash, controls=self.cfg.agent.read_controls)
         return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (
             saved_notes.prompt(opens=self._resolved_target() == "windows") if self._keeps_routes else "")
 
@@ -638,6 +650,46 @@ class SkyDiveRuntime:
             await asyncio.sleep(min(_FOCUS_S, self.cfg.agent.post_action_settle_ms / 1000.0))
         now = await self._glance() if seen else None
         return "the screen has changed" if now and _changed_share(seen, now) >= _CLICK_MIN_CHANGE else ""
+
+    @property
+    def _reads_controls(self) -> bool:
+        return self.cfg.agent.read_controls and not self.cfg.agent.dry_run and self._resolved_target() == "windows"
+
+    def _look_at_controls(self) -> None:
+        """Read what can be pressed, while the screenshot is taken."""
+        def read() -> list[uia.Control] | None:
+            window = self.own_window()
+            if not window or self._unread[window] > 1:  # not again in this task, or every step waits for it in vain
+                return None
+            found = uia.read(window, budget_s=READ_S)
+            if found is None:
+                self._unread[window] += 1
+                return None
+            return useful([c for c in found if self.is_own(c.window)], {w.handle: w.bounds for w in uia.visible_windows()})
+
+        if self._reads_controls:
+            self._reading = asyncio.create_task(asyncio.to_thread(read))
+
+    async def _controls_note(self) -> str:
+        """What the model has not been told yet of the controls in its window."""
+        if not self._reads_controls:
+            return ""
+        if self._reading is not None:
+            reading, self._reading, self._read = self._reading, None, None
+            with contextlib.suppress(Exception):  # then it clicks by coordinates
+                self._read, self._read_at = await reading, time.monotonic()
+        shown = self._latest_frame.bounds if self._latest_frame else None
+        return "" if self._read is None else self.controls.note(self._read, shown, self.memory.mentions)
+
+    async def _point_at(self, cmd: ActionCommand, control: uia.Control | str, frame: ScreenFrame | None) -> tuple[ActionCommand, str]:
+        """`cmd` with the place on `frame` of the control it names, or why it has none."""
+        if not isinstance(control, str):
+            control = await asyncio.to_thread(find, control, self.is_own)
+        point = control if isinstance(control, str) else in_picture(control, frame, self.cfg.agent.coord_space)
+        if isinstance(point, str):
+            return cmd, f"nothing was clicked: {point}"
+        button = {"button": cmd.args["button"]} if "button" in cmd.args else {}
+        return replace(cmd, args={"x": point[0], "y": point[1], **button}), ""
 
     def _look_at_monitor(self, cmd: ActionCommand) -> ActionResult:
         """The `monitor` command. Until the task ends or gives it again, all screenshots are of that monitor."""
@@ -1364,6 +1416,9 @@ class SkyDiveRuntime:
                 self._show_skills(goal)
 
             self.looks_at, self.looks_away = None, False
+            if not instant and not proactive_watch:
+                self._unread.clear()
+                self._look_at_controls()
             # Capture/prepare initial screenshot for this turn
             if instant:
                 initial_frame = None
@@ -1394,6 +1449,8 @@ class SkyDiveRuntime:
                     cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
                     if cand is not None and cand.bounds == self._latest_frame.bounds and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                         initial_frame = self._latest_frame
+                        if time.monotonic() - self._read_at < 3:  # nor the controls: do not wait for them again
+                            self._reading = None
                     else:
                         initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
                 else:
@@ -1488,14 +1545,18 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
+                if from_reflect and (post_think_frames or self._live_stream_frames):  # the screen has changed meanwhile
+                    self._look_at_controls()
+                # Not for every change on the screen while it only watches
+                listed = "" if step == 1 and (instant or proactive_watch) else await self._controls_note()
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
-                        return ""
+                        return listed
                     monitor = self._monitor_note(fr, whole=step == 1)
                     if self.cfg.agent.coord_space == "pixel":
-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{monitor}"
-                    return f"Coordinates: normalized 0..1000.\n{monitor}"
+                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{monitor}{listed}"
+                    return f"Coordinates: normalized 0..1000.\n{monitor}{listed}"
 
                 if step == 1 and instant:
                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
@@ -1723,7 +1784,12 @@ class SkyDiveRuntime:
                             step_results.append(ActionResult(
                                 command=cmd, ok=False, error="not started: one job per request of the user"))
                             continue
-                        if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
+                        frame, control = self._latest_frame, None
+                        if names_control(cmd) and not isinstance(control := self.controls.pick(cmd.args), str):
+                            button = f" {cmd.args['button']}" if "button" in cmd.args else ""
+                            cmd = replace(cmd, raw=f"{cmd.verb} {self.controls.called(control)}{button}")
+                        if early_partial and (cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS
+                                              or control and _DESTRUCTIVE_PARTIAL_RE.search(cmd.raw)):
                             res = ActionResult(
                                 command=cmd,
                                 ok=True,
@@ -1735,6 +1801,11 @@ class SkyDiveRuntime:
                             continue
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
+                        if control is not None:
+                            cmd, why = await self._point_at(cmd, control, frame)
+                            if why:
+                                step_results.append(ActionResult(command=cmd, ok=False, error=why))
+                                continue
                         self._early_on_screen = self._early_on_screen or early_partial
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
@@ -1795,7 +1866,7 @@ class SkyDiveRuntime:
                         elif early_partial and cmd.verb in ("open_app", "open_url"):
                             res = await self._open_early(cmd)
                         else:
-                            res = await self.executor.execute(cmd, self._latest_frame)
+                            res = await self.executor.execute(cmd, frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1967,6 +2038,8 @@ class SkyDiveRuntime:
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
                 other_monitor = bool(step_results) and step_results[-1].command.verb == "monitor"
+                if (had_gui_action or other_monitor) and not playing:
+                    self._look_at_controls()
                 if other_monitor and not had_gui_action:
                     post_frame, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=time.time())
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):

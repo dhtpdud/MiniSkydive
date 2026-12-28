@@ -633,10 +633,14 @@ class UsersRoom(Room):
         covered.save(out, "JPEG", quality=65)
         return replace(frame, jpeg_bytes=out.getvalue())
 
+    def window(self, agent: str) -> Any | None:
+        """The one that this lead has in front."""
+        return next((x for x in self.desk.windows()
+                     if self._owner.get(x.handle) == agent and not (x.minimized or x.popup or x.parent)), None)
+
     def front(self, agent: str) -> tuple[int, int, int, int] | None:
         """The monitor with the window that this lead has in front."""
-        rect = next((x.rect for x in self.desk.windows()
-                     if self._owner.get(x.handle) == agent and not (x.minimized or x.popup or x.parent)), None)
+        rect = (mine := self.window(agent)) and mine.rect
         return rect and win.windows_monitor_at((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2).bounds
 
     # What the task manager does with the windows

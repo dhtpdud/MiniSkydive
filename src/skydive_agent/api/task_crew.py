@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..actions import uia
 from ..actions.executor import make_platform_executor
 from ..agent.manager import TaskManager, choose_manager
 from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
 
 _KEPT_LEADS = 5  # that are done, in case the user comes back to their task
-_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_LIVE_SETTINGS = ("virtual_cursor", "read_controls", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
 _ADDED = "\nThe user has added this since:\n"
 _MEANWHILE = (
     "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
@@ -154,6 +155,16 @@ class TaskCrew:
         """The monitor with the window that this lead works in."""
         return windows_front_bounds() if lead is self.default and not self.shares() else self.room.front(lead.name)
 
+    def window_of(self, lead: Lead) -> int | None:
+        """The window that this lead works in."""
+        if lead is self.default and not self.shares():
+            return uia.front_window()
+        return (mine := self.room.window(lead.name)) and mine.handle
+
+    def owns(self, lead: Lead, window: int) -> bool:
+        """Whether this lead may press what is in it."""
+        return lead is self.default and not self.shares() or not self.room._foreign(lead.name, window)
+
     def view_of(self, lead: Lead) -> tuple[int, int, int, int] | None:
         """The monitor that this lead sees: the one with its own window, wherever that is moved, unless it asked for another."""
         rt = lead.runtime
@@ -248,6 +259,7 @@ class TaskCrew:
         rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
+        rt.own_window, rt.is_own = functools.partial(self.window_of, lead), functools.partial(self.owns, lead)
         rt.app_control = owner.app_control
         rt.sync_target_prompt()
         rt.on_event(functools.partial(self._on_event, lead))

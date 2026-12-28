@@ -160,6 +160,7 @@ class _Helper(SkyDiveRuntime):
     def __init__(self, owner: SkyDiveRuntime, team: AgentTeam, name: str, mode: ModeProfile | None) -> None:
         cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
+        cfg.agent.read_controls = False  # those are the windows of the user's screen
         cfg.agent.max_steps_per_task = _MAX_STEPS
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
         self._team = team
