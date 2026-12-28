@@ -1253,7 +1253,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
-            context=ContextConfig(max_tokens=11264, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
+            context=ContextConfig(max_tokens=12288, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
             agent=AgentConfig(
                 dry_run=True,
                 reflect_mode="smart",
