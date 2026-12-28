@@ -119,7 +119,9 @@ class SettingsForm(
     }
 
     private fun edit(profile: LlmProfile) {
-        draft = draft.copy(profiles = draft.profiles.map { if (it.id == profile.id) profile else it })
+        // As shown: else "none" would turn into the least once such a model is chosen.
+        val shown = if (profile.effort in draft.config(profile).efforts) profile else profile.copy(effort = "low")
+        draft = draft.copy(profiles = draft.profiles.map { if (it.id == profile.id) shown else it })
     }
 
     private fun edit(agent: AgentProfile) {
@@ -178,10 +180,12 @@ class SettingsForm(
         showers += { getKey.visibility = if (keyPage() == null) View.GONE else View.VISIBLE }
         addView(rowOf(models, test, getKey))
         addView(status)
-        val efforts = listOf(
-            R.string.effort_none, R.string.effort_low, R.string.effort_medium, R.string.effort_high, R.string.effort_xhigh, R.string.effort_max,
-        ).map(ui::getString)
-        addView(choice(R.string.lbl_effort, { efforts }, { EFFORTS.indexOf(edited.effort) }) { edit(edited.copy(effort = EFFORTS[it])) })
+        val effortNames = listOf(R.string.effort_none, R.string.effort_low, R.string.effort_medium, R.string.effort_high, R.string.effort_xhigh, R.string.effort_max)
+        fun ai() = draft.config(edited)
+        fun effortName(effort: String) = ui.getString(if (effort == "none" && ai().canThinkLeast) R.string.effort_least else effortNames[EFFORTS.indexOf(effort)])
+        addView(choice(R.string.lbl_effort, { ai().efforts.map(::effortName) }, { ai().run { efforts.indexOf(effort) }.coerceAtLeast(0) }) {
+            edit(edited.copy(effort = ai().efforts[it]))
+        })
         addView(switch(R.string.lbl_web_search, { edited.webSearch }) { edit(edited.copy(webSearch = it)) }.also {
             showers += { it.visibility = if (draft.config(edited).run { isClaude && !isClaudeCode }) View.VISIBLE else View.GONE }
         })

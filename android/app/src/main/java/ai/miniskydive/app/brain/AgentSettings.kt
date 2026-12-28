@@ -59,11 +59,18 @@ data class LlmConfig(
     val effort: String = "low",
     val webSearch: Boolean = false,
     val instructions: String = "",
+    val thinksLeast: Boolean = false, // asked in words to hardly think
 ) {
     val isClaudeCode get() = isClaudeCode(url)
     val isClaude get() = isClaudeCode || urlOrigin(url) == "https://api.anthropic.com:443"
     val isGemini get() = "generativelanguage.googleapis.com" in url.lowercase()
     val searchesWeb get() = webSearch && isClaude && !isClaudeCode
+
+    /** No Claude can turn thinking off, but it can be asked to hardly think. Only Sonnet 5.6 was tried. */
+    val canThinkLeast get() = isClaude && "sonnet-5-6" in model.lowercase()
+
+    /** Those that the effort can be set to. Claude and Gemini cannot turn thinking off. */
+    val efforts get() = if ((isClaude || isGemini) && !canThinkLeast) EFFORTS.drop(1) else EFFORTS
 }
 
 /** Which AIs work, how they do it together, and by which instructions. In the settings file, as in the desktop app, it is a "mode". */
@@ -152,7 +159,7 @@ data class AgentSettings(
     }
 
     fun config(profile: LlmProfile, key: String = keyOf(profile)) =
-        profile.run { LlmConfig(url, model, key, dialect, effort, webSearch, instructions) }
+        profile.run { LlmConfig(url, model, key, dialect, effort, webSearch, instructions) }.let { it.copy(thinksLeast = it.effort == "none" && it.canThinkLeast) }
 
     /** The lists show only names, so two profiles must not share one. */
     fun freeName(wanted: String, exceptId: String = "") = free(wanted, profiles.filter { it.id != exceptId }.map { it.name })

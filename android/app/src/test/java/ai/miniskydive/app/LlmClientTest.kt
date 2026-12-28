@@ -4,6 +4,10 @@ import ai.miniskydive.app.brain.CLAUDE_CODE
 import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.OpenAICompatibleClient
+import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.EFFORTS
+import ai.miniskydive.app.brain.LlmProfile
+import ai.miniskydive.app.brain.SavedNotes
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -231,6 +235,19 @@ class LlmClientTest {
         client.streamAction(llm.copy(model = "old"), messages, {}) {}
         assertEquals(listOf(true, false), requests.drop(2).map { it.second.has("thinking") })
         assertEquals("it keeps its effort", "high", requests.last().second.getJSONObject("output_config").getString("effort"))
+    }
+
+    @Test
+    fun theLeastEffortAsksClaudeInWordsToHardlyThink() {
+        val s = AgentSettings(listOf("claude-sonnet-5-6", "claude-opus-5-6").map { LlmProfile(it, it, "https://api.anthropic.com/v1", it, effort = "none") })
+        val (sonnet, opus) = s.profiles.map { s.config(it) }
+        assertEquals(EFFORTS, sonnet.efforts)
+        assertEquals("it cannot be turned off", "low", opus.efforts.first())
+        val talk = JSONArray().put(JSONObject().put("role", "system").put("content", "RULES" + SavedNotes.HEADER + "- M1")).put(messages.get(0))
+        fun system(llm: LlmConfig) = OpenAICompatibleClient.actionPayload(llm, talk).getJSONArray("messages").getJSONObject(0).getString("content")
+        assertTrue(system(sonnet), Regex("RULES\\s+## Thinking\\s+Hardly think.*\\s+## Saved notes[\\s\\S]*- M1").matches(system(sonnet)))
+        assertFalse("Hardly think" in system(opus))
+        assertFalse("only the profile itself can ask for it", "Hardly think" in system(s.config(s.profiles[0].copy(effort = "low")).copy(effort = "none")))
     }
 
     @Test

@@ -80,6 +80,7 @@
     <string name="claude_code_closed">Termux의 Claude Code에 연결할 수 없습니다. Termux를 한 번 연 뒤 다시 시도해 주세요</string>
     <string name="lbl_effort">추론 강도</string>
     <string name="effort_none">끔</string>
+    <string name="effort_least">최소</string>
     <string name="effort_low">낮음</string>
     <string name="effort_medium">중간</string>
     <string name="effort_high">높음</string>

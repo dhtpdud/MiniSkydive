@@ -365,9 +365,10 @@ async def _bridge_running():
     await transport.aclose()
 
 
-async def _bridge_request(server, ask, *, key="secret", stream=True, timeout=20.0):
+async def _bridge_request(server, ask, *, key="secret", stream=True, timeout=20.0, system=""):
     """What the phone's app sends, and what it gets back."""
-    body = {"model": "sonnet", "stream": stream, "messages": [{"role": "user", "content": [{"type": "text", "text": ask}]}]}
+    body = {"model": "sonnet", "stream": stream, "messages": [{"role": "user", "content": [{"type": "text", "text": ask}]}],
+            "system": [{"type": "text", "text": system}]}
     host, port = server.sockets[0].getsockname()
     async with httpx.AsyncClient(timeout=timeout) as app:
         return await app.post(f"http://{host}:{port}/v1/messages", json=body, headers={"x-api-key": key})
@@ -391,6 +392,18 @@ def test_the_bridge_in_termux_answers_only_the_app(started):
             assert signed_out.status_code == 500 and "claude auth login" in signed_out.text
 
     asyncio.run(scenario())
+
+
+def test_several_helpers_can_ask_the_bridge_at_once(started):
+    async def run():
+        async with _bridge_running() as server:
+            asks = [_bridge_request(server, "report", stream=False, system=f"helper {i % 3}") for i in range(5)]
+            replies = [json.loads(r.json()["content"][0]["text"]) for r in await asyncio.gather(*asks)]
+            assert [r["system"] for r in replies] == [f"helper {i % 3}" for i in range(5)]  # nobody gets the answer of another
+            await asyncio.sleep(0.5)
+            assert sum(p.returncode is None for p in started) <= claude_code._SPARES + 1  # a phone has little memory for those that wait
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("ask", ["retry", "error", "stop"])

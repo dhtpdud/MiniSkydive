@@ -221,7 +221,7 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         file.replaceWith(stored.toByteArray())
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_CHARS = 500
         const val MAX_SKILL_CHARS = 2000
         const val MAX_NAME_CHARS = 80

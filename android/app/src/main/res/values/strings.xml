@@ -81,6 +81,7 @@
     <string name="claude_code_closed">Cannot reach Claude Code in Termux. Open Termux once and try again</string>
     <string name="lbl_effort">Effort</string>
     <string name="effort_none">Off</string>
+    <string name="effort_least">Min</string>
     <string name="effort_low">Low</string>
     <string name="effort_medium">Medium</string>
     <string name="effort_high">High</string>
