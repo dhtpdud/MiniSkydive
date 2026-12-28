@@ -120,6 +120,8 @@ def test_a_tool_call_names_a_control_too():
     assert _tool_call("click", control='#12 button "Save"', button="right") == [{"control": "12", "button": "right"}]
     assert _tool_call("right_click", name="Save") == _tool_call("right_click", text="Save") == [{"name": "Save"}]
     assert _tool_call("click", name="12") == [{"name": "12"}]  # a day in a calendar
+    assert _tool_call("click", description="the save button", control="#12") == [{"control": "12"}]
+    assert _tool_call("click", coordinate="500 300") == [{}]  # it fails, and nothing is typed after it
     assert _tool_call("click", name='Say "hi"') == [{"name": "Say 'hi'"}]  # as it is listed
 
 

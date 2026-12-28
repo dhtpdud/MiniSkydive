@@ -418,8 +418,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
     if first_verb == "schedule" and len(parts) == 2:  # `schedule "WHEN" "WHAT"`
-        m = re.fullmatch(r"""(["'])(.*?)\1\s+(.+)""", _strip_inline_comment(parts[1]))
-        return ActionCommand(verb="schedule", args={"when": m[2], "text": _unquote(m[3])} if m else {}, raw=line)
+        m = re.fullmatch(r"""(["'])(.*?)\1\s+(.+)""", parts[1])
+        # A remark comes only behind the closing quote: "Slack #general" belongs to WHAT
+        what = re.sub(r"""^((["']).*\2)\s+#(?:(?!\2).)*$""", r"\1", m[3]) if m else ""
+        return ActionCommand(verb="schedule", args={"when": m[2], "text": _unquote(what)} if m else {}, raw=line)
     if first_verb == "unschedule" and len(parts) == 2:
         return ActionCommand(verb="unschedule", args={"id": _unquote(_strip_inline_comment(parts[1]) or parts[1]).upper()}, raw=line)
     if first_verb == "find_old" and len(parts) == 2:
@@ -584,8 +586,8 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
         return f"{v} {params['x']} {params['y']}"
     if v in ("click", "double_click", "right_click") and (named := {k: p for k, p in params.items() if k not in ("x", "y", "button")}):
-        key, what = next(iter(named.items()))
-        what = " ".join(what.split()).replace('"', "'")
+        key = next((k for k in ("control", "id", "number", "name", "text") if k in named), next(iter(named)))
+        what = " ".join(named[key].split()).replace('"', "'")
         numbered = re.fullmatch(r"#\d+", what) or key not in ("name", "text") and re.match(r"#?\d", what)
         return f"{v} " + (f"#{what.lstrip('#')}" if numbered else f'"{what}"') + f" {params.get('button', '')}"
     if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):

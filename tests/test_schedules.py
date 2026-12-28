@@ -66,6 +66,10 @@ def _next():
     ("unschedule T3", {"id": "T3"}),
     ('unschedule "t3"', {"id": "T3"}),
     ('schedule "daily 09:00" "읽어 줘 #1"  # every day', {"when": "daily 09:00", "text": "읽어 줘 #1"}),
+    ('schedule "daily 09:00" "What\'s new"  # it\'s for later', {"when": "daily 09:00", "text": "What's new"}),
+    ('schedule "daily 09:00" Slack #general 새 글 읽어 줘', {"when": "daily 09:00", "text": "Slack #general 새 글 읽어 줘"}),  # never cut short
+    ('schedule "in 10m" "\\"회의\\" #3 알려 줘"', {"when": "in 10m", "text": '"회의" #3 알려 줘'}),
+    ("schedule 'in 10m' 'don't forget #3 today'", {"when": "in 10m", "text": "don't forget #3 today"}),
     ("unschedule T3  # the old one", {"id": "T3"}),
     ("unschedule #3", {"id": "#3"}),
 ])
