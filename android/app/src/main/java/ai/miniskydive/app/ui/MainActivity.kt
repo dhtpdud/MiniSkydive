@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -246,19 +247,30 @@ class MainActivity : AppCompatActivity() {
         tv.background = cardDrawable(if (granted) "#1A10B981" else "#1AF59E0B", if (granted) "#10B981" else "#F59E0B", 12f)
     }
 
-    internal fun sectionCard(header: String): LinearLayout =
+    internal fun sectionCard(header: String, info: String = ""): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(15), dp(14), dp(15), dp(14))
             background = cardDrawable("#131B2E", "#26324D", 16f)
-            addView(TextView(context).apply {
+            val title = TextView(context).apply {
                 text = header
                 setTextColor(Color.parseColor("#38BDF8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 paint.isFakeBoldText = true
                 setPadding(0, 0, 0, dp(10))
-            })
+            }
+            addView(if (info.isEmpty()) title else withInfo(title, info))
         }
+
+    /** Puts an (i) beside the name of a setting, which explains it when tapped. */
+    internal fun withInfo(name: TextView, info: String): TextView = name.apply {
+        val title = text.toString()
+        text = getString(R.string.name_with_info, title)
+        contentDescription = getString(R.string.info_about, title)
+        gravity = Gravity.CENTER_VERTICAL
+        minHeight = dp(36)
+        setOnClickListener { AlertDialog.Builder(context).setTitle(title).setMessage(info).setPositiveButton(android.R.string.ok, null).show() }
+    }
 
     private fun permissionRow(
         title: String,
@@ -302,12 +314,12 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    internal fun labeledInputRow(label: String, field: EditText): View {
+    internal fun labeledInputRow(label: String, field: EditText, info: String = ""): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(8))
         }
-        wrap.addView(fieldLabel(label))
+        wrap.addView(if (info.isEmpty()) fieldLabel(label) else withInfo(fieldLabel(label), info))
         wrap.addView(field, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         return wrap
     }

@@ -155,6 +155,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             val w = scaled.width
             val h = scaled.height
+            val look = brightness(scaled)
             scaled.recycle()
             ScreenSnapshot(
                 jpegBytes = out.toByteArray(),
@@ -163,8 +164,18 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 physWidth = physW,
                 physHeight = physH,
                 seq = frameSeq.incrementAndGet(),
+                look = look,
             )
         }
+    }
+
+    /** Of a much smaller copy, which is enough to notice changes. */
+    private fun brightness(picture: Bitmap): ByteArray {
+        val small = Bitmap.createScaledBitmap(picture, (picture.width / 8).coerceAtLeast(1), (picture.height / 8).coerceAtLeast(1), true)
+        val pixels = IntArray(small.width * small.height)
+        small.getPixels(pixels, 0, small.width, 0, 0, small.width, small.height)
+        if (small !== picture) small.recycle()
+        return ByteArray(pixels.size) { i -> ((Color.red(pixels[i]) * 77 + Color.green(pixels[i]) * 150 + Color.blue(pixels[i]) * 29) shr 8).toByte() }
     }
 
     suspend fun performCommand(
@@ -234,7 +245,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "press" -> (if (isTelevision()) cmd.keys else cmd.keys.takeLast(1)).all { key ->
                 executeKeyAction(key).also { if (cmd.keys.size > 1) delay(KEY_GAP_MS) }
             }
-            "open_app" -> launchAppByName(cmd.text)
+            "open_app" -> when {
+                cmd.target.isEmpty() -> launchAppByName(cmd.text)
+                "://" in cmd.target -> openWebUrl(cmd.target)
+                else -> launchPackage(cmd.target)
+            }
             "open_url" -> openWebUrl(cmd.text)
             else -> false
         }
@@ -365,25 +380,52 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             ?: Intent(Settings.ACTION_SETTINGS).setPackage(pkg).takeIf { it.resolveActivity(packageManager) != null }
     }
 
+    private fun launchPackage(pkg: String): Boolean {
+        startActivity((launchIntent(pkg) ?: return false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return true
+    }
+
+    /** See [ai.miniskydive.app.brain.ExecutorBridge.findApp]. Never this app itself. */
+    suspend fun findApp(name: String): String {
+        if (name.isEmpty()) {
+            val front = rootInActiveWindow?.packageName?.toString().orEmpty()
+            val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)?.activityInfo?.packageName
+            require(front.isNotEmpty() && front != packageName && front != home && launchIntent(front) != null) {
+                "there is no app on the screen that could be opened again: open it first, or give its name"
+            }
+            return front
+        }
+        return withContext(Dispatchers.Default) { // reading all the labels takes a while
+            val wanted = plain(name)
+            val known = APP_PACKAGES[wanted].orEmpty() + if ('.' in name) listOf(name) else emptyList()
+            known.firstOrNull { it != packageName && launchIntent(it) != null } ?: run {
+                val entries = listOf(Intent.CATEGORY_LAUNCHER, Intent.CATEGORY_LEANBACK_LAUNCHER).flatMap {
+                    packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(it), 0)
+                }
+                val apps = entries.map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }.distinct().filter { it.first != packageName }
+                val called = apps.filter { plain(it.second) == wanted }.map { it.first }.distinct()
+                val similar = apps.map { it.second }.filter { wanted in plain(it) }.distinct().sortedBy { it.length }.take(6)
+                require(called.size == 1) {
+                    if (called.size > 1) "several apps are called \"$name\": open the right one, then use `here`"
+                    else "no app is called exactly \"$name\"" + (if (similar.isEmpty()) "" else ", but there is ${similar.joinToString(", ")}") +
+                        ". Once it is open, use `here`; a site needs its https:// address"
+                }
+                called.single()
+            }
+        }
+    }
+
     private fun launchAppByName(rawName: String): Boolean {
         val query = rawName.trim().trim('"', '\'')
         if (query.isEmpty()) return false
         val pm = packageManager
 
         val candidates = mutableListOf<String>()
-        APP_PACKAGES[query.lowercase()]?.let { candidates.addAll(it) }
+        APP_PACKAGES[plain(query)]?.let { candidates.addAll(it) }
         if (query.contains('.') && !query.contains(' ')) {
             candidates.add(query)
         }
-
-        for (pkg in candidates) {
-            val intent = launchIntent(pkg)
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-                return true
-            }
-        }
+        if (candidates.any(::launchPackage)) return true
 
         // Dynamic search across installed launcher apps (exact label match first, then >=2-char substring)
         val low = query.lowercase()
@@ -398,15 +440,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         } else {
             null
         }
-        if (matched != null) {
-            val intent = launchIntent(matched.packageName)
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-                return true
-            }
-        }
-        return false
+        return matched != null && launchPackage(matched.packageName)
     }
 
     private fun openWebUrl(rawUrl: String): Boolean {
@@ -446,6 +480,12 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         private const val HIDDEN_AFTER_FRAMES = 3 // the app draws, then the screen follows
         private const val KEY_GAP_MS = 180L // for the focus to arrive
 
+        private val CALCULATORS = listOf("com.sec.android.app.popupcalculator", "com.google.android.calculator", "com.android.calculator2")
+        private val CALENDARS = listOf("com.samsung.android.calendar", "com.google.android.calendar", "com.android.calendar")
+
+        /** Names are compared without spaces and capitals. */
+        private fun plain(name: String) = name.lowercase().filterNot { it.isWhitespace() }
+
         private val APP_PACKAGES: Map<String, List<String>> = mapOf(
             "微信" to listOf("com.tencent.mm"),
             "wechat" to listOf("com.tencent.mm"),
@@ -479,6 +519,26 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "滴滴" to listOf("com.sdu.didi.psnger"),
             "유튜브" to listOf("com.google.android.youtube", "com.google.android.youtube.tv"),
             "넷플릭스" to listOf("com.netflix.mediaclient", "com.netflix.ninja"),
+            "카톡" to listOf("com.kakao.talk"),
+            "카카오톡" to listOf("com.kakao.talk"),
+            "크롬" to listOf("com.android.chrome"),
+            "구글크롬" to listOf("com.android.chrome"),
+            "브라우저" to listOf("com.sec.android.app.sbrowser", "com.android.chrome"),
+            "지메일" to listOf("com.google.android.gm"),
+            "인스타" to listOf("com.instagram.android"),
+            "인스타그램" to listOf("com.instagram.android"),
+            "페이스북" to listOf("com.facebook.katana"),
+            "플레이스토어" to listOf("com.android.vending"),
+            "구글지도" to listOf("com.google.android.apps.maps"),
+            "계산기" to CALCULATORS,
+            "계상기" to CALCULATORS, // so the speech recognition writes it
+            "calculator" to CALCULATORS,
+            "计算器" to CALCULATORS,
+            "캘린더" to CALENDARS,
+            "달력" to CALENDARS,
+            "calendar" to CALENDARS,
+            "日历" to CALENDARS,
+            "설정" to listOf("com.android.settings", "com.android.tv.settings"),
             "浏览器" to listOf("com.android.chrome", "com.huawei.browser", "com.android.browser"),
             "chrome" to listOf("com.android.chrome"),
             "设置" to listOf("com.android.settings", "com.android.tv.settings"),

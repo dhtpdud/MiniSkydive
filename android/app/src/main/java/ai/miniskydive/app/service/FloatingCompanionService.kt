@@ -72,6 +72,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private var promptInput: EditText? = null
     private var hideBubbleRunnable: Runnable? = null
 
+    /** Actions follow at once, so a thought keeps its place long enough to be read. */
+    private var progressStaysUntil = 0L
+
     /** What the capsule shows only while it is unfolded. */
     private val foldedAway = mutableListOf<View>()
     private var unfolded = false
@@ -133,7 +136,10 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                         else -> return@post // not said to the assistant, so it is not shown either
                     }
                     // A command that is carried out here at once has already shown its own answer.
-                    if (brain.isRunning()) showFloatingBubble(getString(R.string.bubble_voice, heard), autoHideMs = 4500L)
+                    if (brain.isRunning()) { // apart from the bubble, where an answer may still be read
+                        progressStaysUntil = SystemClock.uptimeMillis() + 2500L
+                        inkView?.showProgress("🎙 $heard")
+                    }
                 }
             },
             onNotice = { text, ms ->
@@ -316,15 +322,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             PixelFormat.TRANSLUCENT
         )
         windowManager.addView(ink, inkLp)
-        ink.barBox = {
-            capsule?.takeIf { it.isShown }?.let { bar ->
-                val at = IntArray(2).also(bar::getLocationOnScreen)
-                val origin = IntArray(2).also(ink::getLocationOnScreen)
-                val left = (at[0] - origin[0]).toFloat()
-                val top = (at[1] - origin[1]).toFloat()
-                Box(left, top, left + bar.width, top + bar.height)
-            }
+        fun boxOf(view: View?) = view?.takeIf { it.isShown }?.let {
+            val at = IntArray(2).also(it::getLocationOnScreen)
+            val origin = IntArray(2).also(ink::getLocationOnScreen)
+            val left = (at[0] - origin[0]).toFloat()
+            val top = (at[1] - origin[1]).toFloat()
+            Box(left, top, left + it.width, top + it.height)
         }
+        ink.barBox = { boxOf(capsule) }
+        ink.panelBox = { boxOf(rootContainer) }
         inkView = ink
 
         val container = object : LinearLayout(this) {
@@ -470,6 +476,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             enableCapsuleDrag(badge, container, lp) // folded, there is little else to hold
         }
         container.addView(capsule)
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> ink.invalidate() } // what is drawn beside it moves along
         if (isTv) container.addFocusRings()
         windowManager.addView(container, lp)
         rootContainer = container
@@ -632,6 +639,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     private fun showFloatingBubble(message: String, autoHideMs: Long = 8000L) {
         val card = bubbleCard ?: return
+        inkView?.showProgress("")
         hideBubbleRunnable?.let { mainHandler.removeCallbacks(it) }
         card.text = message
         card.visibility = View.VISIBLE
@@ -700,6 +708,25 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
         }
+    }
+
+    override fun onProgress(text: String) {
+        mainHandler.post {
+            val now = SystemClock.uptimeMillis()
+            val thought = text.startsWith("💭")
+            if (bubbleCard?.visibility == View.VISIBLE || (!thought && now < progressStaysUntil)) return@post
+            if (thought) progressStaysUntil = now + 4000L
+            inkView?.showProgress(text)
+        }
+    }
+
+    override suspend fun findApp(name: String): String =
+        (MiniSkydiveAccessibilityService.activeInstance ?: throw IllegalArgumentException("the accessibility service is off")).findApp(name)
+
+    override fun appLabel(packageName: String): String = try {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString()
+    } catch (_: PackageManager.NameNotFoundException) { // removed since
+        packageName
     }
 
     override fun onStateChanged(state: BrainState) {

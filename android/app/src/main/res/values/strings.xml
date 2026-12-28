@@ -29,7 +29,6 @@
     <string name="toast_stopped">已停止运行并退出悬浮窗</string>
     <string name="status_on">已开启</string>
     <string name="status_off">未开启</string>
-    <string name="bubble_voice">语音: %1$s</string>
     <string name="notification_channel">MiniSkydive 实时语音助手</string>
     <string name="notification_text">悬浮胶囊运行中 · 点击可随时停止或退出</string>
     <string name="notification_waiting">10 分钟内点亮并解锁屏幕，将继续当前任务</string>
@@ -149,4 +148,14 @@
     <string name="keys_not_saved">无法在此设备上加密 API 密钥，因此未保存密钥。</string>
     <string name="state_standby">● 说“%1$s”唤醒</string>
     <string name="choice_value" translatable="false">%1$s ▾</string>
+    <string name="sw_thoughts">用字幕显示 AI 的思考和操作过程</string>
+    <string name="info_about">关于“%1$s”</string>
+    <string name="step_click">点击</string>
+    <string name="step_double_click">双击</string>
+    <string name="step_right_click">长按</string>
+    <string name="step_drag">滑动</string>
+    <string name="step_scroll">滚动</string>
+    <string name="step_type">输入文字</string>
+    <string name="step_press">按键</string>
+    <string name="name_with_info">%1$s  ⓘ</string>
 </resources>

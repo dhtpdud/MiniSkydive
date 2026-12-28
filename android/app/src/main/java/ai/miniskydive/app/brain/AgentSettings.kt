@@ -76,6 +76,7 @@ data class AgentSettings(
     val keepRequests: Boolean = false,
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,
+    val showThoughts: Boolean = true,
 ) {
     val actingProfile get() = profiles.firstOrNull { it.id == actingId } ?: profiles.first()
     val planningProfile get() = profiles.firstOrNull { it.id == planningId } ?: actingProfile
@@ -172,6 +173,7 @@ object SettingsFile {
             .put("keep_requests", s.keepRequests)
             .put("route_min_actions", s.routeMinActions)
             .put("route_max_mb", s.routeMaxMb)
+            .put("show_thoughts", s.showThoughts)
         if (withKeys) settings.put("asr_api_key", s.asrKey())
         val profiles = JSONArray()
         for (p in s.profiles) {
@@ -199,7 +201,7 @@ object SettingsFile {
         val f = requireNotNull(data.optJSONObject("settings")) { "no settings" }
         val list = requireNotNull(data.optJSONArray("profiles")) { "no profiles" }
         for ((key, pattern) in FORM) if (f.has(key)) check(f, key, pattern)
-        require(!f.has("keep_requests") || f.get("keep_requests") is Boolean) { "bad keep_requests" }
+        for (key in listOf("keep_requests", "show_thoughts")) require(!f.has(key) || f.get(key) is Boolean) { "bad $key" }
         for (key in listOf("route_min_actions", "route_max_mb")) require(!f.has(key) || f.get(key) is Int) { "bad $key" }
 
         val all = (0 until list.length()).map { requireNotNull(list.optJSONObject(it)) { "bad profile" } }
@@ -228,6 +230,7 @@ object SettingsFile {
             keepRequests = f.optBoolean("keep_requests", current.keepRequests),
             routeMinActions = f.optInt("route_min_actions", current.routeMinActions).coerceAtLeast(1),
             routeMaxMb = f.optInt("route_max_mb", current.routeMaxMb).coerceIn(1, 100),
+            showThoughts = f.optBoolean("show_thoughts", current.showThoughts),
         )
         for (p in usable) {
             val url = p.getString("url")

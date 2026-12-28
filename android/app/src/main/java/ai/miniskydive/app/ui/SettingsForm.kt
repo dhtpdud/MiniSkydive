@@ -165,8 +165,10 @@ class SettingsForm(
             { if (draft.planningProfile == draft.actingProfile) 0 else draft.profiles.indexOf(draft.planningProfile) + 1 },
         ) { draft = draft.copy(planningId = if (it == 0) "" else draft.profiles[it - 1].id) })
         val modes = listOf(R.string.agent_mode_normal, R.string.agent_mode_deep).map(ui::getString)
-        addView(choice(R.string.lbl_agent_mode, { modes }, { if (draft.deepMode) 1 else 0 }) { draft = draft.copy(deepMode = it == 1) })
-        addView(note { ui.getString(if (draft.deepMode) R.string.desc_agent_mode_deep else R.string.desc_agent_mode_normal) })
+        val explained = listOf(R.string.desc_agent_mode_normal, R.string.desc_agent_mode_deep).map(ui::getString)
+        val about = modes.zip(explained).joinToString("\n\n") { (mode, text) -> "$mode: $text" }
+        addView(choice(R.string.lbl_agent_mode, { modes }, { if (draft.deepMode) 1 else 0 }, info = about) { draft = draft.copy(deepMode = it == 1) })
+        addView(switch(R.string.sw_thoughts, { draft.showThoughts }) { draft = draft.copy(showThoughts = it) })
         addView(text(R.string.lbl_common_instructions, { ui.getString(R.string.ph_common_instructions) }, { draft.commonInstructions }, lines = 4) {
             draft = draft.copy(commonInstructions = it.trim())
         })
@@ -188,20 +190,18 @@ class SettingsForm(
         })
 
         addView(switch(R.string.lbl_wake, { draft.wakeEnabled }) { draft = draft.copy(wakeEnabled = it) })
-        addView(note { ui.getString(if (draft.wakeEnabled) R.string.desc_wake_on else R.string.desc_wake_off) })
+        addView(note { if (draft.wakeEnabled) "" else ui.getString(R.string.desc_wake_off) })
         addView(group({ draft.wakeEnabled }) {
-            addView(text(R.string.lbl_wake_words, { "" }, { draft.wakeWords.joinToString(", ") }, lines = 2) {
+            addView(text(R.string.lbl_wake_words, { "" }, { draft.wakeWords.joinToString(", ") }, lines = 2, info = ui.getString(R.string.desc_wake_on)) {
                 draft = draft.copy(wakeWords = AgentSettings.parseWakeWords(it))
             })
             addView(number(R.string.lbl_wake_idle, R.string.opt_seconds, listOf(10, 30, 60, 180), { draft.idleTimeoutS.toInt() }) {
                 draft = draft.copy(idleTimeoutS = it.toDouble())
             })
-            addView(switch(R.string.lbl_wake_standby, { draft.autoStandby }) { draft = draft.copy(autoStandby = it) })
-            addView(note { ui.getString(R.string.desc_wake_standby) })
+            addView(switch(R.string.lbl_wake_standby, { draft.autoStandby }, R.string.desc_wake_standby) { draft = draft.copy(autoStandby = it) })
         })
 
-        addView(ui.fieldLabel(ui.getString(R.string.lbl_my_voice)))
-        addView(note { ui.getString(R.string.desc_my_voice) })
+        addView(name(R.string.lbl_my_voice, ui.getString(R.string.desc_my_voice)))
         val enroll = ui.actionChip(ui.getString(R.string.btn_enroll)) { onEnroll() }
         val forget = ui.actionChip(ui.getString(R.string.btn_delete)) {
             speaker.delete()
@@ -216,16 +216,13 @@ class SettingsForm(
         addView(rowOf(enroll, forget))
     }
 
-    private fun memoryCard() = ui.sectionCard(ui.getString(R.string.section_memory)).apply {
-        addView(note { ui.getString(R.string.desc_routes) })
+    private fun memoryCard() = ui.sectionCard(ui.getString(R.string.section_memory), ui.getString(R.string.desc_routes)).apply {
         addView(number(R.string.lbl_route_min_actions, R.string.opt_times, listOf(1, 2, 3, 5), { draft.routeMinActions }) { draft = draft.copy(routeMinActions = it) })
         addView(number(R.string.lbl_route_max_mb, R.string.opt_mb, listOf(1, 5, 10, 20), { draft.routeMaxMb }) { draft = draft.copy(routeMaxMb = it) })
-        addView(switch(R.string.sw_keep_requests, { draft.keepRequests }) { draft = draft.copy(keepRequests = it) })
-        addView(note { ui.getString(R.string.desc_keep_requests) })
+        addView(switch(R.string.sw_keep_requests, { draft.keepRequests }, R.string.desc_keep_requests) { draft = draft.copy(keepRequests = it) })
     }
 
-    private fun fileCard() = ui.sectionCard(ui.getString(R.string.section_file)).apply {
-        addView(note { ui.getString(R.string.desc_file) })
+    private fun fileCard() = ui.sectionCard(ui.getString(R.string.section_file), ui.getString(R.string.desc_file)).apply {
         val export = ui.actionChip(ui.getString(R.string.btn_export)) {
             val withKeys = CheckBox(ui).apply { setText(R.string.chk_export_keys) }
             AlertDialog.Builder(ui).setTitle(R.string.btn_export).setMessage(R.string.desc_export_keys).setView(withKeys)
@@ -341,7 +338,7 @@ class SettingsForm(
 
     // MARK: - Rows
 
-    private fun text(label: Int, hint: () -> String, get: () -> String, lines: Int = 1, set: (String) -> Unit): View {
+    private fun text(label: Int, hint: () -> String, get: () -> String, lines: Int = 1, info: String = "", set: (String) -> Unit): View {
         val field = ui.inputBox("")
         if (lines > 1) {
             field.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -351,7 +348,7 @@ class SettingsForm(
             field.inputType = InputType.TYPE_CLASS_TEXT
         }
         bind(field, hint, get, set)
-        return ui.labeledInputRow(ui.getString(label), field)
+        return ui.labeledInputRow(ui.getString(label), field, info)
     }
 
     private fun bind(field: EditText, hint: () -> String, get: () -> String, set: (String) -> Unit) {
@@ -377,7 +374,14 @@ class SettingsForm(
     }
 
     /** `selected` is -1 while the value is none of the options. */
-    private fun choice(label: Int, options: () -> List<String>, selected: () -> Int, shown: () -> String = { options()[selected()] }, pick: (Int) -> Unit): View {
+    private fun choice(
+        label: Int,
+        options: () -> List<String>,
+        selected: () -> Int,
+        shown: () -> String = { options()[selected()] },
+        info: String = "",
+        pick: (Int) -> Unit,
+    ): View {
         val value = ui.actionChip("") {}
         value.setOnClickListener {
             read() // a name typed just now belongs in the list
@@ -390,24 +394,27 @@ class SettingsForm(
             value.text = ui.getString(R.string.choice_value, shown())
             value.contentDescription = "${ui.getString(label)}: ${shown()}"
         }
-        return labeled(label, value)
+        return labeled(label, value, info)
     }
 
     private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, set: (Int) -> Unit) =
         choice(label, { options.map { ui.getString(format, it) } }, { options.indexOf(get()) }, { ui.getString(format, get()) }) { set(options[it]) }
 
-    private fun switch(label: Int, get: () -> Boolean, set: (Boolean) -> Unit): View {
+    private fun switch(label: Int, get: () -> Boolean, info: Int? = null, set: (Boolean) -> Unit): View {
         val toggle = Switch(ui).apply { contentDescription = ui.getString(label) }
         toggle.setOnCheckedChangeListener { _, on -> if (on != get()) change { set(on) } } // a click listener misses a drag
         showers += { toggle.isChecked = get() }
-        return labeled(label, toggle)
+        return labeled(label, toggle, info?.let(ui::getString).orEmpty())
     }
 
-    private fun labeled(label: Int, value: View) = LinearLayout(ui).apply {
+    private fun name(label: Int, info: String): View =
+        ui.getString(label).let { if (info.isEmpty()) ui.fieldLabel(it) else ui.withInfo(ui.fieldLabel(it), info) }
+
+    private fun labeled(label: Int, value: View, info: String = "") = LinearLayout(ui).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(0, ui.dp(6), 0, ui.dp(6))
-        addView(ui.fieldLabel(ui.getString(label)), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addView(name(label, info), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         addView(value)
     }
 

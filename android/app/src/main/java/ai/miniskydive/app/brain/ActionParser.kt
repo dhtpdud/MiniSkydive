@@ -31,6 +31,8 @@ data class ActionCommand(
     val style: Map<String, String> = emptyMap(),
     /** The saved note (`M3`) or learned route (`#2`) that `remember` or `forget` is about. */
     val noteId: String = "",
+    /** What `open_app` opens when the user has given it the name in `text`: a package or a web address. */
+    val target: String = "",
 ) {
     /** `done "resting"`: the prompt asks for these words when the user told the assistant to stop or rest. */
     val isResting get() = verb == "done" && text.trim().startsWith("resting", ignoreCase = true)
@@ -143,6 +145,62 @@ object ActionParser {
         return null
     }
 
+    // "카톡 좀 열어 줘", "open KakaoTalk please". Korean names the app right before the verb.
+    private const val KO_LEAD = "(?:(?:어|음|자|야|그럼|그러면|일단|우선|먼저|지금|빨리|그냥)[\\s,.~…]+)*"
+    private const val KO_BEFORE_VERB = "\\s*(?:앱|어플|프로그램|창|사이트|홈페이지)?(?:을|를)?\\s*(?:(?:좀|하나|빨리|다시)\\s*)?"
+    private const val KO_THAT_IS_ALL =
+        "\\s*(?:줘|주라|주세요|주십시오|줄래|주실래|주겠니|주시겠어|달라|봐|봐\\s*줘|라|줄\\s*수\\s*있(?:어|니|나|을까))?요?[\\s.,!?~…]*"
+    private const val LEAD = "(?:(?:hey|ok|okay|now|please|can you|could you|请|帮我|麻烦)[\\s,，]*)*"
+    private const val NAMING = "(?:\\s*(?:up|the|my|一下)(?![a-z]))*\\s*"
+    private const val THAT_IS_ALL = "(?:[\\s,]*(?:app|site|website|now|please|for me|一下|吧))*[\\s.,!?~…。，！？]*"
+
+    /**
+     * What `text` asks to open, if it asks for nothing else: "카톡 열어줘" but not "카톡 열고 엄마한테 전화해 줘".
+     * With `name`, one that the user has chosen, only that. Then "켜 줘" will do too: for "라디오 켜 줘" opening an app may not be enough.
+     */
+    fun matchOpen(text: String, name: String? = null): String? {
+        val said = name?.codePoints()?.toArray()?.map { String(Character.toChars(it)) }?.filter { it.isNotBlank() }
+            ?.joinToString("\\s*", postfix = "(?![a-z0-9])") { Regex.escape(it) } ?: ".+?"
+        val korean = "열자|열어|띄워|실행\\s*(?:해|시켜)" + if (name == null) "" else "|켜"
+        val others = "打开|启动|\\b(?:open|launch" + if (name == null) ")\\b" else "|start|go to|visit|switch to)\\b|切到|切换|进入|回到|进一下|开一下"
+        val request = "$KO_LEAD($said)$KO_BEFORE_VERB(?:$korean)$KO_THAT_IS_ALL|$LEAD(?:$others)$NAMING($said)$THAT_IS_ALL"
+        return Regex(request, RegexOption.IGNORE_CASE).matchEntire(text.trim())?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim()
+    }
+
+    // `parseLine` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it.
+    private const val REMOTE_KEY = "(?:up|down|left|right|center|ok|select|back|home|recent|enter|play_pause|volume_up|volume_down|mute)"
+    private val NOTHING_ELSE = Regex(
+        "(?:press|key|hotkey)\\s+(?:\\S+|$REMOTE_KEY(?:\\s+$REMOTE_KEY)+)" +
+            "|[a-z_]+(?:\\s+(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[-\\d.,()]+(?:ms)?|left|right|middle|skill|here|rest|[MS#]\\d+|\\w+=\\S+))*",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** The commands in `text`, if it is nothing else but them. */
+    fun commandLines(text: String): List<ActionCommand> =
+        text.lines().filter { it.isNotBlank() && !it.trim().startsWith("```") }.map { line ->
+            parseLine(line)?.takeIf { NOTHING_ELSE.matches(LEADING_BULLET_RE.replace(line.trim(), "").trim()) } ?: return emptyList()
+        }
+
+    private val TEXT_VERBS = setOf("say", "speak", "type", "input", "open_app", "launch", "open_url", "browse", "done", "finish", "escalate")
+    private val QUOTING_VERBS = setOf("remember", "caption", "label") // those may have something before or after the text
+    private val QUOTE = Regex("(?<!\\\\)\"")
+    private val TEXT_BEGINS = Regex("^(?:(?:skill|[MS]\\d+|[-\\d.,()]+|\\w+=\\S+)\\s+)*\"", RegexOption.IGNORE_CASE)
+
+    fun oddQuotes(text: String) = QUOTE.findAll(text).count() % 2 == 1
+
+    private fun verbAndRest(line: String) =
+        LEADING_BULLET_RE.replace(line.trim(), "").trim().let { it.substringBefore(' ').lowercase() to it.substringAfter(' ', "").trim() }
+
+    /** Whether the quoted text of a command goes on in the next line, as models write a long message. */
+    fun leavesTextOpen(line: String): Boolean {
+        val (verb, rest) = verbAndRest(line)
+        if (verb !in TEXT_VERBS + QUOTING_VERBS || !TEXT_BEGINS.containsMatchIn(rest) || !oddQuotes(rest)) return false
+        return rest == "\"" || !rest.endsWith("\"") || rest.endsWith("\\\"") // `say "a 5" pipe"` is whole
+    }
+
+    /** Whether the text that [leavesTextOpen] is closed in the last of these lines. */
+    fun closesText(lines: String) = !oddQuotes(lines) && (lines.endsWith("\"") || verbAndRest(lines).first in QUOTING_VERBS)
+
     fun tokenize(line: String): List<String> {
         val out = mutableListOf<String>()
         val sb = StringBuilder()
@@ -236,10 +294,16 @@ object ActionParser {
                     if (text.isBlank()) null else ActionCommand(verb = verbRaw, raw = line, text = text, noteId = id.trim().uppercase().let { if (it == "SKILL") "S" else it })
                 }
                 "forget", "open_skill", "move_old" -> if (pos.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, noteId = pos.joinToString(" ").uppercase())
+                "quick_open" -> { // `quick_open "name, other name" here`, or an app's name or a web address instead of `here`
+                    val names = pos.firstOrNull().orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    val what = pos.drop(1).joinToString(" ").trim()
+                    if (names.isEmpty() || what.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, keys = names, text = what)
+                }
                 "escalate", "find_old" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
                 "wait", "sleep" -> {
-                    val ms = (pos.firstOrNull()?.toFloatOrNull()?.roundToInt() ?: 350).coerceIn(0, 5000)
+                    // `wait rest`: until the user has finished their sentence, which ends any wait
+                    val ms = if (pos.firstOrNull().equals("rest", ignoreCase = true)) 4000 else (pos.firstOrNull()?.toFloatOrNull()?.roundToInt() ?: 350).coerceIn(0, 5000)
                     ActionCommand(verb = "wait", raw = line, ms = ms)
                 }
                 "say", "speak" -> {
@@ -440,6 +504,26 @@ object ActionParser {
 class LineActionParser {
     private val buffer = StringBuilder()
 
+    /** The lines so far of a command whose quoted text is still open. */
+    private val text = mutableListOf<String>()
+
+    private fun consume(line: String): List<ActionCommand> {
+        if (text.isEmpty()) {
+            if (!ActionParser.leavesTextOpen(line)) return listOfNotNull(ActionParser.parseLine(line))
+            text += line.trimEnd()
+            return emptyList()
+        }
+        if (ActionParser.commandLines(line).isNotEmpty()) return closeText() + consume(line) // its quote was forgotten
+        text += line.trimEnd()
+        return if (ActionParser.closesText(text.joinToString("\n"))) closeText() else emptyList()
+    }
+
+    private fun closeText(): List<ActionCommand> {
+        val line = text.joinToString("\\n")
+        text.clear()
+        return listOfNotNull(ActionParser.parseLine(if (ActionParser.oddQuotes(line)) "$line\"" else line))
+    }
+
     fun feed(chunk: String): List<ActionCommand> {
         buffer.append(chunk)
         val out = mutableListOf<ActionCommand>()
@@ -448,15 +532,14 @@ class LineActionParser {
             if (nl < 0) break
             val line = buffer.substring(0, nl)
             buffer.delete(0, nl + 1)
-            ActionParser.parseLine(line)?.let { out.add(it) }
+            out.addAll(consume(line))
         }
         return out
     }
 
     fun flush(): List<ActionCommand> {
-        if (buffer.isEmpty()) return emptyList()
-        val rem = buffer.toString()
+        val rest = if (buffer.isBlank()) emptyList() else consume(buffer.toString())
         buffer.clear()
-        return listOfNotNull(ActionParser.parseLine(rem))
+        return if (text.isEmpty()) rest else rest + closeText()
     }
 }
