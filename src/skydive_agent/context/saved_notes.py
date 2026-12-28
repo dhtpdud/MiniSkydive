@@ -7,7 +7,8 @@ When the memories are full, the model moves the facts that matter least to a thi
 That file may grow without limit, because the model only gets what it searches for there (`find_old`).
 The user may have a password remembered, so the files are protected like the API keys: encrypted on Windows, readable only
 by the user elsewhere.
-A fourth file has the names by which the user calls apps and sites, and what each opens (`quick_opens`).
+A fourth file has the names by which the user calls apps and sites, and what each opens (`quick_opens`), a fifth what they
+have scheduled (`schedules.py`).
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from ..config import _default_user_data_dir
 from ..dpapi import seal, unseal
 from .task_routes import pick
 
-_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat", "Q": "quick_opens.dat"}  # O: older facts, still as `M3 text`
+_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat", "Q": "quick_opens.dat", "T": "schedules.dat"}  # O: older facts, still as `M3 text`
 _MAX_CHARS = {"M": 500, "S": 2000, "O": 500}
 _MAX_NAME_CHARS = 80
 _MAX_BYTES = 16 * 1024  # of what every request carries: the memories and the names of the skills

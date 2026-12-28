@@ -778,6 +778,32 @@ def windows_front_bounds() -> tuple[int, int, int, int] | None:
     return windows_monitor_at((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2).bounds
 
 
+def windows_locked() -> bool:
+    """Whether the lock screen covers the user's desktop. Where that cannot be told, it does not."""
+    if sys.platform != "win32":
+        return False
+    wts = ctypes.WinDLL("wtsapi32")  # type: ignore[attr-defined]
+    ask = wts.WTSQuerySessionInformationW
+    ask.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    info, size = ctypes.c_void_p(), wintypes.DWORD()
+    if not ask(None, 0xFFFFFFFF, 25, ctypes.byref(info), ctypes.byref(size)):  # this session, WTSSessionInfoEx
+        return False
+    # WTSINFOEXW: its level, padding, then the id, the state and the flags of the session. 0 = locked, 1 = not, -1 = unknown
+    level, _, _, _, flags = ctypes.cast(info, ctypes.POINTER(ctypes.c_int * 5)).contents
+    wts.WTSFreeMemory(info)
+    return level == 1 and flags == 0
+
+
+def seconds_since_input() -> float:
+    """Since the mouse or a key was last used on this PC, by the user or by an agent."""
+    if sys.platform != "win32":
+        return 0.0
+    last = (wintypes.DWORD * 2)(8, 0)  # LASTINPUTINFO
+    ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last))  # type: ignore[attr-defined]
+    return ((ctypes.windll.kernel32.GetTickCount() - last[1]) % 2**32) / 1000.0  # type: ignore[attr-defined]
+
+
 def check_windows_permissions() -> dict[str, Any]:
     """Report Windows Win32 availability and primary screen dimensions."""
     info: dict[str, Any] = {

@@ -400,6 +400,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return ActionCommand(verb="quick_open", args={"names": names, **where}, raw=line)
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
+    if first_verb == "schedule" and len(parts) == 2:  # `schedule "WHEN" "WHAT"`
+        m = re.fullmatch(r"""(["'])(.*?)\1\s+(.+)""", parts[1])
+        return ActionCommand(verb="schedule", args={"when": m[2], "text": _unquote(m[3])} if m else {}, raw=line)
+    if first_verb == "unschedule" and len(parts) == 2:
+        return ActionCommand(verb="unschedule", args={"id": _unquote(parts[1]).upper()}, raw=line)
     if first_verb == "find_old" and len(parts) == 2:
         return ActionCommand(verb="find_old", args={"text": _unquote(parts[1])}, raw=line)
     if first_verb == "move_old" and len(parts) == 2:
@@ -508,7 +513,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     return None
 
 
-_QUOTING_VERBS = {"remember", "caption", "label"}  # those may have something before or after the text
+_QUOTING_VERBS = {"remember", "schedule", "caption", "label"}  # those may have something before or after the text
 _QUOTE_RE = re.compile(r'(?<!\\)"')
 _TEXT_BEGINS_RE = re.compile(r'(?:(?:skill|[MS]\d+|[-\d.,()]+|\w+=\S+)\s+)*"', re.IGNORECASE)
 
@@ -525,7 +530,7 @@ _DSML_PARAM_RE = re.compile(
 # `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
 _NOTHING_ELSE_RE = re.compile(
     r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?"
-    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSR]\d+|\w+=\S+))*""",
+    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSRT]\d+|\w+=\S+))*""",
     re.IGNORECASE,
 )
 
@@ -562,13 +567,16 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "open_skill", "find_old", "move_old", "background"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "unschedule", "open_skill", "find_old", "move_old", "background"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"
     if v == "quick_open" and "name" in params:
         what = f"{params['x']} {params['y']}" if "x" in params and "y" in params else json.dumps(params.get("text", ""), ensure_ascii=False)
         return f'quick_open "{params["name"]}" {what}'
+    if v == "schedule" and len(params) == 2:
+        when = params.get("when") or next(iter(params.values()))
+        return f'schedule "{when}" ' + json.dumps(next((text for text in params.values() if text != when), ""), ensure_ascii=False)
     if v in ("press", "hotkey"):
         val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
         if val:

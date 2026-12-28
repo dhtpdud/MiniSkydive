@@ -42,7 +42,7 @@ from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_restin
 from ..actions.rhythm import MAX_PLAY_S
 from ..agent.manager import TaskManager
 from ..agent.prompts import TASKS_PROMPT
-from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
+from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SCHEDULED_RUN, SkyDiveRuntime
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
@@ -798,6 +798,8 @@ class SkydiveAppSession:
         self._keep_requests: bool = cfg.context.keep_requests
         self._kept_requests: list[str] = []  # as last loaded or saved
         self._requests_task: asyncio.Task[None] | None = None
+        self._scheduled = ""  # what is being done now because it was scheduled
+        self.undone: list[str] = []  # what was scheduled and left undone, as nobody answered. The user is told once they are back
         self._requests_current: bool = False  # the running task has already updated the list itself
         if self._keep_requests and (kept := self.runtime.history.load_standing_requests()):
             self._kept_requests = kept
@@ -853,6 +855,26 @@ class SkydiveAppSession:
     def next_cmd_id(self) -> str:
         self._cmd_serial += 1
         return f"c_{self._cmd_serial:012d}"
+
+    @property
+    def at_rest(self) -> bool:
+        """Nothing is being done, asked or said, so a scheduled run would interrupt nothing."""
+        helpers, requests = self.runtime.agents, self._requests_task
+        return not (
+            self._active_task_id or not self.runtime.is_idle or self.hears_user or self._pending or self._enroll is not None
+            or self.crew.takes_requests or self.crew.working or helpers is not None and helpers.busy
+            or requests is not None and not requests.done())
+
+    async def run_scheduled(self, what: str) -> None:
+        text = f"{SCHEDULED_RUN}: {what}" if self._realtime_active() else what  # else the runtime says so
+        await self._start_task(text, source="schedule", title=f"⏰ {what}")
+
+    async def tell_undone(self, runs: list[str]) -> None:
+        text = " / ".join(runs)
+        await self.emit("error", code="schedule_undone", message=f"Scheduled, but not done: {text}", what=text)
+        # For "then do it now"
+        self.runtime.memory.append_user(f"[SCHEDULED, BUT NOT DONE, and the user has just been told] {text}", frame=None, tag="schedule_undone")
+        self.runtime.memory.append_assistant("Understood.", tag="schedule_undone_ack")
 
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
@@ -1287,6 +1309,8 @@ class SkydiveAppSession:
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
         try:
             if ev.type == "task.started":
+                if ev.data.get("source") != "agents":  # what its helpers report still belongs to it
+                    self._scheduled = str(ev.data.get("goal")) if ev.data.get("source") == "schedule" else ""
                 self._step_fast_said = False
                 self._requests_current = False
                 if ev.data.get("source") != "screen_watch":
@@ -1317,6 +1341,9 @@ class SkydiveAppSession:
                 await self.emit("thought", text=self.crew.mark(self.crew.default) + ev.data["text"])
             elif ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.crew.notes_changed()
+            elif ev.type == "action.result" and self._scheduled and "nobody answered" in str(ev.data.get("error")):
+                if (what := self._scheduled[:80]) not in self.undone:
+                    self.undone.append(what)
             elif ev.type == "mode.made":
                 await self.emit("mode.made", **ev.data)
             elif ev.type == "reflection.started":
@@ -1382,7 +1409,7 @@ class SkydiveAppSession:
                 # Subtitles may come faster than the model answers: they must neither restart the question nor add one
                 # each. A screen reaction that clicked may have finished a one-time request, though.
                 asking = self._requests_task is not None and not self._requests_task.done()
-                skip = ev.data.get("source") == "screen_watch" and (
+                skip = ev.data.get("source") == "schedule" or ev.data.get("source") == "screen_watch" and (
                     asking or self._requests_current or not ev.data.get("gui"))
                 if self._keep_requests and not skip and status not in ("stopped", "error"):
                     self._update_requests()
