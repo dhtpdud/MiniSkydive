@@ -54,7 +54,7 @@ from ..config import AppConfig
 from ..context import saved_notes, task_routes
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
+from ..llm.client import CUT_OFF, CUT_OFF_ERROR, DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
@@ -113,6 +113,10 @@ _NOT_A_COMMAND = (
     "{mode} That was not a command, so nothing has been done. You are the one who acts now, not the planner: your reply is carried out "
     "line by line, so you need no tools for it. Answer the message before it again, with command lines and nothing else."
 )
+_CUT_SHORT = (
+    "{mode} Your reply was so long that it was cut off before its first command was whole, so nothing has been done. Answer the message "
+    "before it again, much shorter: think only briefly, begin with a command line, and divide a long text among several commands."
+)
 _SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
 _BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = _UNSEEN_VERBS | {"say", "label", "caption", "done", "noop", "escalate"}
@@ -142,6 +146,14 @@ def _plan_in(reply: str) -> list[ActionCommand] | None:
     commands = command_lines(said.next_action_plan)
     first = next((n for n, c in enumerate(commands) if c.verb not in _NON_GUI_VERBS), len(commands))
     return commands[:first + 1]  # it has to see what the first one on the screen does
+
+
+def _up_to_the_cut(reply: str, open_lines: int) -> str:
+    """What the model is to see of its reply that was cut off: not the command that it was in the middle of, but that this one is still to do."""
+    lines = reply.split("\n")
+    half = " ".join(" ".join(lines[-open_lines:]).split())[:60]
+    note = "# Your reply was too long and was cut off here. " + (f"`{half}...` was NOT carried out. " if half else "")
+    return "\n".join([*lines[:-open_lines], note + "Go on from here, and divide a long text among several commands."])
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -1421,6 +1433,7 @@ class SkyDiveRuntime:
             post_think_frames: list[ScreenFrame] = []
             final_status = "max_steps"
             heard: list[str] = []
+            before_cuts: set[str] = set()  # commands of replies that were cut off
             settled = ""  # how the request itself ended, while only what was heard since keeps the task going
 
             def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
@@ -1697,7 +1710,7 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
-                refused = False
+                refused = cut = False
                 left_out = ""  # what tells the model that the rest of its reply was not carried out
                 asked_at = time.monotonic()
 
@@ -1808,11 +1821,13 @@ class SkyDiveRuntime:
                         cmd_queue.put_nowait(instant)
                     else:
                         stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
+                        cuts = 0
                         for again in (False, True):
-                            given, head, held = False, "", ""  # held back: a line of the planner's format may look like a command
+                            given, head, held, cut = False, "", "", False  # held back: a line of the planner's format may look like a command
                             async for delta in stream(action_messages):
                                 if self._cancel_event.is_set():
                                     break
+                                cut = delta is CUT_OFF  # which comes last
                                 raw_chunks.append(delta)
                                 head = (head + delta).lstrip()[:7]
                                 if head.startswith(("{", "```json")) and not given:
@@ -1824,15 +1839,20 @@ class SkyDiveRuntime:
                                     given = True
                                     cmd_queue.put_nowait(cmd)
                             reply = "".join(raw_chunks).strip()
-                            planned = _plan_in(reply) if held else None
-                            if planned is None and not self._cancel_event.is_set():
+                            planned = _plan_in(reply) if held and not cut else None
+                            if cut and given:
+                                raw_chunks[:] = [_up_to_the_cut("".join(raw_chunks), parser.open_lines())]
+                            elif planned is None and not cut and not self._cancel_event.is_set():
                                 for cmd in [*parser.feed(held), *parser.flush()]:
                                     given = True
                                     cmd_queue.put_nowait(cmd)
                             if given or not planned and (
-                                ephemeral_probe or reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
+                                ephemeral_probe or not cut and reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
                             ):
                                 break
+                            cuts += cut
+                            if cuts > 1:
+                                raise RuntimeError(CUT_OFF_ERROR)
                             # What was no command is not kept: a model that sees it among its earlier replies writes the next one like it
                             raw_chunks.clear()
                             parser = LineActionParser()
@@ -1842,8 +1862,10 @@ class SkyDiveRuntime:
                                     cmd_queue.put_nowait(cmd)
                                 break
                             if not again:
-                                action_messages = [*action_messages, {"role": "assistant", "content": reply},
-                                                   {"role": "user", "content": _NOT_A_COMMAND.format(mode=mode_tag)}]
+                                if cut:
+                                    stream = self.llm.stream_fast_action  # the thinking alone can use up the room
+                                action_messages = [*action_messages, {"role": "assistant", "content": f"{reply[:200]}..." if cut else reply},
+                                                   {"role": "user", "content": (_CUT_SHORT if cut else _NOT_A_COMMAND).format(mode=mode_tag)}]
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1871,6 +1893,8 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if cut and (refused or left_out):  # it has to go on from an earlier line than the one it was cut off in
+                    raw_action_text = raw_action_text.rpartition("\n")[0]
                 if refused:
                     raw_action_text += "\n# background was NOT started, and the lines after it were left out"
                 if left_out:
@@ -2024,6 +2048,10 @@ class SkyDiveRuntime:
                 looked_up = bool(step_results) and step_results[-1].command.verb in _LOOKUP_VERBS  # what it is for is still to do
                 # A job handed out without `done`: the user has not been told yet, or the rest of the request comes next
                 goes_on = not refused and any(r.command.verb == "background" for r in step_results)
+                if cut and not proactive_watch:  # the rest of it comes next, unless the model only repeats itself until it is cut off
+                    done_now = {r.command.raw for r in step_results if r.command.verb != "noop"}
+                    goes_on = goes_on or not done_now <= before_cuts
+                    before_cuts |= done_now
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
@@ -2041,7 +2069,7 @@ class SkyDiveRuntime:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
                     summary = "; ".join(
-                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
+                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in (step_results[-6:] if cut else step_results)
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"

@@ -10,7 +10,7 @@ from ..actions.bash_tool import BashExecResult
 from ..actions.parser import command_lines
 from ..context.history_store import HistoryRecallResult
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, LLMCallResult
+from ..llm.client import CUT_OFF_ERROR, DualModeLLM, LLMCallResult
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 _JSON_OBJ = re.compile(r"\{.*\}", re.S)
@@ -380,6 +380,8 @@ class PostActionReflector:
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = kept or decision.model_dump_json()
         memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
+        if res.cut_off:
+            raise RuntimeError(CUT_OFF_ERROR)
 
         return ReflectionReport(
             decision=decision,

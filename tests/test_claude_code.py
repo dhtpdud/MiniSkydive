@@ -21,7 +21,7 @@ from skydive_agent.config import AppConfig, LLMConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.context.saved_notes import HEADER
 from skydive_agent.llm import claude_code
-from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.llm.client import CUT_OFF, UnifiedDualModeLLM
 from skydive_agent.llm.providers import check_connection, list_models
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +63,14 @@ elif ask == "retry unheard":
     out(type="system", subtype="api_retry")
     say("click 5 5\n")
     result("click 5 5\n")
+elif ask.startswith("cut"):  # as 2.1.358 does: the model goes on where it was cut off, and `result` is only the rest
+    say("" if ask == "cut while thinking" else 'click 5 5\ntype "ha')
+    stream(type="message_delta", delta={"stop_reason": "max_tokens"}, usage={"output_tokens": 9})
+    if ask != "cut while thinking":
+        time.sleep(20)
+    say('click 7 7\n')
+    stream(type="message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 9})
+    result('click 7 7\n')
 elif ask == "silent":
     time.sleep(60)
 else:
@@ -191,6 +199,24 @@ def test_a_retry_before_any_text_is_not_an_error(started):
         return heard
 
     assert asyncio.run(run()) == ["click 5 5\n"]
+
+
+def test_a_reply_that_is_too_long_ends_where_it_was_cut_off(started):
+    async def run():
+        llm = _llm()
+        heard = await _act(llm, _ask("cut"))
+        assert heard == ['click 5 5\ntype "ha', ""] and heard[-1] is CUT_OFF
+        plan = await llm.reflect_low_thinking(_ask("cut"))
+        assert plan.content == "click 5 5" and not plan.cut_off  # what the fake says when it is asked again
+        async with asyncio.timeout(3):  # nobody wants the rest, which would be paid for
+            while sum(p.returncode is None for p in started) > 1:  # the one that waits for the next request
+                await asyncio.sleep(0.05)
+        # It has only thought, so nothing is lost if Claude Code asks again by itself
+        assert await _act(llm, _ask("cut while thinking")) == ["click 7 7\n"]
+        assert (await llm.reflect_low_thinking(_ask("cut while thinking"))).content == "click 7 7"
+        await llm.aclose()
+
+    asyncio.run(run())
 
 
 def test_what_is_wrong_with_the_setup_reaches_the_user(started, monkeypatch):

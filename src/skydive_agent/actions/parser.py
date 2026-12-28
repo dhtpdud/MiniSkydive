@@ -646,6 +646,10 @@ class LineActionParser:
             out.extend(self._consume_line(line))
         return out
 
+    def open_lines(self) -> int:
+        """How many lines at the end are of a command that is not whole yet. The last one always counts: its line break is missing."""
+        return 1 + len(self._text) + self._dsml_buf.lstrip().count("\n")
+
     def flush(self) -> list[ActionCommand]:
         out: list[ActionCommand] = []
         if self._buf.strip():

@@ -84,6 +84,10 @@ async def _events(proc: asyncio.subprocess.Process, read_s: float | None, stream
         spoke = spoke or bool((event.get("delta") or {}).get("text"))
         if event:
             yield event
+            if not streaming and spoke and (event.get("delta") or {}).get("stop_reason") == "max_tokens":
+                # The CLI now has the model go on from there, and its own `result` would hold only what comes after the cut
+                yield {"type": "result", "stop_reason": "max_tokens", "usage": event.get("usage")}
+                return
         elif item.get("type") in ("result", "control_response"):
             yield item
             return
@@ -154,7 +158,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
             raise
         if event["type"] != "result":
             return httpx.Response(200, stream=_Reply(self, proc, event, events))
-        self.finish(proc)
+        self.finish(proc, kill=event.get("stop_reason") == "max_tokens")
         if event.get("is_error"):
             return httpx.Response(500, text=_error_text(event))  # not 400, which is read as a refused field
         return httpx.Response(200, json={"type": "message", "content": [{"type": "text", "text": event.get("result") or ""}],

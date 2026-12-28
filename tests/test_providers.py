@@ -18,7 +18,7 @@ from skydive_agent.api.server import create_app
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, LLMConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
-from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.llm.client import CUT_OFF, UnifiedDualModeLLM
 from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
 from skydive_agent.llm.providers import PRESETS, check_connection, list_models, url_origin
 from skydive_agent.llm.realtime_bridge import resolve_realtime_provider
@@ -285,6 +285,57 @@ def test_claude_reply_that_was_all_thinking_is_asked_again_at_low_effort():
 
     assert _claude(fake, run, reflect_reasoning_effort="high") == '{"ok": 1}'
     assert [b["output_config"]["effort"] for b in fake.bodies] == ["high", "low"]
+
+
+def test_claude_tells_that_a_reply_was_cut_off():
+    async def run(llm):
+        parts = [c async for c in llm.stream_fast_action(CLAUDE_MESSAGES)]
+        assert "".join(parts) == 'click 1 2\ntype "ha' and parts[-1] is CUT_OFF and llm.last_usage["completion_tokens"] == 7
+
+    _claude(FakeClaude({"low": ("max_tokens", 'click 1 2\ntype "ha')}), run)
+
+
+@pytest.mark.parametrize("why", ["max_tokens", "model_context_window_exceeded"])
+def test_half_a_plan_is_asked_for_again_with_room_for_a_whole_one(why):
+    half, plans = '{"next_action_plan": "click 1 2\\nclick 3', []
+
+    async def run(llm):
+        plans.append(await llm.reflect_low_thinking(CLAUDE_MESSAGES))
+
+    fake = FakeClaude({"high": (why, half)})
+    _claude(fake, run, reflect_reasoning_effort="high")
+    assert plans[0].content == '{"ok": 1}' and not plans[0].cut_off and len(fake.bodies) == 2
+    again = fake.bodies[1]
+    assert again["output_config"]["effort"] == "low" and again["max_tokens"] > 8192
+    assert half in again["messages"][-1]["content"][0]["text"] and "asked for above" in again["messages"][-1]["content"][0]["text"]
+
+    _claude(FakeClaude({"high": (why, half), "low": (why, half)}), run, reflect_reasoning_effort="high")
+    assert plans[1].content == "" and plans[1].cut_off
+
+    # Some models write blank lines after a whole answer, until they are stopped
+    _claude(fake := FakeClaude({"high": (why, '{"ok": 2}\n\n\n')}), run, reflect_reasoning_effort="high")
+    assert plans[2].content == '{"ok": 2}' and not plans[2].cut_off and len(fake.bodies) == 1
+
+
+@pytest.mark.parametrize("deltas, given", [
+    ([{"content": "Maybe\nclick 5 5\nor"}], ""),  # a local server that marks only the end of a thought
+    ([{"content": "Maybe\nclick 5 5\n</think>\nclick 1 2\nty"}], "\nclick 1 2\nty"),
+    ([{"reasoning_content": "Maybe"}, {"content": "click 1 2\nty"}], "click 1 2\nty"),
+])
+def test_a_thought_that_was_cut_off_is_no_command(deltas, given):
+    def server(request):
+        if not request.content:
+            return httpx.Response(404)
+        events = [{"choices": [{"delta": delta}]} for delta in deltas] + [{"choices": [{"delta": {}, "finish_reason": "length"}]}]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+            llm = UnifiedDualModeLLM(_cfg("http://127.0.0.1:8000/v1", dialect="qwen4", reflect_reasoning_effort="high"), http_client=http)
+            return [c async for c in llm.stream_deep_action([{"role": "user", "content": "hi"}])]
+
+    parts = asyncio.run(run())
+    assert "".join(parts) == given and parts[-1] is CUT_OFF
 
 
 @pytest.mark.parametrize("url, high, deepest", [("https://api.openai.com/v1", (16000, 6144), 32000),
