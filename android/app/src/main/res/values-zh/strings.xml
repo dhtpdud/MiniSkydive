@@ -181,7 +181,7 @@
     <string name="import_confirm">要用此文件的内容替换当前设置、智能体配置和模型配置吗？</string>
     <string name="no_file_picker">此设备上没有可选择文件的应用。</string>
     <string name="import_failed">这不是 MiniSkydive 设置文件，或内容已损坏。</string>
-    <string name="import_skipped">有 %1$d 个实时语音模型配置及使用它们的智能体仅适用于 Windows 版，未导入。</string>
+    <string name="import_skipped">有 %1$d 个 Gemini Live 配置及使用它们的智能体未导入：其模型只用声音回答，而本应用需要读取文字指令。</string>
     <string name="import_unfinished">已导入设置。请检查“%1$s”的接口地址和模型。</string>
     <string name="export_failed">无法保存文件：%1$s</string>
     <string name="export_done">已导出设置</string>

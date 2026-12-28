@@ -292,6 +292,9 @@ class SettingsTest {
         val here = AgentSettings(profiles = listOf(LlmProfile(id = "here", name = "H", url = "https://h.example/v1", model = "m")))
         val (live, skipped) = SettingsFile.read(file("live", "", profile("live", "wss://x.example", "gemini_live")), here)
         assertEquals(1, skipped)
-        assertEquals("a file with nothing but realtime profiles takes no agent away", here.copy(language = "ko", maxAgents = 99), live)
+        val socket = SettingsFile.read(file("rt", "", profile("rt", "https://api.openai.com/v1/realtime", "openai_realtime")), here)
+        assertEquals(0, socket.second)
+        assertTrue("the other kind of realtime model works", socket.first.acting.isRealtime)
+        assertEquals("a file with nothing but Gemini Live takes no agent away", here.copy(language = "ko", maxAgents = 99), live)
     }
 }

@@ -182,7 +182,7 @@
     <string name="import_confirm">Replace the current settings, agents and model profiles with the ones in this file?</string>
     <string name="no_file_picker">This device has no app for choosing files.</string>
     <string name="import_failed">This is not a MiniSkydive settings file, or its contents are damaged.</string>
-    <string name="import_skipped">%1$d realtime voice profiles, and the agents that use them, only work in the Windows version and were left out.</string>
+    <string name="import_skipped">%1$d Gemini Live profiles, and the agents that use them, were left out: its models answer in sound only, and this app has to read what to do.</string>
     <string name="import_unfinished">Settings imported. Check the API address and model of “%1$s”.</string>
     <string name="export_failed">Could not save the file: %1$s</string>
     <string name="export_done">Settings exported</string>

@@ -32,6 +32,7 @@ val PRESETS = listOf(
     Preset("DeepSeek", "https://api.deepseek.com/v1", "", "https://platform.deepseek.com/api_keys"),
     Preset("Mistral AI", "https://api.mistral.ai/v1", "mistral-small-latest", "https://console.mistral.ai/api-keys"),
     Preset("xAI Grok", "https://api.x.ai/v1", "", "https://console.x.ai"),
+    Preset("OpenAI Realtime", "wss://api.openai.com/v1/realtime", "gpt-realtime-2.1", "https://platform.openai.com/api-keys", "openai_realtime"),
     // These run on the user's computer. The address cannot be guessed, and saving is refused until it is filled in.
     Preset("Ollama (PC)", "http://:11434/v1"),
     Preset("LM Studio (PC)", "http://:1234/v1"),
@@ -64,6 +65,9 @@ data class LlmConfig(
     val isClaudeCode get() = isClaudeCode(url)
     val isClaude get() = isClaudeCode || urlOrigin(url) == "https://api.anthropic.com:443"
     val isGemini get() = "generativelanguage.googleapis.com" in url.lowercase()
+
+    /** Answers over a socket. The address alone tells it, so that a new address is enough to leave it. */
+    val isRealtime get() = SOCKET.containsMatchIn(url.trim())
     val searchesWeb get() = webSearch && isClaude && !isClaudeCode
 
     /** No Claude can turn thinking off, but it can be asked to hardly think. Only Sonnet 5.6 was tried. */
@@ -193,15 +197,13 @@ data class AgentSettings(
 
 fun isClaudeCode(url: String) = url.trim().startsWith("claude-code:", ignoreCase = true)
 
-/** The address that requests go to, without characters that cannot be in one. */
-fun serverUrl(url: String): String = if (isClaudeCode(url)) CLAUDE_CODE_BRIDGE else AppPreferences.sanitizeAsciiField(url)
+private val SOCKET = Regex("^ws(?=s?://)", RegexOption.IGNORE_CASE)
+
+/** The address that requests go to, without characters that cannot be in one. wss://host is the server https://host. */
+fun serverUrl(url: String): String = if (isClaudeCode(url)) CLAUDE_CODE_BRIDGE else AppPreferences.sanitizeAsciiField(url).replace(SOCKET, "http")
 
 /** The server a saved key belongs to, read by the same parser that sends the request. "" when it cannot be read. */
-fun urlOrigin(url: String): String {
-    val clean = serverUrl(url)
-    val http = if (clean.startsWith("ws", ignoreCase = true)) "http" + clean.drop(2) else clean // wss://host is the same server
-    return http.toHttpUrlOrNull()?.run { "$scheme://$host:$port" }.orEmpty()
-}
+fun urlOrigin(url: String): String = serverUrl(url).toHttpUrlOrNull()?.run { "$scheme://$host:$port" }.orEmpty()
 
 /** The app's own texts, besides "auto". */
 val LANGUAGES = listOf("en", "ko", "zh-CN")
@@ -209,7 +211,6 @@ val LANGUAGES = listOf("en", "ko", "zh-CN")
 /** The format of the Windows app's exported file, so one opens in the other. Also how the settings are stored here. */
 object SettingsFile {
     private const val APP = "MiniSkydive"
-    private val REALTIME = setOf("openai_realtime", "gemini_live")
     private val WORD = Regex("\\w+")
     private val WORD_OR_BLANK = Regex("\\w*")
     private val SWITCH = Regex("[01]")
@@ -279,8 +280,8 @@ object SettingsFile {
     }
 
     /**
-     * The settings in a file that anyone may have written, over those in [current]. The Int is how many realtime
-     * profiles were left out, and the agents that act with them: they need a live socket that this app does not have.
+     * The settings in a file that anyone may have written, over those in [current]. The Int is how many profiles
+     * for Gemini Live were left out, and the agents that act with them: its models answer in sound only, and actions have to be read.
      * If all are, the current ones stay. Agents without a name in the file have none yet, see [AgentSettings.named].
      * @throws IllegalArgumentException when anything in it does not fit
      */
@@ -305,7 +306,7 @@ object SettingsFile {
         }
         require(all.map { it.getString("id") }.toSet().size == all.size) { "two profiles with one id" }
         require(all.isNotEmpty()) { "no profiles" }
-        val usable = all.filter { it.getString("dialect") !in REALTIME }
+        val usable = all.filter { it.getString("dialect") != "gemini_live" }
         val keep = usable.isEmpty()
         val modes = if (data.has("modes")) objects(requireNotNull(data.optJSONArray("modes")) { "bad modes" }) else emptyList()
         for (m in modes) for ((key, pattern) in AGENT) check(m, key, pattern)
@@ -313,8 +314,8 @@ object SettingsFile {
 
         fun text(key: String, old: String) = if (f.has(key)) f.getString(key) else old
         val ids = usable.map { it.getString("id") }
-        val realtime = all.map { it.getString("id") } - ids.toSet()
-        val agents = modes.filter { it.getString("fast_profile") !in realtime }.map {
+        val leftOut = all.map { it.getString("id") } - ids.toSet()
+        val agents = modes.filter { it.getString("fast_profile") !in leftOut }.map {
             AgentProfile(
                 id = it.getString("id"),
                 name = it.getString("mode_name").trim(),
@@ -359,7 +360,7 @@ object SettingsFile {
             theme = text("theme", current.theme),
         )
         for (p in usable) {
-            val url = p.getString("url")
+            val url = p.getString("url").let { if (p.getString("dialect") == "openai_realtime") it.replace(Regex("^http"), "ws") else it }
             val profile = LlmProfile(
                 id = p.getString("id"),
                 name = s.freeName(p.getString("name").replace(ON_THIS_PC, "$1 (Termux)").ifBlank { defaultName(url) }),

@@ -181,7 +181,7 @@
     <string name="import_confirm">지금 설정과 에이전트·모델 프로필을 이 파일의 내용으로 바꿀까요?</string>
     <string name="no_file_picker">이 기기에는 파일을 고르는 앱이 없습니다.</string>
     <string name="import_failed">MiniSkydive 설정 파일이 아니거나 내용이 손상되었습니다.</string>
-    <string name="import_skipped">실시간 음성 모델 프로필 %1$d개와 이를 쓰는 에이전트는 Windows 버전에서만 쓸 수 있어 제외했습니다.</string>
+    <string name="import_skipped">Gemini Live 프로필 %1$d개와 이를 쓰는 에이전트는 제외했습니다. Gemini Live 모델은 소리로만 답해서, 할 일을 글로 받아야 하는 이 앱에서 쓸 수 없습니다.</string>
     <string name="import_unfinished">설정을 불러왔습니다. \'%1$s\'의 API 주소와 모델을 확인해 주세요.</string>
     <string name="export_failed">파일을 저장하지 못했습니다: %1$s</string>
     <string name="export_done">설정을 내보냈습니다</string>
