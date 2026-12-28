@@ -22,7 +22,7 @@ from ..agent.team import AgentTeam, config_of
 from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
 from ..config import ModeProfile
 from ..context.history_store import HistoryStore
-from ..types import ActionCommand, EngineEvent, ScreenFrame
+from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
 if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
@@ -406,6 +406,21 @@ class TaskCrew:
         """This was said to MiniSkydive."""
         self.session.runtime.history.log_user_input(text, source="task manager")
         self._news.append(f'- The user said: "{text}"')
+
+    def works_in(self, window: int) -> bool:
+        """Whether one of the tasks is at work in this window of the screen."""
+        return self.room.owner(window) in {lead.name for lead in (self.default, *self._leads) if self._works(lead)}
+
+    def did(self, text: str, done: ActionResult) -> None:
+        """The user has said this, and it was done at once, beside the tasks. Whoever hears their next request has to know."""
+        history = self.session.runtime.history
+        history.log_user_input(text, source="quick action")
+        history.log_actions(1, done.command.raw, [done])
+        news = f'The user said: "{text}". That was done at once, with `{done.command.raw}`'
+        self._news.append(f"- {news}")
+        if self.manager is not None:
+            self.manager.memory.append_user(f"{news}, and nothing is left to do.", tag="quick_action")
+            self.manager.memory.append_assistant('{"do": []}', tag="quick_action_reply")
 
     async def _appoint(self) -> None:
         owner = self.session.runtime

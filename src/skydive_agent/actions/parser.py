@@ -815,10 +815,12 @@ def match_quick_open(text: str, *, target: str | None = None, whole: bool = Fals
     """What the user has given a name, and asks for by it. `whole`: only if they ask for nothing else."""
     if _resolve_instant_target(target) != "windows":
         return None  # the names are for the programs of this PC
-    from ..context.saved_notes import quick_opens  # not above: `context` imports this module
+    from ..context.saved_notes import is_action, quick_opens  # not above: `context` imports this module
 
     text = text.strip()
     for name, what in sorted(quick_opens().items(), key=lambda item: -len(item[0])):
+        if is_action(what):  # nothing to open, see `quick_actions`
+            continue
         said = r"\s*".join(map(re.escape, "".join(name.split()))) + r"(?![a-z0-9])"
         named = re.compile(said, re.IGNORECASE).match(text, _KO_LEAD_RE.match(text).end())  # type: ignore[union-attr]
         opens = _KO_OPEN_RE.match(text, named.end()) if named else None

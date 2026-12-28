@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 import math
 import re
@@ -28,6 +29,7 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..actions import quick_actions
 from ..actions.esc_monitor import GlobalEscMonitor, expect_client_esc
 from ..actions.executor import (
     ActionExecutor,
@@ -97,6 +99,7 @@ _STOP_PHRASE_RE = re.compile(
     r"|(?:stop|cancel)(?: (?:it|that|this|now))?|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)\W*",
     re.IGNORECASE,
 )
+_AGAIN_RE = re.compile(r"더|다시|again|more|再")  # said after a quick action, this wants it once more
 _CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\uac00-\ud7a3]")
 
 
@@ -448,7 +451,8 @@ class _SkydiveWireExecutor:
             return await self._alone.open(cmd, self._local_executor().execute)
         return await self._local_executor().execute(cmd, frame)
 
-    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None, *, beside: bool = False) -> ActionResult:
+        """`beside`: the user asked for it while the task goes on, so it has nothing to do with the window of that."""
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -483,7 +487,7 @@ class _SkydiveWireExecutor:
 
         if verb not in ("wait", "done"):
             self._session._calculator.typed = ""  # this may change what the calculator holds
-            if self._alone is not None:
+            if self._alone is not None and not beside:
                 if verb in ("type", "press", "hotkey", "rhythm") and not self._session.crew.shares():
                     try:
                         await self._alone.before_typing(self._runtime.goal_at)
@@ -1308,7 +1312,7 @@ class SkydiveAppSession:
                     else:
                         self._consecutive_watch_noops = 0
                 elif self.runtime.cfg.agent.show_thoughts:
-                    await self.emit("step", verb=verb, keys="+".join((ev.data.get("args") or {}).get("keys") or ()))
+                    await self.emit("step", verb=verb, keys="+".join(dict.fromkeys((ev.data.get("args") or {}).get("keys") or ())))
                 if verb != "noop":
                     await self.set_label("Working", detail="Action")
             elif ev.type == "thought":
@@ -1421,6 +1425,7 @@ class SkydiveAppSession:
             not self._voice_goal
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
+            or not self._busy and self.runtime.quick_action(text)  # "아래로" and once more "아래로" are two
         ):
             return text
         silence = started_at - self._voice_ended_at
@@ -1430,6 +1435,36 @@ class SkydiveAppSession:
         ):
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
+
+    @property
+    def _busy(self) -> bool:
+        """Something that the user has asked for is being worked on."""
+        return self.runtime._state == "running" or self.crew.takes_requests
+
+    def _done_already(self, goal: str, added: str) -> bool:
+        """The first part of `goal` was a quick action, and what they `added` is the rest of the same words: "뒤로", "가 줘"."""
+        quick = self.runtime.quick_action
+        return goal != added and not _AGAIN_RE.search(added) and quick(self._voice_goal) is not None and quick(goal) is not None
+
+    async def _act_beside(self, text: str) -> bool:
+        """Do a quick action while tasks go on, without ending or asking any of them. False = it is not one for that."""
+        wish = self.runtime.quick_action(text) if self._busy and not _STOP_PHRASE_RE.fullmatch(text) else None
+        if wish is None or not wish.is_sound and not self.crew.takes_requests:  # alone, the AI may be at work in that very window
+            return False
+        agent, execute = self.runtime.cfg.agent, functools.partial(self._wire_executor._execute, beside=True)
+        try:
+            async with asyncio.timeout(1.0) as waiting, contextlib.nullcontext() if wish.is_sound else self.crew.room.turn(None):
+                waiting.reschedule(None)  # it has its turn
+                quick = await asyncio.to_thread(quick_actions.aim, wish, agent.coord_space)
+                if quick is None or quick.window and self.crew.works_in(quick.window):
+                    return False
+                done = await quick_actions.act(quick, execute, dry_run=agent.dry_run)
+        except TimeoutError:  # a lead holds a key down or plays a song
+            return False
+        if done.ok:
+            print("[QUICK] Done beside the tasks", flush=True)
+            self.crew.did(text, done)
+        return done.ok
 
     async def _agents_done(self, request: str, reports: str, lead: Lead | None = None) -> None:
         """Have the lead of the task tell the user the result, once it does nothing else and nothing is being said."""
@@ -1603,6 +1638,8 @@ class SkydiveAppSession:
                     return
                 if await self._dictate(whole, started_at=self._speech_started_at, continues=whole != partial):
                     return
+                if self.runtime.quick_action(whole):
+                    return  # it is done once they have stopped speaking, and the model must not begin on it
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
@@ -1698,6 +1735,11 @@ class SkydiveAppSession:
                         if goal != transcript and self._listener.awaits_rest:  # here it is, and the limits count anew
                             self._voice_began_at = started_at
                         self._listener.awaits_rest = False  # also if it was stopped while it waited
+                        if self._done_already(goal, transcript):
+                            self._voice_ended_at = ended_at
+                            return await self._settle_label()
+                        if await self._act_beside(goal):
+                            return
                         # The rest of a command goes where its first part went
                         if goal == transcript:
                             self._voice_sure = sure
@@ -1963,7 +2005,7 @@ class SkydiveAppSession:
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
-            if text and not await self._to_task_manager(text):
+            if text and not await self._act_beside(text) and not await self._to_task_manager(text):
                 await self._start_task(text, source="text")
             return
 
