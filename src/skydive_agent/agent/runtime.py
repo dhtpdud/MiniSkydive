@@ -7,6 +7,7 @@ c) Shared 32K KV-cache memory (immutable system prompt + append-only timestamped
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import io
 import json
@@ -68,6 +69,8 @@ _LOOKUP_VERBS = frozenset({"open_skill", "find_old", "monitor"})  # The model ne
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
+_REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as long as the screen changes
+_MOVING_VERBS = frozenset({"click", "double_click", "right_click", "scroll"})  # What else is on the screen may be elsewhere after it
 _REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
@@ -86,11 +89,18 @@ _NO_GUI_OUTPUT = (
     "or `remember`/`forget` lines + `done \"saved\"` when that is all the user asks for, "
 )
 _GAME_KEYS = "in a real-time game up to 5 `press` lines"  # The worker already runs every line of a reply in turn
-_FAST_OUTPUT = (
-    f"Emit exactly one GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}), "
-    + _NO_GUI_OUTPUT
+_FAST_REST = (
+    _NO_GUI_OUTPUT
     + "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you "
     "(never output `noop` to a direct user request). No thinking or prose."
+)
+_ONE_OUTPUT = f"Emit exactly one GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}), " + _FAST_REST
+_FAST_OUTPUT = (  # only for Windows, where `_breaks_off` can look at the screen in between
+    f"Emit the next GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}) and, on the lines after it, "
+    "those that this screenshot already settles, up to 6 in all: `type` into the field you click, the other fields and boxes in view, "
+    "the same `scroll` again to zoom or go far. Stop before one whose target is not in view yet or depends on what comes up, "
+    "and give one that sends, submits, pays or deletes a reply of its own, "
+    + _FAST_REST
 )
 _DEEP_OUTPUT = (
     "Think first, then emit exactly one GUI command (with `standby` on the line before it if sound will play, "
@@ -112,6 +122,7 @@ _MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
 _CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the real result still to come
 _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
 _CLICK_QUIET_S = 0.04  # How long it must hold still
+_FOCUS_S = 0.1  # So long a command waits for what the one before it in the same reply does: for the focus, or for what comes up
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
 
@@ -139,12 +150,12 @@ def _changed_share(a: Image.Image, b: Image.Image) -> float:
     return sum(diff[17:]) / sum(diff)
 
 
-def _looks_different(a: ScreenFrame, b: ScreenFrame) -> bool:
+def _looks_different(a: ScreenFrame, b: ScreenFrame, share: float) -> bool:
     if a.jpeg_bytes == b.jpeg_bytes:
         return False
     try:
         with Image.open(io.BytesIO(a.jpeg_bytes)) as im_a, Image.open(io.BytesIO(b.jpeg_bytes)) as im_b:
-            return im_a.size != im_b.size or _changed_share(im_a.convert("L"), im_b.convert("L")) >= _KEYS_MOVED
+            return im_a.size != im_b.size or _changed_share(im_a.convert("L"), im_b.convert("L")) >= share
     except OSError:  # a broken picture proves no progress
         return False
 
@@ -435,6 +446,11 @@ class SkyDiveRuntime:
         """Keep Message 0 aligned with the active resolved device target, the user's instructions and the saved notes."""
         return self.memory.set_system_prompt(self._system_prompt())
 
+    async def get_ready(self) -> None:
+        """The user is about to ask for something."""
+        with contextlib.suppress(Exception):  # then the request itself will say what is wrong
+            await self.llm.get_ready([{"role": "system", "content": self.memory.system_prompt}], deep=self.cfg.agent.mode == "deep")
+
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
             return DryRunExecutor()
@@ -597,6 +613,29 @@ class SkyDiveRuntime:
                     await asyncio.sleep(max_s)  # Ended by the timeout
         except TimeoutError:
             pass
+
+    async def _glance(self) -> Image.Image | None:
+        """The screen in small, to notice that it is no longer the one that a reply was made for."""
+        if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run and self._resolved_target() == "windows":
+            with contextlib.suppress(Exception):  # then the reply is carried out without comparing
+                return await asyncio.to_thread(capture_windows_thumbnail, self.looks_at)
+        return None
+
+    async def _breaks_off(self, last: ActionResult, cmd: ActionCommand, seen: Image.Image | None) -> str:
+        """Why `cmd` must not follow `last` in the same reply, "" = it may. The model chose it without seeing what `last` did."""
+        if not last.ok:
+            return f"`{last.command.raw}` failed"
+        both = {last.command.verb, cmd.verb}
+        if (cmd.verb in _NON_GUI_VERBS | {"wait", "move", "rhythm"}  # `rhythm` follows the click that starts the song
+                or both == {"press"} or both <= {"stroke", "circle", "ellipse"}  # a game or a drawing: these change the screen
+                or cmd.raw == last.command.raw and cmd.verb in _REPEATED_VERBS):
+            return ""
+        if last.command.verb in ("open_app", "open_url"):  # typing would go to the window that is still in front
+            return f"what `{last.command.raw}` opens has not been seen yet"
+        if last.command.verb == "hotkey" or _MOVING_VERBS & both:  # keys sent at once may still go to the field before
+            await asyncio.sleep(min(_FOCUS_S, self.cfg.agent.post_action_settle_ms / 1000.0))
+        now = await self._glance() if seen else None
+        return "the screen has changed" if now and _changed_share(seen, now) >= _CLICK_MIN_CHANGE else ""
 
     def _look_at_monitor(self, cmd: ActionCommand) -> ActionResult:
         """The `monitor` command. Until the task ends or gives it again, all screenshots are of that monitor."""
@@ -1374,7 +1413,7 @@ class SkyDiveRuntime:
             pending_fast_summary = ""
             post_action_stale_note = ""
             recent_signatures: list[str] = []
-            recent_key_frames: list[ScreenFrame | None] = []  # the screen after each of them, None = it was not only keys
+            recent_key_frames: list[ScreenFrame | None] = []  # the screen after each of them, None = it was not only `_REPEATED_VERBS`
             consecutive_waits = 0
             from_reflect = False
             post_think_frames: list[ScreenFrame] = []
@@ -1385,12 +1424,14 @@ class SkyDiveRuntime:
             def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
                 """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0.
 
-                Repeated keys only count if the screen is back to what it was one cycle ago: in a game or a list,
-                pressing the same key again gets somewhere.
+                Repeated keys and scrolling only count if the screen is back to what it was one cycle ago: in a game or a list,
+                doing the same again gets somewhere.
                 """
                 for k in (1, 2, 3):
                     if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
-                        if None in key_frames[-2 * k :] or not _looks_different(key_frames[-1 - k], key_frames[-1]):
+                        # A spinner or small ad beside it must not hide that scrolling moves nothing
+                        share = _SCREEN_STILL if any("scroll" in s for s in sigs[-k:]) else _KEYS_MOVED
+                        if None in key_frames[-2 * k :] or not _looks_different(key_frames[-1 - k], key_frames[-1], share):
                             return k
                 return 0
 
@@ -1429,7 +1470,7 @@ class SkyDiveRuntime:
                 shows = self.cfg.agent.show_thoughts and not proactive_watch and not early_partial
                 on_thought = self.llm.on_thought = self._emit_thought if shows else None
                 mode_tag = "[MODE: DEEP_ACTION]" if deep else "[MODE: FAST_ACTION]"
-                output_rule = _DEEP_OUTPUT if deep else _FAST_OUTPUT
+                output_rule = _DEEP_OUTPUT if deep else _FAST_OUTPUT if self._resolved_target() == "windows" else _ONE_OUTPUT
                 if step == 1 and keeps_routes and saved_notes.skills():
                     output_rule += _SKILL_RULE
                 if deep and self.cfg.llm.reflect_reasoning_effort == "none":  # it would think aloud, between the commands
@@ -1655,16 +1696,24 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
                 refused = False
+                left_out = ""  # what tells the model that the rest of its reply was not carried out
                 asked_at = time.monotonic()
 
                 async def executor_worker() -> None:
-                    nonlocal ordered, refused
+                    nonlocal ordered, refused, left_out
+                    seen = await self._glance()  # what the reply is made for, taken while the model is at work
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
                         if self._cancel_event.is_set() or refused or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
                             continue  # what follows a look-up was chosen without seeing what it finds
+                        if cmd.verb != "mouse_up":  # always let through, or the button would stay pressed
+                            last = next((r for r in reversed(step_results) if r.command.verb not in _NON_GUI_VERBS | {"wait"}), None)
+                            if not left_out and last is not None and (why := await self._breaks_off(last, cmd, seen)):
+                                left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}"
+                            if left_out or self._cancel_event.is_set():
+                                continue
                         if step_results and step_results[-1].command.verb == "quick_open" and not step_results[-1].ok:
                             continue  # or the `open_app` after it opens the wrong app once more
                         if cmd.verb == "background" and (ordered or not may_order):
@@ -1822,6 +1871,8 @@ class SkyDiveRuntime:
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 if refused:
                     raw_action_text += "\n# background was NOT started, and the lines after it were left out"
+                if left_out:
+                    raw_action_text += f"\n# {left_out}"
                 m = _ROUTE_USED_RE.search(raw_action_text) if keeps_routes else None
                 if m and f"#{int(m[1])}" in self._routes_shown:
                     self._route_in_use = int(m[1])
@@ -1894,8 +1945,8 @@ class SkyDiveRuntime:
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 # Keys that did not get through have moved nothing, whatever else moves on the screen
-                only_keys = bool(gui_verbs & _KEY_VERBS) and gui_verbs <= _KEY_VERBS | {"wait"} and all(r.ok for r in step_results)
-                playing = only_keys and any(r.command.verb in _KEY_VERBS and hold_ms(r.command.args) for r in step_results)
+                may_repeat = bool(gui_verbs & _REPEATED_VERBS) and gui_verbs <= _REPEATED_VERBS | {"wait"} and all(r.ok for r in step_results)
+                playing = may_repeat and any(r.command.verb in _KEY_VERBS and hold_ms(r.command.args) for r in step_results)
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
@@ -1930,7 +1981,7 @@ class SkyDiveRuntime:
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
-                key_frame = post_frame if only_keys and post_frame_fresh else None
+                key_frame = post_frame if may_repeat and post_frame_fresh else None
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait and not other_monitor:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1980,7 +2031,7 @@ class SkyDiveRuntime:
                     # In deep mode the planner already sees every step
                     or (not deep and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     # `wait` and games hold the burst cap back, so clicks between waits would never reach the planner
-                    or (not deep and step - planned_at >= 3 * self.cfg.agent.fast_burst_max_steps)
+                    or (not deep and step - planned_at >= 1.5 * self.cfg.agent.fast_burst_max_steps)
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
 

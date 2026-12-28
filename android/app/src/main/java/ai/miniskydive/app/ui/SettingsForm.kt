@@ -143,7 +143,9 @@ class SettingsForm(
         showers += { getKey.visibility = if (keyPage() == null) View.GONE else View.VISIBLE }
         addView(rowOf(models, test, getKey))
         addView(status)
-        val efforts = listOf(R.string.effort_none, R.string.effort_low, R.string.effort_medium, R.string.effort_high).map(ui::getString)
+        val efforts = listOf(
+            R.string.effort_none, R.string.effort_low, R.string.effort_medium, R.string.effort_high, R.string.effort_xhigh, R.string.effort_max,
+        ).map(ui::getString)
         addView(choice(R.string.lbl_effort, { efforts }, { EFFORTS.indexOf(edited.effort) }) { edit(edited.copy(effort = EFFORTS[it])) })
         addView(switch(R.string.lbl_web_search, { edited.webSearch }) { edit(edited.copy(webSearch = it)) }.also {
             showers += { it.visibility = if (draft.config(edited).isClaude) View.VISIBLE else View.GONE }

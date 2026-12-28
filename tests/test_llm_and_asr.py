@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from skydive_agent.config import LLMConfig
+from skydive_agent.context.saved_notes import HEADER
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
 
@@ -117,6 +118,7 @@ import json
 import httpx
 
 from skydive_agent.config import LLMConfig, load_config
+from skydive_agent.context.saved_notes import HEADER
 from skydive_agent.llm.client import UnifiedDualModeLLM
 
 
@@ -640,6 +642,29 @@ def _color_jpeg(rgb: tuple[int, int, int]) -> bytes:
     buf = BytesIO()
     Image.new("RGB", (320, 180), rgb).save(buf, format="JPEG", quality=60)
     return buf.getvalue()
+
+
+def test_only_who_is_set_to_the_least_effort_is_told_to_hardly_think():
+    def told(url="claude-code://local", model="claude-sonnet-5-6", *, acts, plans, system="SYSTEM"):
+        def cfg(effort, **more):
+            return LLMConfig(dialect="openai", base_url=url, model=model, instructions="Be kind.", reflect_reasoning_effort=effort, **more)
+
+        llm = UnifiedDualModeLLM(cfg(plans, fast=cfg(acts) if acts else None))
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": "go"}]
+        payloads = llm.clients()[-1].build_fast_action_payload(messages, llm._acting_effort()), llm.build_low_reflect_payload(messages)
+        asyncio.run(llm.aclose())
+        return [("Hardly think" in p["messages"][0]["content"], p["reasoning_effort"]) for p in payloads], payloads[0]["messages"][0]["content"]
+
+    assert told(acts="none", plans="high")[0] == [(True, "low"), (False, "high")]
+    assert told(acts="low", plans="none")[0] == [(False, "low"), (True, "low")]
+    assert told(acts="none", plans="none", model="claude-sonnet-5-6[1m]", url="https://api.anthropic.com/v1")[0] == [(True, "low")] * 2
+    assert told(acts="low", plans="low")[0] == [(False, "low")] * 2
+    assert told(acts=None, plans="low")[0] == [(False, "low")] * 2  # nobody has chosen it there
+    assert told(acts="none", plans="none", model="claude-opus-5-6")[0] == [(False, "low")] * 2
+    assert told(acts="none", plans="none", url="https://openrouter.ai/api/v1")[0] == [(False, "none")] * 2
+    # Before the saved notes: what follows them is no longer in the system prompt of Claude Code
+    system = told(acts="none", plans="low", system=f"SYSTEM{HEADER}M1 a fact")[1]
+    assert system.index("Hardly think") < system.index(HEADER) < system.index("M1 a fact") < system.index("Be kind.")
 
 
 def test_consecutive_waits_stay_in_fast_loop_without_false_cycle_reflect(tmp_path: Path) -> None:

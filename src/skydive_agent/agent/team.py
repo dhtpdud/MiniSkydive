@@ -191,6 +191,12 @@ class _Helper(SkyDiveRuntime):
     async def _wait_for_click_result(self) -> None:
         await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
+    async def _glance(self) -> Image.Image | None:
+        with contextlib.suppress(Exception):
+            frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
+            return Image.open(io.BytesIO(frame.jpeg_bytes)).convert("L")
+        return None
+
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         frame, _fresh = await self._capture_post_action_frame(label, fresh_after=0.0)
         return frame

@@ -14,7 +14,7 @@ from ..config import LLMConfig, sanitize_api_token
 from .client import UnifiedDualModeLLM
 from .realtime_bridge import probe_realtime, resolve_realtime_provider
 
-EFFORTS = ("none", "low", "medium", "high")
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 class Preset(NamedTuple):

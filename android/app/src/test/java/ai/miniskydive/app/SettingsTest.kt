@@ -107,7 +107,7 @@ class SettingsTest {
             "common_instructions": "짧게\n말해", "asr_mode": "http", "wake_enabled": "1", "wake_words": "스카이, hey sky", "wake_idle": "60",
             "wake_standby": "0", "keep_requests": true, "route_min_actions": 2, "route_max_mb": 5, "theme": "dark", "virtual_cursor": true},
             "profiles": [
-            {"id": "p1", "name": "Claude", "dialect": "openai", "url": "https://api.anthropic.com/v1", "model": "claude-opus-5-6", "effort": "high",
+            {"id": "p1", "name": "Claude", "dialect": "openai", "url": "https://api.anthropic.com/v1", "model": "claude-opus-5-6", "effort": "max",
              "web_search": "1", "instructions": "", "token": "k1"},
             {"id": "p2", "name": "Live", "dialect": "gemini_live", "url": "wss://x.example", "model": "m", "effort": "", "web_search": "0", "instructions": ""}]}"""
         val (s, skipped) = SettingsFile.read(file, AgentSettings())
@@ -118,6 +118,7 @@ class SettingsTest {
         assertEquals("remote", s.asrMode)
         assertEquals(listOf("스카이", "hey sky"), s.wakeWords)
         assertEquals("k1", s.acting.key)
+        assertEquals("max", s.acting.effort)
         assertEquals(60.0, s.idleTimeoutS, 0.0)
 
         val withoutKeys = SettingsFile.write(s, withKeys = false)

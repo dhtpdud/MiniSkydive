@@ -2,7 +2,8 @@
 
 `claude -p` prints the same stream events as Anthropic's Messages API, so this answers the API client's requests with them.
 Each request gets a process of its own, because the app sends its whole history every time and also rewrites it. A process
-takes over a second to start, so a spare one waits for the next request.
+takes over a second to start, so a spare one waits for the next request. A POST to /ready, with the same body as a request,
+has one start before there is anything to ask.
 """
 from __future__ import annotations
 
@@ -115,6 +116,7 @@ def _error_text(result: dict[str, Any]) -> str:
 class ClaudeCodeTransport(httpx.AsyncBaseTransport):
     def __init__(self) -> None:
         self._spares: dict[Key, asyncio.subprocess.Process] = {}
+        self._starting: set[Key] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._dir: tempfile.TemporaryDirectory[str] | None = None
 
@@ -122,7 +124,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         if request.url.path == "/models":
             names = await self._model_names(request.extensions.get("timeout", {}).get("read"))
             return httpx.Response(200, json={"data": [{"id": name} for name in names]})
-        if request.url.path != "/messages":
+        if request.url.path not in ("/messages", "/ready"):
             return httpx.Response(404)
         body = json.loads(await request.aread())
         if not re.fullmatch(r"\w[\w.:/@\[\]-]*", body["model"]):  # goes on a command line
@@ -133,7 +135,11 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
             body["messages"].insert(0, {"role": "user", "content": [{"type": "text", "text": text}]})
         if "[MODE: " in system:
             system += _NO_TOOLS
-        proc = await self._take((body["model"], (body.get("output_config") or {}).get("effort", ""), system))
+        key = (body["model"], (body.get("output_config") or {}).get("effort", ""), system)
+        if request.url.path == "/ready":
+            self._background(self._keep_spare(key))
+            return httpx.Response(200)
+        proc = await self._take(key)
         events = _events(proc, request.extensions.get("timeout", {}).get("read"), body["stream"])
         try:
             assert proc.stdin
@@ -192,14 +198,20 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         return proc
 
     async def _keep_spare(self, key: Key) -> None:
-        with suppress(OSError, httpx.ConnectError):  # the next request will say what is wrong
-            proc = await self._start(key)
-            if key in self._spares:  # two requests came at once
-                return self.finish(proc)
-            self._spares[key] = proc
+        spare = self._spares.get(key)
+        if key in self._starting or spare is not None and spare.returncode is None:
+            return
+        self._spares.pop(key, None)
+        self._starting.add(key)
+        try:
+            self._spares[key] = proc = await self._start(key)
             asyncio.get_running_loop().call_later(_SPARE_S, self._expire, key, proc)
             while len(self._spares) > _SPARES:
                 self.finish(self._spares.pop(next(iter(self._spares))))
+        except (OSError, httpx.ConnectError):
+            pass  # the next request will say what is wrong
+        finally:
+            self._starting.discard(key)
 
     def _expire(self, key: Key, proc: asyncio.subprocess.Process) -> None:
         if self._spares.get(key) is proc:

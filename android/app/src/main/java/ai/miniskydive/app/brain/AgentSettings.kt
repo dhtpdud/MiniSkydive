@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-val EFFORTS = listOf("none", "low", "medium", "high")
+val EFFORTS = listOf("none", "low", "medium", "high", "xhigh", "max")
 
 /** `model` blank = the user picks from the server's own list; it must accept images. */
 data class Preset(

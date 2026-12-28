@@ -18,7 +18,7 @@ api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 4096
 reflect_max_tokens = 6144
-reflect_reasoning_effort = "low"  # none (off) | low | medium | high
+reflect_reasoning_effort = "low"  # none (off; Claude Sonnet 5.6 is asked to hardly think) | low | medium | high | xhigh | max
 instructions = ""  # your own words for this model, such as a personality
 web_search = false  # Claude only: it may search the web on Anthropic's servers, which costs extra
 
@@ -86,7 +86,7 @@ common_instructions = ""  # your own words for every model, such as "ask before 
 own_screen = true  # Windows: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours. You close it, with its window
 max_tasks = 1  # Windows: the most tasks at the same time, each led by an agent of its own; 1 = one at a time, and a new request stops what the AI is doing on your screen
 max_agents = 3  # Windows: the most sub-agents at work at once, for all tasks together (web pages, files, and apps on that screen), 0 = none, the AI does it alone, one job after another. More use more tokens, and more VRAM with a local model
-fast_burst_max_steps = 12
+fast_burst_max_steps = 24
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
 dry_run = false

@@ -773,6 +773,23 @@ def test_realtime_mode_shows_that_it_is_on_standby(tmp_path):
     asyncio.run(run())
 
 
+def test_the_ai_gets_ready_as_soon_as_the_user_speaks(tmp_path):
+    async def run():
+        session, started = _session(tmp_path, wake=False)
+        ready = []
+
+        class LLM:
+            async def get_ready(self, messages, *, deep):
+                ready.append((messages[0]["role"], deep, len(started)))
+                raise OSError("no such program")  # the request will say so
+
+        session.runtime.llm = LLM()
+        await _say(session, "open it")
+        assert ready == [("system", False, 0)] and started == ["open it"]
+
+    asyncio.run(run())
+
+
 def test_the_model_is_told_about_standby_in_every_mode():
     for prompt in (*(build_system_prompt(t) for t in ("macos", "windows", "linux", "android")), _FAST_OUTPUT,
                    build_realtime_system_prompt()):

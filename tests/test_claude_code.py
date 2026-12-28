@@ -108,6 +108,16 @@ async def _act(llm, messages, heard=None):
     return heard
 
 
+def test_the_deepest_effort_reaches_claude_code(started):
+    async def run():
+        llm = _llm(reflect_reasoning_effort="max")
+        report = json.loads((await llm.reflect_low_thinking(_ask("report"))).content)
+        await llm.aclose()
+        return report["args"]["--effort"]
+
+    assert asyncio.run(run()) == "max"
+
+
 def test_a_live_switch_to_claude_code_streams_actions_and_returns_plans(started, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-would-be-billed")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://elsewhere.example")
@@ -243,6 +253,69 @@ def test_the_next_request_finds_a_process_waiting(started, monkeypatch):
         await llm.aclose()
 
     asyncio.run(run())
+    assert all(p.returncode is not None for p in started)
+
+
+def test_a_process_starts_before_the_first_request(started):
+    async def run():
+        llm = _llm(reflect_reasoning_effort="high", fast=LLMConfig(
+            dialect="openai", base_url="claude-code://local", model="sonnet", reflect_reasoning_effort="low"))
+        for _ in range(3):  # with every sentence that the user begins
+            await llm.get_ready(_ask("")[:1])
+        while not started:
+            await asyncio.sleep(0.05)
+        await llm.get_ready(_ask("")[:1])
+        await asyncio.sleep(0.2)
+        assert len(started) == 1
+        await _act(llm, _ask("go"))
+        await asyncio.wait_for(started[0].wait(), 5)  # it has answered
+
+        while len(started) < 2:
+            await asyncio.sleep(0.05)
+        started[1].kill()
+        await started[1].wait()
+        await llm.get_ready(_ask("")[:1])
+        while len(started) < 3:  # instead of the dead one
+            await asyncio.sleep(0.05)
+        await llm.get_ready(_ask("")[:1], deep=True)
+        while len(started) < 4:
+            await asyncio.sleep(0.05)
+        async for _ in llm.stream_deep_action(_ask("go")):
+            pass
+        await asyncio.wait_for(started[3].wait(), 5)
+        await llm.aclose()
+
+        other = _llm(base_url="https://api.example.com/v1")
+        await other.get_ready(_ask("")[:1])  # nothing to start, and nobody to ask
+        await other.aclose()
+
+    asyncio.run(run())
+
+
+def test_the_app_has_a_process_waiting_when_the_user_asks(started, tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.llm = LLMConfig(dialect="openai", base_url="claude-code://local", model="sonnet")
+    rt = SkyDiveRuntime(cfg, asr=MockASR("x"), history=HistoryStore(tmp_path, session_id="t"))
+
+    def until(count):
+        deadline = time.monotonic() + 10
+        while len(started) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return len(started)
+
+    with TestClient(create_app(runtime=rt)) as client, client.websocket_connect("/v1/session") as ws:
+        ws.send_json({"type": "session.create", "data": {"displays": [], "modes": ["dry-run"], "mode": "dry-run"}})
+        assert until(1) == 1
+        started[0].kill()  # as when it has waited too long
+        while started[0].returncode is None:
+            time.sleep(0.05)
+        ws.send_json({"type": "input.text.begin", "data": {}})
+        assert until(2) == 2
+        ws.send_json({"type": "input.text.append", "data": {"text": "go"}})
+        assert until(3) == 3  # the next one waiting: the second has the request
+        while started[1].returncode is None:
+            time.sleep(0.05)
     assert all(p.returncode is not None for p in started)
 
 

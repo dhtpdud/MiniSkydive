@@ -74,7 +74,7 @@ def add_parser(sub: Any) -> None:
                 p.add_argument("--url", help="Address of the API")
                 p.add_argument("--model")
                 p.add_argument("--dialect", choices=DIALECTS, help="How the server is spoken to (default: openai)")
-                p.add_argument("--effort", choices=EFFORTS, help="How much the model thinks")
+                p.add_argument("--effort", choices=EFFORTS, help="How much the model thinks (none: off, or as little as it can)")
                 p.add_argument("--web-search", choices=("on", "off"), help="Claude only")
                 p.add_argument("--key", action="store_true", help="Ask for the API key, or read it from standard input")
             else:

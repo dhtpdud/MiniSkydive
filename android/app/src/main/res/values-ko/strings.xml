@@ -69,6 +69,8 @@
     <string name="effort_low">낮음</string>
     <string name="effort_medium">중간</string>
     <string name="effort_high">높음</string>
+    <string name="effort_xhigh">매우 높음</string>
+    <string name="effort_max">최대</string>
     <string name="lbl_web_search">웹 검색</string>
     <string name="lbl_instructions">프로필 지침</string>
     <string name="ph_instructions">예: 게임에서는 상대의 다음 수부터 생각해.</string>

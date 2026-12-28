@@ -70,6 +70,8 @@
     <string name="effort_low">低</string>
     <string name="effort_medium">中</string>
     <string name="effort_high">高</string>
+    <string name="effort_xhigh">极高</string>
+    <string name="effort_max">最高</string>
     <string name="lbl_web_search">联网搜索</string>
     <string name="lbl_instructions">配置指令</string>
     <string name="ph_instructions">例如：玩游戏时先考虑对手的下一步。</string>
