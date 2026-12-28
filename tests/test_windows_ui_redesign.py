@@ -552,6 +552,7 @@ def test_an_exported_file_brings_every_setting_to_another_computer(monkeypatch, 
     old = _backup_client(monkeypatch, path, _two_profiles())
     old.theme_pref, old.ui_language_pref, old.show_in_recordings, old.keep_requests_enabled = "glass", "ko", False, True
     old.route_min_actions, old.route_max_mb, old._export_keys = 5, 50, True  # config.toml may hold any number
+    old.read_controls, old.hide_secrets, old.daily_limit_usd = False, False, 7.5
     old._export_settings()
 
     saved = {}
@@ -564,6 +565,9 @@ def test_an_exported_file_brings_every_setting_to_another_computer(monkeypatch, 
     assert (saved["theme"], saved["ui_language"], saved["show_in_recordings"], saved["route_min_actions"]) == ("glass", "ko", False, 5)
     assert (new.theme_pref, new.ui_language_pref, new.keep_requests_enabled) == ("glass", "ko", True)
     recorders.assert_called_once_with(False)
+    safety = {"read_controls": False, "hide_secrets": False, "confirm_actions": True, "daily_limit_usd": 7.5}
+    assert {k: saved[k] for k in safety} == {k: getattr(new, k) for k in safety} == safety
+    assert safety.items() <= new._post_config.call_args.args[0].items()
     payload = new._post_config.call_args.args[0]  # one request, or the brain's old answer could undo half of it
     assert new._post_config.call_count == 1 and payload["keep_requests"] is True and payload["route_min_actions"] == 5
     assert (payload["token"], payload["fast_llm"]["token"], payload["asr"]["api_key"]) == ("sk-claude", "sk-groq", "sk-speech")
@@ -631,6 +635,9 @@ def test_the_speech_key_stays_with_its_server_even_if_only_the_brain_knows_it():
     lambda d: json.dumps({**d, "settings": {**d["settings"], "wake_idle": "soon"}}),
     lambda d: json.dumps({**d, "settings": {**d["settings"], "virtual_cursor": "yes"}}),
     lambda d: json.dumps({**d, "settings": {**d["settings"], "route_max_mb": "10"}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "daily_limit_usd": float("nan")}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "daily_limit_usd": -1}}),
+    lambda d: json.dumps({**d, "settings": {**d["settings"], "daily_limit_usd": True}}),
 ])
 def test_a_file_that_does_not_fit_changes_nothing(monkeypatch, tmp_path, change):
     path = tmp_path / "in.json"
@@ -859,6 +866,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
                                  "instructions": "신중하게", "common_instructions": "물어봐",
                                  "fast_profile": "a", "api_keys": {"a@https://api.openai.com:443": "sk-a"},
                                  "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50, "history_days": 30,
+                                 "hide_secrets": False, "daily_limit_usd": 20.0,
                                  "own_screen": "0", "max_agents": "2", "task_manager": "deep"})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
@@ -882,6 +890,62 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     assert posted[0][1]["show_thoughts"] is True
     assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
     assert posted[0][1]["history_days"] == 30
+    assert (posted[0][1]["hide_secrets"], posted[0][1]["daily_limit_usd"]) == (False, 20.0)
+    assert not {"read_controls", "confirm_actions"} & posted[0][1].keys()  # never chosen here: config.toml holds
+
+
+def test_what_the_brain_reports_is_shown(monkeypatch):
+    answer = {"history_days": 7, "read_controls": False, "confirm_actions": False, "daily_limit_usd": 2.5, "knows_price": False}
+    monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER",
+                        type("Opener", (), {"open": lambda self, url, timeout: io.BytesIO(json.dumps(answer).encode())})())
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.ws_url = "ws://127.0.0.1:1/v1/session"
+    client._sync_runtime_config_from_backend()
+    assert {k: getattr(client, k) for k in answer} == answer and client.hide_secrets is True  # an older brain says nothing of it
+
+
+def test_the_daily_limit_shows_what_is_set_and_warns_only_if_it_cannot_count():
+    from unittest.mock import MagicMock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_checkbox", "_save_settings_fn",
+                 "_post_config", "_draw_settings", "_warning"):
+        setattr(client, name, MagicMock())
+    client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
+    client.ui_language_pref, client.theme_pref = "ko", "dark"
+    client.route_min_actions, client.route_max_mb, client.history_days = 3, 10, 0
+
+    def drawn(limit, known):
+        client.daily_limit_usd, client.knows_price = limit, known
+        client._warning.reset_mock()
+        client._general_fields(MagicMock())
+        _, options, current, choose = client._segmented.call_args_list[-4].args
+        return options, current, choose, client._warning.called
+
+    options, current, choose, warned = drawn(5.0, True)  # a float, as the brain and JSON say it
+    assert options == [("0", "opt_no_limit"), ("1", "$1"), ("5", "$5"), ("10", "$10"), ("20", "$20")] and (current, warned) == ("5", False)
+    choose("20")
+    client._save_settings_fn.assert_called_once_with({"daily_limit_usd": 20.0})
+    client._post_config.assert_called_once_with({"daily_limit_usd": 20.0})
+    assert client.daily_limit_usd == 20
+    options, current, _, warned = drawn(7.5, False)
+    assert ("7.5", "$7.5") in options and (current, warned) == ("7.5", True)
+    assert drawn(0.0, False)[1::2] == ("0", False)  # nothing is counted against no limit
+
+
+@pytest.mark.parametrize(("here", "in_file", "named"), [
+    ((True, True), (False, False), {"sw_confirm_actions", "sw_hide_secrets"}), ((True, False), (True, False), set()),
+    ((False, True), (True, False), {"sw_hide_secrets"}), ((False, False), (True, True), set())])
+def test_an_import_says_which_protection_it_turns_off(monkeypatch, tmp_path, here, in_file, named):
+    path = tmp_path / "out.json"
+    client = _backup_client(monkeypatch, path, _two_profiles(), agreed=False)
+    client.confirm_actions, client.hide_secrets = in_file
+    client._export_settings()
+    client.confirm_actions, client.hide_secrets = here
+    client._import_settings()
+    question = client.dialogs.messagebox.askokcancel.call_args.args[1]
+    assert {key for key in ("sw_confirm_actions", "sw_hide_secrets") if client._t(key) in question} == named
+    assert (client.confirm_actions, client.hide_secrets) == here
 
 
 def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config_file():
@@ -958,7 +1022,7 @@ def test_switches_tell_the_brain_what_it_needs_to_know():
     client.keep_requests_enabled, client.virtual_cursor_enabled, client.route_replies_to_captions = False, True, True
     client.show_thoughts = True
     for attr, sent in (("keep_requests_enabled", {"keep_requests": True}), ("show_thoughts", {"show_thoughts": False}),
-                       ("virtual_cursor_enabled", {"virtual_cursor": False}),
+                       ("virtual_cursor_enabled", {"virtual_cursor": False}), ("hide_secrets", {"hide_secrets": False}),
                        ("route_replies_to_captions", None)):
         client._save_settings_fn.reset_mock()
         client._post_config.reset_mock()

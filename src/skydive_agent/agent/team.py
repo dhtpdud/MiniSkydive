@@ -221,6 +221,7 @@ class _Floor:
         self.board: dict[str, str] = {}
         self.made: dict[str, ModeProfile] = {}  # modes of the planners' own, for this session
         self.shown: dict[str, ModeProfile] = {}  # those of them that the user has been shown
+        self.helpers: set[_Helper] = set()  # at work now
 
 
 class AgentTeam:
@@ -243,6 +244,11 @@ class AgentTeam:
     def busy(self) -> bool:
         """Whether there is work that has not been reported to the lead yet."""
         return bool(self._orders)
+
+    @property
+    def helpers(self) -> set[_Helper]:
+        """Those at work now, for all tasks."""
+        return self._floor.helpers
 
     def disband(self) -> None:
         self._floor.teams.remove(self)
@@ -378,6 +384,7 @@ class AgentTeam:
                     if mode is not None and self._made.get(mode.name) is mode:
                         await self.tried(mode)
                     helper = _Helper(self._owner, self, name, mode)
+                    self.helpers.add(helper)
                     helper.on_event(listen)
                     async with asyncio.timeout(_JOB_S):
                         result = await helper.work(task)
@@ -391,6 +398,7 @@ class AgentTeam:
                     outcome = f"failed: {exc}"
                 finally:
                     if helper is not None:
+                        self.helpers.discard(helper)
                         await helper.aclose()
                     leaving = asyncio.create_task(self._leave(name))  # may have to wait for its turn, which Stop must not
                     self._leaving.add(leaving)

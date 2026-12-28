@@ -138,6 +138,23 @@ records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
 
+### Safety and cost settings
+
+They are under **Settings → General**, or in `config.toml` until you choose something there. A change holds at once, also for
+tasks that are running.
+
+| Setting | Name | At first |
+|---|---|---|
+| Ask before sending, paying or deleting | `confirm_actions` | on |
+| Hide passwords and card numbers in screenshots | `hide_secrets` | on |
+| Daily cost limit, in US dollars | `daily_limit_usd` | 5 (0 = none) |
+| Press buttons by their name (under **Behavior**) | `read_controls` | on |
+
+`app settings set daily_limit_usd 10` works too, and so does asking the AI. But no `app` command turns `confirm_actions` or
+`hide_secrets` off, or a web page could talk the AI into it: that is for you, in the settings window. If you import a settings
+file that turns one of them off, you are told before. This does not stop other programs on your PC, which can use the local API
+without a login.
+
 ### How long the history is kept
 
 `runs/` holds what you said, what was done and the screenshots, encrypted for your Windows account. It is kept until you

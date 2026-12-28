@@ -72,6 +72,9 @@ else:
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
+# Sent to the brain only once chosen here, so that `config.toml` holds until then, and read back
+_BRAIN_KEEPS = ("route_min_actions", "route_max_mb", "history_days",
+                "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
@@ -437,6 +440,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.route_min_actions = saved_init.get("route_min_actions", 3)
         self.route_max_mb = saved_init.get("route_max_mb", 10)
         self.history_days = saved_init.get("history_days", 0)
+        for key in ("read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd"):
+            setattr(self, key, saved_init.get(key, getattr(self, key)))
         self.echo_outputs = str(saved_init.get("echo_outputs", DEFAULT_OUTPUT))  # comma-separated ids
         self.tasks_history: list[dict[str, Any]] = []
         self._reply_expiry: float = 0.0
@@ -1470,7 +1475,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         if "keep_requests" in saved:
             cfg_payload["keep_requests"] = bool(saved["keep_requests"])
-        cfg_payload.update({key: saved[key] for key in ("route_min_actions", "route_max_mb", "history_days") if key in saved})
+        cfg_payload.update({key: saved[key] for key in _BRAIN_KEEPS if key in saved})
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
@@ -1525,8 +1530,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
         if isinstance(cfg.get("keep_requests"), bool):
             self.keep_requests_enabled = cfg["keep_requests"]
-        for key in ("route_min_actions", "route_max_mb", "history_days"):
-            if isinstance(cfg.get(key), int):
+        for key in (*_BRAIN_KEEPS, "knows_price"):
+            if isinstance(cfg.get(key), (int, float)):
                 setattr(self, key, cfg[key])
         voice = cfg.get("voice")
         if isinstance(voice, dict):

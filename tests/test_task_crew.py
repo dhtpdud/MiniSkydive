@@ -435,12 +435,19 @@ def test_every_lead_has_helpers_of_its_own_and_may_remember(tmp_path, monkeypatc
 
         await world.until(lambda: at_work() == (1, 2))  # 3 at once, for both tasks together
         food = next(t for t in world.crew._tasks if t.title == "맛집")
+        at_once = {"read_controls": False, "hide_secrets": False, "confirm_actions": False, "daily_limit_usd": 1.0}
+        for key, value in at_once.items():
+            setattr(world.runtime.cfg.agent, key, value)
+        await world.notify_config_updated()
+        working = [food.lead.runtime, *world.runtime.agents.helpers]
+        assert len(working) == 4  # what the user sets holds for all of them, not only for the next
+        assert all(getattr(rt.cfg.agent, key) == value for rt in working for key, value in at_once.items())
         await world.until(lambda: not food.lead.working)
         assert food.lead.runtime.agents.busy and world.runtime.agents.busy
         assert world.cards() == {TRAVEL: "active", "맛집": "active"}  # it goes on, although its lead only waits
         world.eaten.set()
         await world.until(lambda: world.cards()["맛집"] == "done")
-        assert at_work() == (2, 2)
+        assert at_work() == (2, 2) and len(world.runtime.agents.helpers) == 2
         report = [name for name, text in world.asked if "REPORTS FROM THE BACKGROUND" in text]
         assert set(report) == {food.lead.name} and "[맛집] 맛집 두 곳을 찾았어요" in world.said()
         assert "해산물을 좋아함" in world.runtime.memory.system_prompt  # everybody knows what one has been told to remember

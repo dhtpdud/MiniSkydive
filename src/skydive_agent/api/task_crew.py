@@ -28,7 +28,8 @@ if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
 
 _KEPT_LEADS = 5  # that are done, in case the user comes back to their task
-_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality",
+                  "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _ADDED = "\nThe user has added this since:\n"
 _MEANWHILE = (
     "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
@@ -325,11 +326,12 @@ class TaskCrew:
             rt.sync_target_prompt()
 
     def settings_changed(self) -> None:
-        """The leads end their tasks with the models they began with. The other settings are for them as well."""
-        cfg = self.session.runtime.cfg
-        for lead in self._leads:
+        """The leads and helpers end their tasks with the models they began with. The other settings are for them as well."""
+        cfg, team = self.session.runtime.cfg, self.session.runtime.agents
+        for rt in (*(lead.runtime for lead in self._leads), *(team.helpers if team is not None else ())):
             for key in _LIVE_SETTINGS:
-                setattr(lead.runtime.cfg.agent, key, getattr(cfg.agent, key))
+                setattr(rt.cfg.agent, key, getattr(cfg.agent, key))
+        for lead in self._leads:
             lead.runtime.cfg.voice = cfg.voice
             lead.runtime.sync_target_prompt()
         self._outdated = True

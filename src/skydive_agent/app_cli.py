@@ -53,7 +53,9 @@ def add_parser(sub: Any) -> None:
     one = settings.add_parser("set", help="Change one setting: a name from the list, and on|off, a number or a text")
     one.add_argument("key")
     one.add_argument("value", help="for task_manager: the name of an agent, or auto; "
-                     "for history_days: delete conversations and screenshots after so many days, 0 = never")
+                     "for history_days: delete conversations and screenshots after so many days, 0 = never; "
+                     "for daily_limit_usd: US dollars a day, 0 = no limit. "
+                     "confirm_actions and hide_secrets can only be turned on here: off is for the user, in the settings window")
 
     profile = cmd.add_parser("profile", help="Model profiles: one AI on one server each").add_subparsers(dest="action", required=True)
     agent = cmd.add_parser("agent", help="Agents: which model profiles work together, and how").add_subparsers(dest="action", required=True)
@@ -161,6 +163,10 @@ def _set_setting(doc: dict[str, Any], key: str, value: str) -> None:
         settings[key] = str(int(on)) if key in _SWITCHES else on
     elif key == "task_manager":
         settings[key] = "" if value.casefold() in ("", "auto") else _find(doc["modes"], value, "mode_name")["id"]
+    elif key == "daily_limit_usd":
+        if not re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,2})?", value):
+            _fail(f"{key} is a number of US dollars from 0 to 9999.99. 0 = no limit.")
+        settings[key] = float(value)
     elif type(old) is int:  # the brain keeps them within the same limits
         least, most = (0, 3650) if key == "history_days" else (1, 20)
         if not re.fullmatch("[0-9]{1,4}", value) or not least <= int(value) <= most:

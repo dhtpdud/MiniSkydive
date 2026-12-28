@@ -87,6 +87,11 @@ common_instructions = ""  # your own words for every model, such as "ask before 
 own_screen = true  # Windows: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours. You close it, with its window
 max_tasks = 1  # Windows: the most tasks at the same time, each led by an agent of its own; 1 = one at a time, and a new request stops what the AI is doing on your screen
 max_agents = 3  # Windows: the most sub-agents at work at once, for all tasks together (web pages, files, and apps on that screen), 0 = none, the AI does it alone, one job after another. More use more tokens, and more VRAM with a local model
+# These four are for Windows. What is saved in its Settings > General replaces them
+read_controls = true  # tell the AI the names of the buttons and fields, so that it can press them by name
+hide_secrets = true  # paint over passwords and card numbers in screenshots
+confirm_actions = true  # ask before sending, paying or deleting
+daily_limit_usd = 5.0  # ask before the AI costs more than this many US dollars on one day; 0 = no limit
 fast_burst_max_steps = 24
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
