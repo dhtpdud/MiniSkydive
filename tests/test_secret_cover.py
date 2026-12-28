@@ -1,5 +1,6 @@
 """Passwords and card numbers are painted over, also while a page moves. The windows, their fields and the time are made up here."""
 import asyncio
+import ctypes
 import io
 import itertools
 import json
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 import types
+from ctypes import wintypes
 from pathlib import Path
 
 import pytest
@@ -210,6 +212,9 @@ def test_how_far_a_page_was_scrolled():
     part = lines(texts)
     part.paste(lines(texts, 7).crop((0, 60, 120, 160)), (0, 60))
     assert scrolled(lines(texts), part, 100, 120, []) is None
+    field = "red", (0, 100, 120, 120)
+    assert scrolled(lines(texts[:3], 0, field), lines(texts[:3]), 100, 120, []) is None  # it has gone, and nothing else tells where
+    assert scrolled(lines(texts[:5], 0, field), lines(texts[:5] + [""] * 3 + texts[8:]), 100, 120, []) is None  # only a header has stayed
 
 
 def test_a_field_scrolled_in_is_hidden(screen):
@@ -325,6 +330,42 @@ def test_a_field_that_goes_under_a_header_is_hidden_until_it_is_there(screen, ti
     screen.shown, screen.told = lambda t: shown(top(t)), lambda t: [_field(top(began + (t - began) // 0.5 * 0.5)), page]
     screen.now += wait
     assert not _count(screen.look(), PINK)
+
+
+def test_a_field_that_comes_out_from_under_a_header_is_hidden(screen):
+    """While it is under it, its old place looks as if nothing had moved."""
+    def shown(y):
+        im = _page(y)
+        im.paste("silver", (0, 0, 400, 60))
+        return im
+
+    for y in (100, 30, 100):
+        began, last = screen.now, 130 - y if y != 100 else 100 if screen.asked == 0 else 30
+        screen.shown = lambda t, y=y: shown(y)
+        screen.told = lambda t, y=y, last=last, began=began: [_field(y if t > began + 0.5 else last), PAGE]
+        for _ in range(8):
+            assert not _count(screen.look(), PINK)
+            screen.now += 0.1
+
+
+@pytest.mark.parametrize("from_x, slides", [(50, False), (500, True), (-9999, False)])
+@pytest.mark.parametrize("wait", [0.02, 0.2])
+def test_a_field_that_is_opened_or_slides_in_is_hidden(screen, from_x, slides, wait):
+    """Its page is not scrolled, so everything else stays where it is."""
+    def shown(x):
+        return _page(100, x) if x else (im := _page(100, 500), im.paste("white", (0, 95, 400, 125)))[0]
+
+    screen.shown, screen.told = lambda t: shown(from_x if slides else 0), lambda t: [_field(x=from_x, shown=False), PAGE]
+    for _ in range(2):
+        screen.look()
+        screen.now += 5
+    began = screen.now
+    screen.shown = lambda t: shown(round(500 - 450 * min(1.0, (t - began) / 0.3)) if slides else 50)
+    screen.told = lambda t: [_field() if t > began + 0.5 else _field(x=from_x, shown=False), PAGE]
+    screen.now += wait
+    for _ in range(4):
+        assert not _count(screen.look(), PINK)
+        screen.now += 0.3
 
 
 def test_what_changes_in_front_of_a_window_is_no_change_of_it(screen):
@@ -443,6 +484,27 @@ def test_a_browser_is_waited_for_until_it_tells_its_page(answers, monkeypatch):
     answers[5] = 0.8, []
     _look_again()  # No answer does not mean that there is no page in it
     assert 5 not in secret_cover._pageless
+
+
+@on_windows
+def test_new_browsers_and_a_slow_program_do_not_hold_up_a_picture(answers, monkeypatch):
+    monkeypatch.setattr(secret_cover, "_class", lambda window: "Chrome_WidgetWin_1" if window.handle > 1 else "Some")
+    answers.update({1: (1.5, [])} | {n: (0, []) for n in range(2, 6)})
+    began = time.monotonic()
+    _look_again()
+    assert time.monotonic() - began < 1.3  # the brain sends an old picture if it takes longer than 1.8 s
+
+
+@on_windows
+def test_what_is_behind_a_window_that_is_left_out_of_pictures_is_not_hidden_by_it():
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = wintypes.HWND
+    window = wintypes.HWND(user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 9, 9, None, None, None, None))  # never shown
+    try:
+        assert secret_cover._solid(window.value)
+        assert user32.SetWindowDisplayAffinity(window, 0x11) and not secret_cover._solid(window.value)  # WDA_EXCLUDEFROMCAPTURE
+    finally:
+        user32.DestroyWindow(window)
 
 
 def test_nothing_is_looked_for_if_the_user_does_not_want_it(monkeypatch):
