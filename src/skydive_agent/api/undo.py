@@ -33,6 +33,7 @@ _ANSWERS_S = 0.8  # so long an app may take to undo something
 _JUST_NOW_S = 30.0  # so long "undo that" is about what was asked last, like the volume, and not about a task that goes on meanwhile
 _REQUESTS, _COMMANDS, _LISTED = 30, 200, 40  # that are remembered, those of one request, and those the AI is told of
 _MOST_KEYS = 20  # for what one request has typed
+_TITLE_BAR = 100  # pixels, with a toolbar in it
 
 _NOTHING = _LOOKUP_VERBS | {"noop", "escalate", "standby", "say", "wait", "done", "confirm", "move", "move_old"}  # leaves nothing to take back
 _BESIDE, _MANAGER = "beside", "manager"  # instead of the id of a task
@@ -73,7 +74,7 @@ _SAID = {
         "rest": "What was done before that has stayed."},
 }
 
-_MARK = "[Noted by MiniSkydive, not words of the user]"
+MARK = "[Noted by MiniSkydive, not words of the user]"
 _HOW = (
     "This was done for it, the last thing last:\n{did}\n"
     "{back}What is left of it could not be taken back at once, as a key alone does not do it, or as something has changed since.\n"
@@ -83,12 +84,12 @@ _HOW = (
     "paid, deleted, saved or done by a shell command cannot be taken back: do not try to, tell the user plainly. In the end `say` "
     "in one short sentence, in the user's language, what you took back and what you could not."
 )
-_FOR_THE_AI = f"{{said}}\n{_MARK} They mean what was done for an earlier request of theirs: {{request}}\n" + _HOW
+_FOR_THE_AI = f"{{said}}\n{MARK} They mean what was done for an earlier request of theirs: {{request}}\n" + _HOW
 _FOR_THE_MANAGER = (
-    f"{{said}}\n{_MARK} What was done last was for this request{{task}}: {{request}}\nIf they mean another "
+    f"{{said}}\n{MARK} What was done last was for this request{{task}}: {{request}}\nIf they mean another "
     "task, go by what they said. Else have it taken back, and tell whoever does it all of this. " + _HOW)
 _NOTHING_KNOWN = (
-    f"{{said}}\n{_MARK} Nothing that was done for them is known any more, and Ctrl+Z would take back "
+    f"{{said}}\n{MARK} Nothing that was done for them is known any more, and Ctrl+Z would take back "
     "files or stop a program in the window they are in. If it is not plain from the screen what they mean, ask with one `say` and `done`.")
 
 
@@ -149,7 +150,8 @@ class Undo:
     def __init__(self, session: SkydiveAppSession) -> None:
         self._session = session
         self._requests: deque[_Request] = deque(maxlen=_REQUESTS)  # as they were asked. shortcut: they end with the app
-        self._mine: ActionCommand | None = None  # what takes something back is not taken back itself
+        self._mine: ActionCommand | None = None  # what takes something back is not taken back itself,
+        self._undoing: set[str] = set()  # nor what is done in these tasks
         self._used_up = -math.inf  # when the last thing there was has been taken back
         self._lock = asyncio.Lock()
 
@@ -166,8 +168,8 @@ class Undo:
             task = s.crew.task_of(lead) if lead is not None else None
             key = task.id if task is not None else s._active_task_id or ""
             text = s._tasks.get(key, {}).get("title", "")
-        if _MARK in text or match_undo(text, target="windows"):
-            return  # that takes something back itself
+        if key in self._undoing or MARK in text:
+            return
         last = next((r for r in reversed(self._requests) if r.key == key), None)
         if last is None or beside or manager and last.text != text or not key and last.began < s._speech_started_at:
             last = _Request(key, text or s._last_partial_text)
@@ -247,7 +249,12 @@ class Undo:
         parts = [r for r in self._requests if r.key == task_id or not r.key and r.began >= since]
         for r in parts:
             self._requests.remove(r)
-        if not match_undo(title := self._session._tasks[task_id]["title"], target="windows"):
+        self._undoing.discard(task_id)
+        title, manager = self._session._tasks[task_id]["title"], self._session.crew.manager
+        # shortcut: a task that is at work already when the manager tells it to take something back is not among them
+        if match_undo(title, target="windows") or manager is not None and manager.busy and MARK in manager._request:
+            self._undoing.add(task_id)
+        else:
             self._requests.append(_Request(task_id, title, [did for r in parts for did in r.did]))
 
     # What is taken back
@@ -259,12 +266,12 @@ class Undo:
     async def asked(self, text: str, *, sure: bool = True) -> bool:
         """Take back what the user means by `text`. False = it asks for something else, or is for whoever is at work to judge.
         `sure`: it was said to MiniSkydive, and not only overheard."""
-        if not self.meant(text):
-            return False
-        async with self._lock:
+        async with self._lock:  # what they ask for next waits for it
+            if not self.meant(text):
+                return False
             s = self._session
             running = {t.id for t in s.crew._tasks if s.crew._runs(t)} | ({s._active_task_id} if s._active_task_id else set())
-            if any(match_undo(s._tasks.get(key, {}).get("title", ""), target="windows") for key in running):
+            if running and running <= self._undoing:
                 return True  # the AI is still at it, and an undo is not taken back
             self._requests.extend(_Request(key, "") for key in running - {r.key for r in self._requests})
             there = [r for r in self._requests if r.did or r.key in running]
@@ -335,7 +342,7 @@ class Undo:
                 steps.append(did)
         done: list[str] = []
         if len(request.did) < _COMMANDS and all(d.done and d.how and not d.final for d in steps):
-            with contextlib.suppress(TimeoutError, RuntimeError):  # a task holds the mouse, or a window does not come to the front
+            with contextlib.suppress(TimeoutError, RuntimeError, OSError):  # a task holds the mouse, or a window does not come to the front
                 async with asyncio.timeout(1.0) as waiting, self._turn(steps):
                     waiting.reschedule(None)
                     typed = {d.field.id for d in steps if d.how == "type" and d.field is not None}
@@ -406,12 +413,16 @@ class Undo:
     @staticmethod
     def _holds_work(did: _Did, typed: set[str]) -> bool:
         """Whether text or other pages would be lost with its window. Also if it does not tell."""
-        found = uia.read(did.window, budget_s=1.0)
+        there = next((x for x in did.desk.windows() if x.handle == did.window), None)
+        found = uia.read(did.window, budget_s=1.0) if there is not None else None
         if found is None:
             return True
         found = [c for c in found if c.window == did.window]
         fields = [c for c in found if c.kind == "field"]
-        if any(x.handle == did.window and _is_browser(did.desk, x) for x in did.desk.windows()):
+        if not _is_browser(did.desk, there):
+            if all(c.bounds[1] < there.rect[1] + _TITLE_BAR for c in found):  # many apps tell of nothing but their title bar
+                return True
+        else:
             if sum(c.kind == "tab" for c in found) != 1:  # it may have brought back those of the last time
                 return True
             top = min(fields, key=lambda c: c.bounds[1], default=None)

@@ -57,7 +57,7 @@ from ..llm.spending import without_asking
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .calculator import CalculatorDictation
 from .task_crew import Lead, TaskCrew
-from .undo import Undo
+from .undo import MARK, Undo
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -506,7 +506,7 @@ class _SkydiveWireExecutor:
                     risky.come_back(self._desk(), risk.window, points)  # type: ignore[union-attr]
                 except RuntimeError:
                     return risky.CHANGED
-            now = risky.look(cmd, points, session.typed, goal=runtime._current_goal or "", must=bool(words or declined))
+            now = risky.look(cmd, points, session.typed, goal=(runtime._current_goal or "").partition(MARK)[0], must=bool(words or declined))
             if agreed:
                 return None if now == risk else risky.CHANGED
             if now is None:
@@ -2242,6 +2242,12 @@ class SkydiveAppSession:
             if text and self._answers(text, time.monotonic(), meant=True):
                 return
             self._user_spoke_at = time.monotonic()
+            if text and self.undo.meant(text):  # it may take some seconds, and a stop has to get through meanwhile
+                undoing = asyncio.create_task(self.undo.asked(text))
+                self._asr_tasks.add(undoing)  # stopped together with pending speech
+                undoing.add_done_callback(self._asr_tasks.discard)
+                await asyncio.sleep(0)  # it begins before what they ask for next
+                return
             if text and not await self.undo.asked(text) and not await self._act_beside(text) and not await self._to_task_manager(text):
                 await self._start_task(text, source="text")
             return

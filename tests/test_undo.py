@@ -10,11 +10,11 @@ from test_quick_actions import LOUDER, SOFTER
 from test_task_crew import OMOK, SNAKE, _browser_is, _playing, _Users, _World
 from test_wake_word import _say, _scripted_session, _until
 
-from skydive_agent.actions import quick_actions, uia
+from skydive_agent.actions import quick_actions, risky, uia
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.agent_screen.shared import Alone
 from skydive_agent.api import undo
-from skydive_agent.api.skydive_session import _STOP_PHRASE_RE, _SkydiveWireExecutor
+from skydive_agent.api.skydive_session import _STOP_PHRASE_RE, SkydiveAppSession, _SkydiveWireExecutor
 from skydive_agent.api.undo import match_undo
 from skydive_agent.context import saved_notes
 from skydive_agent.types import ActionResult
@@ -44,7 +44,7 @@ class _Desktop(_Users):
     def __init__(self):
         super().__init__()
         self.done, self.names, self.text, self.past, self.tabs, self.hidden = [], [], {}, {}, {}, set()
-        self.late, self.calls, self.swallows, self.id = 0.0, "", 0, "field"
+        self.late, self.calls, self.silent, self.swallows, self.id = 0.0, "", False, 0, "field"
         self.users = self.new("the user's letter", pid=3)
 
     program = lambda self, pid: PROGRAMS[pid]  # noqa: E731
@@ -96,12 +96,13 @@ class _Desktop(_Users):
         return ActionResult(cmd)
 
     def field(self, handle):
-        return uia.Control(f"{self.id} {handle}", "field", "", (0, 50, 100, 20), value=self.text[handle], window=handle)
+        return uia.Control(f"{self.id} {handle}", "field", "", (0, 150, 100, 20), value=self.text[handle], window=handle)
 
     def read(self, window, **_):
         page = [uia.Control(f"bar {window}", "field", "주소창 및 검색창", (0, 10, 100, 20), value="example.com", window=window),
                 *(uia.Control(f"tab {n}", "tab", "", (0, 0, 9, 9), window=window) for n in range(self.tabs[window]))]
-        return [*(page if any(x.handle == window and x.pid == 1 for x in self.open) else []), self.field(window)]
+        close = uia.Control(f"close {window}", "button", "닫기", (390, 0, 9, 9), window=window)
+        return [close, *(page if any(x.handle == window and x.pid == 1 for x in self.open) else []), *([] if self.silent else [self.field(window)])]
 
 
 @pytest.fixture
@@ -130,6 +131,7 @@ def _app(tmp_path, *replies):
 
     async def ask(text, *, wait=True):
         await session.handle_json(json.dumps({"type": "input.text.append", "data": {"text": text}}))
+        await asyncio.gather(*session._asr_tasks)
         if wait:
             await _until(lambda: session._active_task_id is None)
             await asyncio.sleep(0.03)
@@ -193,7 +195,7 @@ def test_what_the_user_has_done_since_stays(tmp_path, desk, since, keys):
 @only_windows
 def test_only_the_window_that_it_has_opened_itself_is_closed(tmp_path, desk):
     async def run():
-        session, llm, ask = _app(tmp_path, *['open_app "notepad"\ndone "ok"', 'done "undo"'] * 5)
+        session, llm, ask = _app(tmp_path, *['open_app "notepad"\ndone "ok"', 'done "undo"'] * 6)
         await ask("메모장 열어서 준비해 줘")
         notepad = desk.titled("notepad")
         await ask("되돌려")
@@ -218,8 +220,14 @@ def test_only_the_window_that_it_has_opened_itself_is_closed(tmp_path, desk):
             next(d for d in session.undo._requests[-1].did).title = "notepad"  # as it was once it had loaded
             return "in a new window"
 
+        def untold():
+            desk.silent = True  # its window has a field, and Windows does not know of it
+            return "in a new window"
+
         await stays(written)
         await stays(another)
+        await stays(untold)
+        desk.silent = False
         desk.new("notepad", pid=5, front=False)
         await stays("open before")
         desk.hidden = set(range(100, 1000))  # it only sat in the notification area
@@ -494,20 +502,75 @@ def test_a_scheduled_run_and_a_name_the_user_has_taught(tmp_path, desk):
     asyncio.run(run())
 
 
+class _Undoing(_World):
+    async def act(self, llm, text, messages):
+        if "take the click back" in text:
+            yield 'caption "taken back"'
+            yield "wait 5"
+        else:
+            async for line in super().act(llm, text, messages):
+                yield line
+
+
 @only_windows
 def test_with_several_tasks_the_manager_decides_and_is_told_what_was_done(tmp_path, monkeypatch):
     async def run():
-        world = _World(tmp_path, monkeypatch)
+        world = _Undoing(tmp_path, monkeypatch)
         await _playing(world)
-        world.answers["되돌려"] = [[{"op": "say", "text": "무엇을요?"}]]
+        assert any("open" in str(d) for r in world.undo._requests if r.key == undo._MANAGER for d in r.did)
+        world.answers["되돌려"] = [[{"op": "start", "title": "정리", "job": "take the click back"}], [{"op": "say", "text": "무엇을요?"}]]
         asked, cards = len(world.managers), world.cards()
         await world.say("되돌려")
-        await world.until(lambda: "무엇을요?" in world.said())
+        await world.until(lambda: "taken back" in str([d for k, d in world.sent if k == "ink.draw"]))
         told = world.managers[asked][2]
-        assert "What was done last was for this request (task " in told and "- click " in told and world.cards() == cards
+        assert "What was done last was for this request (task " in told and "- click " in told and world.cards() == cards | {"정리": "active"}
         assert world.desk.rect(OMOK) and world.desk.rect(SNAKE)  # nothing is closed under a task that is at work
-        assert any("open" in str(d) for r in world.undo._requests if r.key == undo._MANAGER for d in r.did)
+        await world.until(lambda: not world.crew.deciding)
+        asked = len(world.managers)
+        await world.say("되돌려")
+        await world.until(lambda: "무엇을요?" in world.said())
+        told = world.managers[asked][2].split("Tasks, the newest last")[0]
+        assert "What was done last was for this request" in told and "정리" not in told and "taken back\"" not in told  # not about the undo itself
         await world.close()
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_what_is_asked_next_waits_for_it_but_a_stop_gets_through(tmp_path, desk):
+    async def run():
+        session, llm, ask = _app(tmp_path, 'type "first"\ndone "ok"', 'type "next"\ndone "ok"', 'open_app "notepad"', 'done "ok"')
+        undoing = {"type": "input.text.append", "data": {"text": "되돌려"}}
+        await ask("처음이라고 써 줘")
+        await session.handle_json(json.dumps(undoing))
+        assert session._asr_tasks  # it does not hold up what the app sends
+        await ask("다음이라고 써 줘")
+        assert desk.text[desk.users] == "next" and _said(session) == ["입력한 글을 지웠어요."]
+        await ask("메모장 열어서 준비해 줘")
+        desk.asks[desk.titled("notepad")] = "저장할까요?"  # so that it takes a while
+        await session.handle_json(json.dumps(undoing))
+        await _until(lambda: desk.asked)
+        await session.handle_json(json.dumps({"type": "computer.input.nack", "data": {"scope": "user"}}))
+        await asyncio.sleep(0.3)
+        assert not session._asr_tasks and "저장할지" not in _said(session)[-1] and len(llm.prompts) == 4
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_the_list_for_the_ai_does_not_pass_for_a_wish_to_send(tmp_path, monkeypatch, desk):
+    """Who names an AI in their request is not asked before a prompt is sent to it. Here it is the earlier request that does."""
+    async def run():
+        goals = []
+        monkeypatch.setattr(SkydiveAppSession, "asks_first", True)
+        monkeypatch.setattr(risky, "look", lambda *_, goal, **__: goals.append(goal))
+        monkeypatch.setattr(risky, "note", lambda *_: None)
+        session, llm, ask = _app(tmp_path, *['press enter\ndone "ok"'] * 2)
+        await ask("ChatGPT에 물어봐 줘")
+        await ask("되돌려")
+        assert "ChatGPT" in str(llm.prompts[1]) and [g.strip() for g in goals] == ["ChatGPT에 물어봐 줘", "되돌려"]
+        await session.runtime.aclose()
 
     asyncio.run(run())
 
