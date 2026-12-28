@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import ctypes
+import functools
 import io
 import json
 import math
@@ -1625,14 +1626,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         pass
                                 continue
                             await asyncio.sleep(0.24)
+                            shot = functools.partial(
+                                capture_windows_screen,
+                                max_edge=self.max_edge,
+                                jpeg_quality=self.jpeg_quality,
+                                seq=0,  # Assigned by the publisher if the frame is sent.
+                                bounds=self._bar_monitor(),
+                            )
                             try:
-                                frame = await asyncio.to_thread(
-                                    capture_windows_screen,
-                                    max_edge=self.max_edge,
-                                    jpeg_quality=self.jpeg_quality,
-                                    seq=0,  # Assigned by the publisher if the frame is sent.
-                                    bounds=self._bar_monitor(),
-                                )
+                                frame = await asyncio.to_thread(shot, hide_secrets=False)
                             except Exception:
                                 continue
                             with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
@@ -1644,6 +1646,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             else:
                                 ratio = _compute_masked_screen_diff(prev_gray, gray)
                                 if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
+                                    continue
+                            if getattr(self, "hide_secrets", True):  # Only now: other programs have to be asked where secrets are
+                                try:
+                                    frame = await asyncio.to_thread(shot, hide_secrets=True)
+                                except Exception:
                                     continue
                             prev_gray, prev_bounds = gray, frame.bounds
                             last_emit = now
@@ -1861,21 +1868,26 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 if err_msg:
                                     self.ui_queue.put(("say", err_msg[:180]))
                             elif etype == "media.frame.request":
-                                req_id = d.get("request_id", "")
-                                try:
-                                    fresh = await asyncio.to_thread(
-                                        capture_windows_screen,
-                                        max_edge=self.max_edge,
-                                        jpeg_quality=self.jpeg_quality,
-                                        seq=0,
-                                        bounds=self._bar_monitor(),
-                                    )
-                                    await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
-                                except Exception:
-                                    await ws.send(json.dumps({
-                                        "type": "media.frame.result",
-                                        "data": {"request_id": req_id, "ok": False},
-                                    }))
+                                async def send_fresh(req_id: str = d.get("request_id", "")) -> None:
+                                    try:
+                                        fresh = await asyncio.to_thread(
+                                            capture_windows_screen,
+                                            max_edge=self.max_edge,
+                                            jpeg_quality=self.jpeg_quality,
+                                            seq=0,
+                                            bounds=self._bar_monitor(),
+                                            hide_secrets=getattr(self, "hide_secrets", True),
+                                        )
+                                        await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
+                                    except Exception:
+                                        await ws.send(json.dumps({
+                                            "type": "media.frame.result",
+                                            "data": {"request_id": req_id, "ok": False},
+                                        }))
+
+                                # Hiding secrets can take most of a second, and a "stop" must not wait for that
+                                tasks.append(asyncio.create_task(send_fresh()))
+                                tasks[-1].add_done_callback(tasks.remove)
                             elif etype == "computer.commands":
                                 commands.put_nowait(d.get("cmds") or [])
                             elif etype == "computer.commands.cancel":

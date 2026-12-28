@@ -179,9 +179,9 @@ class AgentScreen:
         finally:
             self._answers.pop(call_id, None)
 
-    async def look(self, agent: str, *, max_edge: int, jpeg_quality: int) -> ScreenFrame:
+    async def look(self, agent: str, *, max_edge: int, jpeg_quality: int, hide_secrets: bool = True) -> ScreenFrame:
         """What `agent` sees: its own windows, with those of the others greyed out."""
-        got = await self.call("look", agent=agent, max_edge=max_edge, jpeg_quality=jpeg_quality)
+        got = await self.call("look", agent=agent, max_edge=max_edge, jpeg_quality=jpeg_quality, hide_secrets=hide_secrets)
         if not got.get("ok"):
             raise RuntimeError(got.get("error") or "no picture")
         return ScreenFrame(jpeg_bytes=base64.b64decode(got["jpeg"]), width=int(got["width"]), height=int(got["height"]))

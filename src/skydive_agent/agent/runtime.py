@@ -528,6 +528,7 @@ class SkyDiveRuntime:
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
             bounds=self.looks_at,
+            hide_secrets=self.cfg.agent.hide_secrets,
         )
 
     @property

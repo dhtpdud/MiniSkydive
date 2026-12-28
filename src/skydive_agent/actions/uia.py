@@ -7,6 +7,7 @@ budget at most, and those after it nothing.
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -23,7 +24,9 @@ _T = TypeVar("_T")
 
 @dataclass(frozen=True)
 class Control:
-    """`bounds`: x, y, width, height in pixels of the desktop. `value` is empty for a password. `state`: "", "checked", "selected", "expanded"."""
+    """`bounds`: x, y, width, height in pixels of the desktop. `state`: "", "checked", "selected", "expanded".
+    `password`: what is in it is nobody's business, a card number too. `value` is empty then.
+    """
 
     id: str
     kind: str
@@ -34,6 +37,7 @@ class Control:
     value: str = ""
     state: str = ""
     window: int = 0
+    shown: bool = True  # False only from `typed`
 
     @property
     def center(self) -> tuple[int, int]:
@@ -60,11 +64,18 @@ _RUNTIME_ID, _BOUNDS, _PID, _TYPE, _NAME, _ENABLED, _HELP, _PASSWORD, _OFFSCREEN
     30000, 30001, 30002, 30003, 30005, 30010, 30013, 30019, 30022)
 _CAN_INVOKE, _VALUE, _READ_ONLY, _EXPANDED, _SELECTED, _TOGGLED = 30031, 30045, 30046, 30070, 30079, 30086
 _READ = (_RUNTIME_ID, _BOUNDS, _PID, _TYPE, _NAME, _ENABLED, _HELP, _PASSWORD, _CAN_INVOKE, _VALUE, _READ_ONLY, _EXPANDED,
-         _SELECTED, _TOGGLED)
+         _SELECTED, _TOGGLED, _OFFSCREEN)
 _VT_I4, _VT_R8, _VT_BSTR, _VT_BOOL, _VT_ARRAY = 3, 5, 8, 11, 0x2000
 _MOST = 2000  # controls of one window
 _PTR = ctypes.c_void_p
 _OUT = ctypes.POINTER(_PTR)
+# Of fields that show what they hold, such as after "show password"
+_SECRET_NAME = re.compile(
+    r"(?<![a-z])(?:card ?(?:number|num|no)|cc-?(?:number|num)|cvc2?|cvv2?|csc|(?:security|verification|one-?time) ?code|otp|pin"
+    r"|password|passcode|passphrase)(?![a-z])"
+    r"|카드 ?번호|비밀 ?번호|암호|보안 ?코드|인증 ?(?:번호|코드)|(?:银行|信用)?卡号|密[码碼]|[验驗][证證][码碼]|安全[码碼]", re.IGNORECASE)
+_CARDS = [re.compile(rf"(?<![\w/=.-])[2-69]{shape}(?!\d)") for shape in (  # not in a web address. 0, 1, 7 and 8 begin no payment card
+    r"\d{12,18}", r"\d{3}(?:[\s-]\d{4}){2}[\s-]\d{1,4}", r"\d{3}(?:[\s-]\d{4}){3}[\s-]\d{1,3}", r"\d{3}[\s-]\d{6}[\s-]\d{4,5}")]
 
 
 class _Variant(ctypes.Structure):
@@ -72,6 +83,15 @@ class _Variant(ctypes.Structure):
         _fields_ = [("number", ctypes.c_int32), ("flag", ctypes.c_int16), ("pointer", _PTR), ("size", _PTR * 2)]
 
     _fields_ = [("vt", ctypes.c_uint16), ("reserved", ctypes.c_uint16 * 3), ("value", _Value)]
+
+
+def _card_number(text: str) -> bool:
+    """Whether a payment card's number is in it: 13 to 19 digits, the last of which fits the others (Luhn)."""
+    def fits(number: str) -> bool:
+        digits = [int(d) for d in reversed(re.sub(r"\D", "", number))]
+        return sum(digits[::2] + [d * 2 - 9 * (d > 4) for d in digits[1::2]]) % 10 == 0
+
+    return any(fits(found[0]) for shape in _CARDS for found in shape.finditer(text))
 
 
 def _method(number: int, *args: Any) -> Callable[..., Any]:
@@ -159,6 +179,7 @@ class _Reader:
         fields = any_of([when(_TYPE, _VT_I4, _FIELD), secret])
         self.usable = forever.get(_both, self.automation, shown, usable)
         self.fields = forever.get(_both, self.automation, shown, fields)
+        self.typed = any_of([*(when(_TYPE, _VT_I4, kind) for kind in (50003, 50016, _DOCUMENT)), fields])
 
     def _get(self, element: Any, prop: int) -> Any:
         got = _Variant()
@@ -198,27 +219,30 @@ class _Reader:
         state = ("checked" if self._get(element, _TOGGLED) == 1 else "selected" if self._get(element, _SELECTED) is True
                  else "expanded" if self._get(element, _EXPANDED) == 1 else "")
         name = " ".join((self._get(element, _NAME) or self._get(element, _HELP) or "").split())
+        value = "" if secret or kind not in ("field", "combobox", "spinner") else self._get(element, _VALUE) or ""
+        if value and (_SECRET_NAME.search(name) or _card_number(value)):
+            secret, value = True, ""
         return Control(
             id=".".join(map(str, self._get(element, _RUNTIME_ID) or (window, number, name))), kind=kind or "text", name=name,
             bounds=tuple(round(n) for n in place),  # type: ignore[arg-type]
-            enabled=self._get(element, _ENABLED) is not False, password=secret,
-            value="" if secret or kind not in ("field", "combobox", "spinner") else self._get(element, _VALUE) or "",
-            state=state, window=window)
+            enabled=self._get(element, _ENABLED) is not False, password=secret, value=value, state=state, window=window,
+            shown=self._get(element, _OFFSCREEN) is not True)
 
-    def read(self, windows: list[int], fields: bool) -> list[Control]:
+    def read(self, windows: list[int], fields: bool, typed: bool = False) -> list[Control]:
         found: dict[str, Control] = {}
         for window in windows:
             with _Refs() as refs:
                 try:
                     root = refs.get(_element_from_handle, self.automation, window, self.cache)
-                    every = root and refs.get(_find_all, root, 7, self.fields if fields else self.usable, self.cache)
+                    which = self.typed if typed else self.fields if fields else self.usable
+                    every = root and refs.get(_find_all, root, 7, which, self.cache)
                     if not every:
                         continue
                     count = ctypes.c_int()
                     _length(every, ctypes.byref(count))
                     for i in range(min(count.value, _MOST)):
                         with _Refs() as one:
-                            control = self._control(one.get(_element, every, i), window)
+                            control = self._control(one.get(_element, every, i), window, any_kind=typed)
                         if control:
                             found.setdefault(control.id, control)
                 except OSError:  # Closed just now, or it does not answer: the others may still
@@ -354,6 +378,11 @@ def read(window: int | None = None, *, fields: bool = False, budget_s: float = 0
     """
     window = window or front_window()
     return _ask(lambda reader: reader.read(_with_popups(window), fields), budget_s) if window else None
+
+
+def typed(window: int, *, budget_s: float = 0.3) -> list[Control] | None:
+    """All that is typed into in this one window, also what is scrolled out of sight, and its web pages (of kind "text"). None = not known."""
+    return _ask(lambda reader: reader.read([window], True, typed=True), budget_s)
 
 
 def at(x: int, y: int, *, budget_s: float = 0.2) -> Control | None:

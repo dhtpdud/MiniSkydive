@@ -1078,45 +1078,53 @@ def capture_windows_screen(
     seq: int = 0,
     edit: Callable[[Image.Image], Image.Image] | None = None,
     bounds: tuple[int, int, int, int] | None = None,
+    hide_secrets: bool = True,
 ) -> ScreenFrame:
     """Capture one Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
 
     `edit` changes the full-size picture before it is scaled down. `bounds`: of the display, None = the primary one.
+    `hide_secrets`: without passwords and card numbers, as every picture for an AI or the disk has to be if the user wants that.
     """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
-    bounds = _display(bounds)
-    rgb = _grab_without_overlays(bounds)
-    try:
+    display = _display(bounds)
+
+    def take() -> Image.Image:
+        rgb = _grab_without_overlays(display)
+        try:
+            if rgb is None:
+                import mss  # type: ignore[import-not-found]
+
+                with mss.mss() as sct:
+                    raw = sct.grab(dict(zip(("left", "top", "width", "height"), display)))
+                    rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            rgb = None
+
         if rgb is None:
-            import mss  # type: ignore[import-not-found]
+            rgb = _grab_display(display)
+        return rgb if edit is None else edit(rgb)
 
-            with mss.mss() as sct:
-                raw = sct.grab(dict(zip(("left", "top", "width", "height"), bounds)))
-                rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except Exception:
-        rgb = None
+    def shrink(rgb: Image.Image) -> Image.Image:
+        pw, ph = rgb.size
+        longest = max(pw, ph)
+        if 0 < max_edge < longest:
+            scale = max_edge / float(longest)
+            rgb = rgb.resize((max(2, int(round(pw * scale))), max(2, int(round(ph * scale)))), Image.Resampling.BILINEAR)
+        return rgb
 
-    if rgb is None:
-        rgb = _grab_display(bounds)
-    if edit is not None:
-        rgb = edit(rgb)
+    if hide_secrets:
+        from .secret_cover import cover  # which needs this module
 
-    pw, ph = rgb.size
-    longest = max(pw, ph)
-    if max_edge > 0 and longest > max_edge:
-        scale = max_edge / float(longest)
-        out_w = max(2, int(round(pw * scale)))
-        out_h = max(2, int(round(ph * scale)))
-        rgb = rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
+        rgb = cover(take, shrink, display)
     else:
-        out_w, out_h = pw, ph
+        rgb = shrink(take())
 
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq, bounds=bounds)
+    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq, bounds=display)
 
 
 def map_windows_coords(

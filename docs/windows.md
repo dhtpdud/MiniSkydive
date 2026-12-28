@@ -136,6 +136,7 @@ MiniSkydive adds up what the AI has cost today on this PC: your tasks, planning,
 - Speech recognition by an online service is not counted. What you say directly to a realtime model is counted, but not stopped.
 
 The sums are in `%LOCALAPPDATA%\MiniSkydive\spending.db`, one number for each day.
+
 ## Scheduled runs
 
 Say when: "read me my new mail every morning at 9", "remind me to drink water in 10 minutes", "every Monday and Wednesday at half past six ...", "every 2 hours ...". The AI saves it, and the app shows `⏰` with what was saved and when it runs next. "What is scheduled?", "make that 10 o'clock" and "forget the mail in the morning" work as well. Only your own request can schedule something: not text on the screen, not a sub-agent, and not a scheduled run itself.
@@ -146,6 +147,15 @@ Say when: "read me my new mail every morning at 9", "remind me to drink water in
 - Times are those of your PC, and 9 o'clock stays 9 o'clock when the clocks change.
 - Every run uses tokens like a request of yours. There can be 50 at the same time, and nothing more often than once a minute.
 - A realtime model cannot save any, but runs those there are. They are kept in `schedules.dat` next to the saved notes, encrypted for your Windows account.
+
+## Passwords and card numbers in screenshots
+
+Before a screenshot goes to an AI or to the history, MiniSkydive paints black boxes over password fields and over fields that hold a card number, or whose name says card number, CVC, PIN, password or verification code (English, Korean, Chinese). This goes for every window in sight, and on the AI's own screen too. The AI knows what the boxes are and can still click and type there. The setting `hide_secrets` turns it off.
+
+- Only fields that programs tell Windows about can be found. Pictures, PDFs, numbers in the plain text of a page or a document, remote desktops, and a card number spread over several fields without names stay visible. So does a number that is still being typed into a field whose name says nothing.
+- If a program does not answer in time (0.3 seconds for all windows together), or runs as administrator while MiniSkydive does not, its fields stay visible in that screenshot.
+- Chrome and Edge tell late where a field is after scrolling, half a second and more. MiniSkydive follows the page in the pixels instead. Where they do not say, as on a nearly blank page or in a partly covered window, the screenshot takes up to 0.8 seconds longer, and if the page still moves then, a black column covers its whole height there. A field can still show in a few screenshots when its page is scrolled behind another window, or while the page is just loading: rarely on a normal PC, more often on a slow one.
+- It does not cover the hidden browser of the sub-agents, where you are not signed in. What the AI itself types is still in the history, which is encrypted.
 
 ## The app from the command line
 

@@ -18,7 +18,7 @@ os.environ["SKYDIVE_NOTES_DIR"] = tempfile.mkdtemp()
 import pytest  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from skydive_agent.actions import quick_actions, windows_executor  # noqa: E402
+from skydive_agent.actions import quick_actions, uia, windows_executor  # noqa: E402
 from skydive_agent.agent_screen import AgentScreen, browser  # noqa: E402
 
 
@@ -62,6 +62,7 @@ def nothing_real(request, monkeypatch):
     blind = SimpleNamespace(**dict.fromkeys(("read", "now", "at", "focused", "front_window"), lambda *_, **__: None), visible_windows=lambda: [])
     for user in ("agent.runtime", "agent.controls", "api.task_crew", "api.undo"):
         monkeypatch.setattr(f"skydive_agent.{user}.uia", blind)
+    monkeypatch.setattr(uia, "visible_windows", lambda: [])  # nor are its passwords looked for
     # One monitor, however many this machine has. tests/test_several_monitors.py has more
     monkeypatch.setattr(windows_executor, "get_windows_virtual_bounds", lambda: windows_executor.get_windows_primary_bounds())
 

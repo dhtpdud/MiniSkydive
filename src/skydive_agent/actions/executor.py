@@ -753,10 +753,11 @@ def capture_platform_screen(
     adb_serial: str = "",
     adb_path: str = "adb",
     bounds: tuple[int, int, int, int] | None = None,
+    hide_secrets: bool = True,
 ) -> ScreenFrame:
     """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB).
 
-    `bounds`: which display, on Windows. None = the primary one.
+    `bounds`: which display, on Windows. None = the primary one. `hide_secrets`: paint over passwords and card numbers, only on Windows.
     """
     resolved = normalize_device_target(target)
     if resolved == "android":
@@ -772,7 +773,7 @@ def capture_platform_screen(
     if resolved == "windows":
         from .windows_executor import capture_windows_screen
 
-        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, bounds=bounds)
+        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, bounds=bounds, hide_secrets=hide_secrets)
     if resolved == "linux":
         from .linux_executor import capture_linux_screen
 

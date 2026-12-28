@@ -76,7 +76,8 @@ class _Hands:
 
     async def look(self, max_edge: int, jpeg_quality: int) -> ScreenFrame:
         if self._place == "screen":
-            return await self._team.screen.look(self._name, max_edge=max_edge, jpeg_quality=jpeg_quality)
+            return await self._team.screen.look(
+                self._name, max_edge=max_edge, jpeg_quality=jpeg_quality, hide_secrets=self._team.hide_secrets)
         if self._place != "web":
             return _blank()
         frame, address = await self._team.browser.look(self._name, max_edge, jpeg_quality)
@@ -275,6 +276,10 @@ class AgentTeam:
     def apps(self) -> bool:
         """Whether any app can be used, on the AI's own screen. It is opened once one is needed."""
         return self._owner.cfg.agent.own_screen and self.screen.state != "unsupported"
+
+    @property
+    def hide_secrets(self) -> bool:
+        return self._owner.cfg.agent.hide_secrets
 
     @property
     def screen_ready(self) -> bool:
