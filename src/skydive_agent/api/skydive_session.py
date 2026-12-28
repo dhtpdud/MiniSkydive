@@ -793,6 +793,8 @@ class SkydiveAppSession:
         )
         self.crew = TaskCrew(self, Lead("default", self.runtime))
         self.runtime.front_bounds = lambda: self.crew.front_bounds(self.crew.default)
+        self.runtime.own_window = lambda: self.crew.window_of(self.crew.default)
+        self.runtime.is_own = lambda window: self.crew.owns(self.crew.default, window)
         self.runtime.on_event(self._on_runtime_event)
         if agent_screen is not None and hidden_browser is not None:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)

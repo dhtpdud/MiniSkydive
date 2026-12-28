@@ -26,7 +26,7 @@ from .actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
-from .actions.parser import parse_action_line
+from .actions.parser import names_control, parse_action_line
 from .types import ScreenFrame
 
 SERVER_NAME = "skydive-computer-use"
@@ -262,7 +262,7 @@ class SkydiveMCPServer:
                 if not lines:
                     return {"content": [{"type": "text", "text": "No commands provided."}], "isError": True}
 
-                parsed = [c for ln in lines if (c := parse_action_line(ln)) is not None]
+                parsed = [c for ln in lines if (c := parse_action_line(ln)) is not None and not names_control(c)]
                 if not parsed:
                     return {
                         "content": [{"type": "text", "text": f"Could not parse any valid command from: {lines!r}"}],

@@ -22,7 +22,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from ..actions.parser import match_instant_clear, parse_action_line
+from ..actions.parser import match_instant_clear, names_control, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from . import spending
@@ -629,7 +629,7 @@ class RealtimeSessionBridge:
             if not raw_line or raw_line.lower() in ("plaintext", "text", "bash"):
                 continue
             parsed = parse_action_line(raw_line)
-            if parsed is None:
+            if parsed is None or names_control(parsed):  # it is told of no controls
                 continue
             self._turn_any_cmd = True
             verb = parsed.verb.lower()
