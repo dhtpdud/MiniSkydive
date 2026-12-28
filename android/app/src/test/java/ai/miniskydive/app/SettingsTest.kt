@@ -192,4 +192,37 @@ class SettingsTest {
             """{"app": "MiniSkydive", "settings": {}, "profiles": [$profile], "modes": [${agent("m", "p")}, ${agent("m", "p")}]}""",
         )) assertThrows(bad, IllegalArgumentException::class.java) { SettingsFile.read(bad, AgentSettings()) }
     }
+
+    @Test
+    fun aProfileThatCannotWorkHereDoesNotStopTheImport() {
+        fun profile(id: String, url: String, dialect: String = "openai") =
+            """{"id": "$id", "name": "$id", "dialect": "$dialect", "url": "$url", "model": "m", "effort": "low", "web_search": "0", "instructions": ""}"""
+        fun file(acting: String, planner: String, vararg profiles: String) = """{"app": "MiniSkydive", "settings": {"mode": "644dc636",
+            "agent_mode": "normal", "fast_profile": "$acting", "planner_profile": "$planner", "common_instructions": "짧게", "own_screen": "1",
+            "max_agents": "99", "max_tasks": "4", "task_manager": "deep", "device_target": "windows", "capture_max_edge": "1280",
+            "history_days": 0, "ui_language": "ko"}, "profiles": [${profiles.joinToString()}],
+            "modes": [{"id": "644dc636", "mode_name": "조사", "agent_mode": "normal", "fast_profile": "$acting", "planner_profile": "$planner",
+            "use_for": "", "common_instructions": "짧게"}]}"""
+        val good = profile("good", "https://a.example/v1")
+        val foreign = profile("foreign", "only-on-a-pc://local")
+
+        val idle = SettingsFile.read(file("good", "", good, foreign, profile("blank", "")), AgentSettings()).first
+        assertEquals(listOf("good", "foreign", "blank"), idle.profiles.map { it.id })
+        assertNull("only the profiles at work have to be complete", idle.unfinished)
+
+        assertEquals("foreign", SettingsFile.read(file("foreign", "", foreign, good), AgentSettings()).first.unfinished?.id)
+        val planning = SettingsFile.read(file("good", "foreign", foreign, good), AgentSettings()).first
+        assertEquals("foreign", planning.unfinished?.id)
+        val prefs = AppPreferences(fakePrefs(mutableMapOf()), FakeCipher())
+        assertTrue(prefs.save(planning))
+        assertEquals("it is kept with its address, for the way back to the PC", planning, prefs.load())
+
+        val named = SettingsFile.read(file("good", "good", good), AgentSettings()).first
+        assertEquals("good", SettingsFile.write(named, withKeys = false).getJSONObject("settings").getString("planner_profile"))
+
+        val here = AgentSettings(profiles = listOf(LlmProfile(id = "here", name = "H", url = "https://h.example/v1", model = "m")))
+        val (live, skipped) = SettingsFile.read(file("live", "", profile("live", "wss://x.example", "gemini_live")), here)
+        assertEquals(1, skipped)
+        assertEquals("a file with nothing but realtime profiles takes no agent away", here, live)
+    }
 }

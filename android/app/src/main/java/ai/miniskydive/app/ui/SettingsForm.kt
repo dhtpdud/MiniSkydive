@@ -68,20 +68,23 @@ class SettingsForm(
     /** What is on the screen, saved. False when something is missing; the user has then been told. */
     fun save(): Boolean {
         read()
-        for (p in draft.profiles) {
-            val missing = if (urlOrigin(p.url).isEmpty()) R.string.need_url else if (p.model.isBlank()) R.string.need_model else continue
+        draft.unfinished?.let { p ->
             change { editedId = p.id }
-            toast(ui.getString(missing, p.name))
+            toast(ui.getString(if (urlOrigin(p.url).isEmpty()) R.string.need_url else R.string.need_model, p.name))
             return false
         }
         if (draft.wakeEnabled && draft.wakeWords.isEmpty()) {
             toast(ui.getString(R.string.need_wake_word))
             return false
         }
+        store()
+        return true
+    }
+
+    private fun store() {
         if (!prefs.save(draft)) toast(ui.getString(R.string.keys_not_saved))
         show()
         onSaved()
-        return true
     }
 
     fun show() = showers.forEach { it() }
@@ -369,11 +372,12 @@ class SettingsForm(
         AlertDialog.Builder(ui).setMessage(R.string.import_confirm)
             .setPositiveButton(R.string.btn_import) { _, _ ->
                 draft = prefs.named(settings)
-                editedId = draft.actingProfile.id
+                val unfinished = draft.unfinished // no reason to refuse the rest of the file
+                editedId = (unfinished ?: draft.actingProfile).id
                 editedAgentId = draft.agent.id
-                show()
+                store()
                 if (skipped > 0) toast(ui.getString(R.string.import_skipped, skipped))
-                if (save()) toast(ui.getString(R.string.settings_saved))
+                toast(if (unfinished == null) ui.getString(R.string.settings_saved) else ui.getString(R.string.import_unfinished, unfinished.name))
             }
             .setNegativeButton(android.R.string.cancel, null).show()
     }

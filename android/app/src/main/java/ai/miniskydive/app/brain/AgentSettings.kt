@@ -99,6 +99,9 @@ data class AgentSettings(
 
     fun planningOf(agent: AgentProfile) = profiles.firstOrNull { !agent.deep && it.id == agent.planningId } ?: actingOf(agent)
 
+    /** A profile at work without a readable address or a model. The others may wait unfinished, as in the desktop app. */
+    val unfinished get() = listOf(actingProfile, planningProfile).firstOrNull { urlOrigin(it.url).isEmpty() || it.model.isBlank() }
+
     fun keyOf(profile: LlmProfile): String {
         val origin = urlOrigin(profile.url)
         return if (origin.isEmpty()) "" else keys["${profile.id}@$origin"] ?: keys[origin].orEmpty()
@@ -227,7 +230,7 @@ object SettingsFile {
     /**
      * The settings in a file that anyone may have written, over those in [current]. The Int is how many realtime
      * profiles were left out, and the agents that act with them: they need a live socket that this app does not have.
-     * Agents without a name in the file have none yet, see [AgentSettings.named].
+     * If all are, the current ones stay. Agents without a name in the file have none yet, see [AgentSettings.named].
      * @throws IllegalArgumentException when anything in it does not fit
      */
     fun read(text: String, current: AgentSettings): Pair<AgentSettings, Int> {
@@ -250,8 +253,9 @@ object SettingsFile {
             if (p.has("token")) check(p, "token", ANY)
         }
         require(all.map { it.getString("id") }.toSet().size == all.size) { "two profiles with one id" }
+        require(all.isNotEmpty()) { "no profiles" }
         val usable = all.filter { it.getString("dialect") !in REALTIME }
-        require(usable.isNotEmpty()) { "no usable profile" }
+        val keep = usable.isEmpty()
         val modes = if (data.has("modes")) objects(requireNotNull(data.optJSONArray("modes")) { "bad modes" }) else emptyList()
         for (m in modes) for ((key, pattern) in AGENT) check(m, key, pattern)
         require(modes.map { it.getString("id") }.toSet().size == modes.size) { "two agents with one id" }
@@ -271,12 +275,16 @@ object SettingsFile {
             )
         }
         var s = current.copy(
-            profiles = emptyList(),
-            agents = agents.ifEmpty { // from an older version
+            profiles = if (keep) current.profiles else emptyList(),
+            agents = if (keep) current.agents else agents.ifEmpty { // from an older version
                 fun known(key: String) = text(key, "").takeIf { it in ids }.orEmpty()
                 AgentSettings.firstAgents(known("fast_profile"), known("planner_profile"), text("common_instructions", current.commonInstructions))
             },
-            agentId = if (agents.isEmpty()) text("agent_mode", if (current.deepMode) "deep" else "normal") else text("mode", ""),
+            agentId = when {
+                keep -> current.agentId
+                agents.isEmpty() -> text("agent_mode", if (current.deepMode) "deep" else "normal")
+                else -> text("mode", "")
+            },
             asrMode = if (text("asr_mode", current.asrMode) in setOf("http", "remote")) "remote" else "local",
             asrEndpoint = text("asr_endpoint", current.asrEndpoint),
             asrModel = text("asr_model", current.asrModel),
