@@ -80,6 +80,12 @@ def windows(monkeypatch):
     ('click #12 "보내기" right', {"control": "12", "button": "right"}),
     ('click “보내기”', {"name": "보내기"}),
     ("click \"It's here\" middle", {"name": "It's here", "button": "middle"}),
+    ("click #12  # the search field", {"control": "12"}),
+    ("click [#12]", {"control": "12"}),
+    ('click #12, "Save"', {"control": "12"}),
+    ("click #12 right (its menu)", {"control": "12", "button": "right"}),
+    ('click "Save"  # note', {"name": "Save"}),
+    ('click "C # 5"', {"name": "C # 5"}),
     ('click "100" "200"', {"x": 100, "y": 200}),
     ("click 100 200 right", {"x": 100, "y": 200, "button": "right"}),
 ])
@@ -95,6 +101,23 @@ def test_other_lines_mean_what_they_did():
     parser = LineActionParser()
     assert [c.args for part in ("cli", "ck #1", '2 "보', '내기"\nclick #3') for c in parser.feed(part)] == [{"control": "12"}]
     assert [c.args for c in parser.flush()] == [{"control": "3"}]
+
+
+def _tool_call(verb, oneline=False, **params):
+    end = "" if oneline else "\n"
+    inner = "".join(f'<｜DSML｜parameter name="{k}">{v}</｜DSML｜parameter>{end}' for k, v in params.items())
+    parser = LineActionParser()
+    return [c.args for c in [*parser.feed(f'<｜DSML｜invoke name="{verb}">{end}{inner}</｜DSML｜invoke>\n'), *parser.flush()]]
+
+
+def test_a_tool_call_names_a_control_too():
+    for oneline in (False, True):
+        assert _tool_call("click", oneline, control="#12") == _tool_call("click", oneline, id="12") == [{"control": "12"}]
+        assert _tool_call("click", oneline, x="500", y="300") == [{"x": 500, "y": 300}]
+    assert _tool_call("click", control='#12 button "Save"', button="right") == [{"control": "12", "button": "right"}]
+    assert _tool_call("right_click", name="Save") == _tool_call("right_click", text="Save") == [{"name": "Save"}]
+    assert _tool_call("click", name="12") == [{"name": "12"}]  # a day in a calendar
+    assert _tool_call("click", name='Say "hi"') == [{"name": "Say 'hi'"}]  # as it is listed
 
 
 def test_names_are_one_harmless_line_each():
@@ -254,6 +277,14 @@ def test_when_the_named_control_is_gone_the_rest_of_the_reply_is_left_out(tmp_pa
     done, llm = _run(tmp_path, reply())
     assert not [d for d in done if d[0].split()[0] in ("click", "type", "press")]
     assert "nothing was clicked: it is gone" in llm.prompts[1] and "None are known in the active window" in llm.prompts[1]
+
+
+@pytest.mark.parametrize("click", ["click #1 button Save as", "click #1 and wait", "click 1"])
+def test_a_number_that_cannot_be_read_is_no_reason_to_type_somewhere_else(tmp_path, windows, click):
+    windows(_c("메모"))
+    done, llm = _run(tmp_path, [f'{click}\ntype "cats"\npress enter\n', "noop\n"])
+    assert not [d for d in done if d[0].split()[0] in ("click", "type", "press")]
+    assert f"{click} -> ERR(nothing was clicked" in llm.prompts[1]
 
 
 def test_who_is_not_told_the_controls(tmp_path, windows):

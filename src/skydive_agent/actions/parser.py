@@ -14,9 +14,10 @@ from ..types import ActionCommand
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan", "background"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _QUOTED_NAME_RE = re.compile(r"""^(["'])([^"']*)\1\s*[:：]\s*(["']?)(.*)\3$""")  # `"NAME": STEPS`, as models like to write a skill
-# `#12`, `#12 right`, `#12 button "NAME"` as the list has it, or `"NAME"`
+# `#12`, `[#12] right`, `#12 button "NAME"` as the list has it, or `"NAME"`, and maybe a remark behind it: `# ...` or `(...)`
 _CONTROL_RE = re.compile(
-    r"""(?:#(\d+)(?:\s+(?!left|right|middle)[a-z]+)?(?:\s+(["']).*\2)?|(["'])((?:(?!\3).)+)\3)(?:\s+(left|right|middle))?""", re.IGNORECASE)
+    r"""(?:\[?#(\d+)\]?(?:[\s,]+(?!left|right|middle)[a-z]+)?(?:[\s,]+(["']).*\2)?|(["'])((?:(?!\3).)+)\3)"""
+    r"""(?:\s+(left|right|middle))?(?:\s+(?:#.*|\(.*\)))?""", re.IGNORECASE)
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
 
@@ -406,18 +407,21 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         names = [name.strip() for name in m[2].split(",") if name.strip()]
         where = {"text": m[6]} if m[6] else {"x": round(float(m[3])), "y": round(float(m[4]))}
         return ActionCommand(verb="quick_open", args={"names": names, **where}, raw=line)
-    if first_verb in ("click", "double_click", "right_click") and len(parts) == 2 and (m := _CONTROL_RE.fullmatch(parts[1])):
-        args = {"control": m[1]} if m[1] else {"name": m[4]}
-        if first_verb == "click" and m[5]:
-            args["button"] = m[5].lower()
-        return ActionCommand(verb=first_verb, args=args, raw=line)
+    if first_verb in ("click", "double_click", "right_click") and len(parts) == 2:
+        if m := _CONTROL_RE.fullmatch(parts[1]):
+            args = {"control": m[1]} if m[1] else {"name": m[4]}
+            if first_verb == "click" and m[5]:
+                args["button"] = m[5].lower()
+            return ActionCommand(verb=first_verb, args=args, raw=line)
+        if re.match(r"\[?#\d|\d+$", parts[1]) and "DSML" not in raw_line:
+            return ActionCommand(verb=first_verb, args={}, raw=line)  # it fails, or the lines after it would type and press somewhere else
     if first_verb in ("forget", "open_skill") and len(parts) == 2:
         return ActionCommand(verb=first_verb, args={"id": _unquote(parts[1]).upper()}, raw=line)
     if first_verb == "schedule" and len(parts) == 2:  # `schedule "WHEN" "WHAT"`
-        m = re.fullmatch(r"""(["'])(.*?)\1\s+(.+)""", parts[1])
+        m = re.fullmatch(r"""(["'])(.*?)\1\s+(.+)""", _strip_inline_comment(parts[1]))
         return ActionCommand(verb="schedule", args={"when": m[2], "text": _unquote(m[3])} if m else {}, raw=line)
     if first_verb == "unschedule" and len(parts) == 2:
-        return ActionCommand(verb="unschedule", args={"id": _unquote(parts[1]).upper()}, raw=line)
+        return ActionCommand(verb="unschedule", args={"id": _unquote(_strip_inline_comment(parts[1]) or parts[1]).upper()}, raw=line)
     if first_verb == "find_old" and len(parts) == 2:
         return ActionCommand(verb="find_old", args={"text": _unquote(parts[1])}, raw=line)
     if first_verb == "move_old" and len(parts) == 2:
@@ -579,6 +583,11 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     v = verb.strip().lower()
     if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
         return f"{v} {params['x']} {params['y']}"
+    if v in ("click", "double_click", "right_click") and (named := {k: p for k, p in params.items() if k not in ("x", "y", "button")}):
+        key, what = next(iter(named.items()))
+        what = " ".join(what.split()).replace('"', "'")
+        numbered = re.fullmatch(r"#\d+", what) or key not in ("name", "text") and re.match(r"#?\d", what)
+        return f"{v} " + (f"#{what.lstrip('#')}" if numbered else f'"{what}"') + f" {params.get('button', '')}"
     if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
@@ -710,7 +719,7 @@ _OPEN_VERB_RE = re.compile(
 _KO_LEAD_RE = re.compile(r"(?:(?:어|음|자|야|그럼|그러면|일단|우선|먼저|지금|빨리|그냥)[\s,.~…]+)*")
 _KO_OPEN_RE = re.compile(
     r"\s*(?:앱|어플|프로그램|창|사이트|홈페이지)?(?:을|를)?\s*(?:(?:좀|하나|빨리|다시)\s*)?"
-    r"(?:열고|열자|띄우고|실행\s*(?:하고|시키고)|(?:열어|켜|띄워|실행\s*(?:해|시켜))(?!\s*(?:져|졌|진|둔|놓은|놨|도|봤)"
+    r"(?:열고|열자|띄우고|실행\s*(?:하고|시키고)|(?:열어|켜|띄워|실행\s*(?:해|시켜))(?!\s*(?:져|졌|진|둔|놓은|놨|도|봤|(?:주|두|놓)?는|달라[고는])"
     r"|\s*(?:줘|달라)?(?:라?고)?\s*(?:하면|했|그랬)))"  # "카톡 열어줘 했는데 왜 ..." talks about it
 )
 # What may follow that verb if opening it is all the user asks for
@@ -862,10 +871,18 @@ def match_quick_open(text: str, *, target: str | None = None, whole: bool = Fals
     return None
 
 
-# "In ten minutes open YouTube" is for then, and Windows can schedule it. In Korean the name has to come first anyway
+# "In ten minutes open YouTube" is for then, and Windows can schedule it
 _LATER_RE = re.compile(
-    r"\bin (?:\w+ ){1,3}(?:seconds?|minutes?|mins?|hours?|days?)\b|\b(?:tomorrow|tonight|every|daily|at \d)"
-    r"|明天|今晚|每[天周隔]|(?:分钟|小时|天)后|[\d一二三四五六七八九十]点",
+    r"\bin (?:\w+ ){1,3}(?:seconds?|minutes?|mins?|hours?|days?)\b|\b(?:tomorrow|tonight|every|daily|later|at \d|(?:next|on) \w+day\b"
+    r"|at (?:noon|midnight|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b)"
+    r"|明天|今晚|每[天周隔]|(?:分钟|小时|天)后|[\d一二三四五六七八九十]点|(?:초|분|시간)\s*(?:뒤|후)에",
+    re.IGNORECASE,
+)
+# All that comes before the verb if it is to be done now. Else there is a time or a condition: "at nine", "remind me to"
+_NOW_LEAD_RE = re.compile(
+    r"(?:(?:hey|ok|okay|yes|yeah|so|now|then|and|please|just|(?:can|could|would|will) you|let['’]?s|go ahead and|(?:mini ?)?skydive"
+    r"|i (?:want|need)(?: you)? to|i['’]d like(?: you)? to|i would like(?: you)? to|i wanna"
+    r"|请|帮我|给我|麻烦你?|现在|那|好的?|快|我(?:想要?|要)|你?(?:能不能|可不可以|能|可以))[\s,，.。!！]*)*(?:[把用][^,，。]{1,12})?",
     re.IGNORECASE,
 )
 
@@ -877,8 +894,10 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         return clear
     if not text or _DESTRUCTIVE_PARTIAL_RE.search(text):
         return None
-    if _resolve_instant_target(target) == "windows" and _LATER_RE.search(text):
-        return None
+    if _resolve_instant_target(target) == "windows":
+        verb = _OPEN_VERB_RE.search(text)
+        if _LATER_RE.search(text) or verb and not _NOW_LEAD_RE.fullmatch(text, 0, verb.start()):
+            return None
     if named := match_quick_open(text, target=target):
         return named
     for pat, url in _INSTANT_SITES:
