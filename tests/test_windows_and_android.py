@@ -141,7 +141,7 @@ def test_android_executor_touch_scroll_cjk_and_apps(monkeypatch):
         ex2 = AndroidExecutor(serial="phone-1", coord_space="pixel", app_open_wait_ms=0)
         has_adb_ime["on"] = False
         r_clip = await ex2.execute(parse_action_line('type "测试粘贴"'), portrait_frame)
-        assert r_clip.ok and "cmd clipboard set text" in shell_calls[-1] and "279" in shell_calls[-1]
+        assert r_clip.ok and "cmd clipboard set text" in shell_calls[-2] and "279" in shell_calls[-1]
 
         # App launch & navigation keys
         r_app = await ex.execute(parse_action_line('open_app "微信"'), portrait_frame)
@@ -152,6 +152,42 @@ def test_android_executor_touch_scroll_cjk_and_apps(monkeypatch):
         assert r_copy.ok and shell_calls[-1] == "input keyevent 278"
 
     asyncio.run(run_all())
+
+
+def test_android_tv_apps_without_an_ordinary_entry_are_opened(monkeypatch):
+    monkeypatch.setattr("skydive_agent.actions.android_executor.resolve_adb_binary", lambda _p="adb": "/usr/bin/adb")
+    monkeypatch.setattr("skydive_agent.actions.android_executor.pick_android_serial", lambda s="", _a="adb": "tv-1")
+    monkeypatch.setitem(_DEVICE_DIMENSIONS, "tv-1", (1920, 1080))
+    installed = {"com.google.android.youtube.tv"}
+    launches: list[str] = []
+
+    async def fake_adb_shell(self, adb: str, target: str, shell_cmd: str, *, timeout: float = 8.0):
+        launches.append(shell_cmd)
+        if "LEANBACK_LAUNCHER" in shell_cmd and any(f"-p {pkg} " in shell_cmd for pkg in installed):
+            return (0, "Events injected: 1", "")
+        return (252, "** No activities found to run, monkey aborted.", "")
+
+    monkeypatch.setattr(AndroidExecutor, "_adb_shell", fake_adb_shell)
+    ex = AndroidExecutor(serial="tv-1", app_open_wait_ms=0)
+    assert asyncio.run(ex.execute(parse_action_line('open_app "com.google.android.youtube.tv"'), None)).ok
+    assert len(launches) == 2
+    assert not asyncio.run(ex.execute(parse_action_line('open_app "com.example.absent"'), None)).ok
+    assert asyncio.run(ex.execute(parse_action_line('open_app "유튜브"'), None)).ok
+
+
+def test_android_text_that_the_device_cannot_take_is_reported(monkeypatch):
+    monkeypatch.setattr("skydive_agent.actions.android_executor.resolve_adb_binary", lambda _p="adb": "/usr/bin/adb")
+    monkeypatch.setattr("skydive_agent.actions.android_executor.pick_android_serial", lambda s="", _a="adb": "tv-1")
+    monkeypatch.setitem(_DEVICE_DIMENSIONS, "tv-1", (1920, 1080))
+    sent: list[str] = []
+
+    async def fake_adb_shell(self, adb: str, target: str, shell_cmd: str, *, timeout: float = 8.0):
+        sent.append(shell_cmd)
+        return (0, "No shell command implementation." if "clipboard" in shell_cmd else "", "")
+
+    monkeypatch.setattr(AndroidExecutor, "_adb_shell", fake_adb_shell)
+    assert not asyncio.run(AndroidExecutor(serial="tv-1").execute(parse_action_line('type "날씨"'), None)).ok
+    assert not any("keyevent" in cmd for cmd in sent)  # else it pastes what was copied before
 
 
 def test_windows_struct_sizing_coord_mapping_and_unicode_encoding():

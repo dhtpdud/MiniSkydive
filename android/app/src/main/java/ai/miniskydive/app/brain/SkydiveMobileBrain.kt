@@ -35,6 +35,7 @@ enum class BrainState {
 }
 
 interface ExecutorBridge {
+    val isTv: Boolean get() = false
     suspend fun captureScreen(): ScreenSnapshot?
     suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean
     fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?)
@@ -233,7 +234,8 @@ class SkydiveMobileBrain(
         val openedSkills = mutableSetOf<String>()
         val seenOld = mutableSetOf<String>()
         // In the system prompt and not in the conversation, because a long task drops its first turns.
-        suspend fun instructions() = OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
+        suspend fun instructions() = (if (bridge.isTv) MobilePrompts.TV_RULES else "") +
+            OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
             withContext(ioDispatcher) { notes?.prompt(request, openedSkills).orEmpty() }
         var instructions = instructions()
         val modeTag = if (deep) "[MODE: DEEP_ACTION]" else "[MODE: FAST_ACTION]"

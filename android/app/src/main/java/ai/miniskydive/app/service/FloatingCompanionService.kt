@@ -13,6 +13,9 @@ import ai.miniskydive.app.brain.SkydiveMobileBrain
 import ai.miniskydive.app.ui.Box
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.MainActivity
+import ai.miniskydive.app.ui.addFocusRings
+import ai.miniskydive.app.ui.isTelevision
+import ai.miniskydive.app.ui.scaledForTelevision
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
@@ -38,6 +41,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -68,6 +72,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private val foldedAway = mutableListOf<View>()
     private var unfolded = false
 
+    /** The microphone also hears while another app is in front. */
+    private var micInForeground = false
+
+    override val isTv by lazy { isTelevision() }
+
     /** More than 0 while the assistant itself touches the screen. */
     private var agentTouches = 0
 
@@ -80,6 +89,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             mainHandler.postDelayed(this, 500L)
         }
     }
+
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.scaledForTelevision())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,19 +132,23 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         promoteToForeground()
 
-        if (Settings.canDrawOverlays(this)) {
+        installOverlayWindows()
+        MiniSkydiveAccessibilityService.connectedHook = {
+            // Its windows are gone each time that service ends, which a new system language also causes.
+            if (rootParams?.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) removeOverlayWindows()
             installOverlayWindows()
+            brain.refreshState()
         }
+        if (isTv) MiniSkydiveAccessibilityService.backHeldHook = ::openForRemote
 
         MiniSkydiveAccessibilityService.overlayVisibilityHook = { visible ->
-            mainHandler.post {
-                val vis = if (visible) View.VISIBLE else View.INVISIBLE
-                rootContainer?.visibility = vis
-                inkView?.visibility = vis
-            }
+            // Not `visibility`: the system can take a third of a second to remove a window whose input field was just open.
+            val alpha = if (visible) 1f else 0f
+            rootContainer?.alpha = alpha
+            inkView?.alpha = alpha
         }
 
-        voiceController.prewarmAsync()
+        if (hasMicPermission()) voiceController.prewarmAsync() // many TVs have no microphone, and little memory for the speech model
         setVoiceLive(hasMicPermission())
         mainHandler.post(idleCheck)
     }
@@ -142,6 +157,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         settings = prefs.load() // the settings screen starts the service again after every change
         brain.refreshState()
         when (intent?.action) {
+            ACTION_OPEN_INPUT -> openForRemote()
             ACTION_ENROLL_VOICE -> {
                 if (!brain.isLiveListening()) setVoiceLive(true)
                 if (brain.isLiveListening()) voiceController.enrollVoice(wakeWord())
@@ -161,6 +177,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun shutdownAndExit() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.backHeldHook = null
+        MiniSkydiveAccessibilityService.connectedHook = null
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()
@@ -175,6 +193,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onDestroy() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
+        MiniSkydiveAccessibilityService.backHeldHook = null
+        MiniSkydiveAccessibilityService.connectedHook = null
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()
@@ -232,11 +252,17 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission()) {
             try {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                micInForeground = true
                 return
             } catch (_: Exception) {
             }
         }
-        startForeground(NOTIF_ID, notif)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Android 14 ends the app when it names the microphone without the permission for it.
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
     }
 
     private fun setVoiceLive(enable: Boolean) {
@@ -247,6 +273,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
         brain.setLiveListening(enable)
         if (enable) {
+            if (!micInForeground) promoteToForeground() // the permission came later
             voiceController.start()
         } else {
             voiceController.stop()
@@ -255,12 +282,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     private fun installOverlayWindows() {
         if (rootContainer != null) return
+        val type = if (Settings.canDrawOverlays(this)) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else { // many TVs have no screen for that permission, and the accessibility service needs none
+            windowManager = MiniSkydiveAccessibilityService.activeInstance?.getSystemService(WindowManager::class.java) ?: return
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
 
         val ink = InkOverlayView(this)
         val inkLp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -359,7 +392,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         statusBadge = badge
 
         val stopBtn = TextView(this).apply {
-            text = getString(R.string.capsule_stop)
+            text = getString(if (isTv) R.string.capsule_stop_tv else R.string.capsule_stop)
             visibility = View.GONE
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -397,7 +430,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f, strokeDp = 1f)
             setOnClickListener { shutdownAndExit() }
         }
-        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
+        if (!isTv) capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
         capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
         capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
 
@@ -406,18 +439,22 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            // The keyboard of a TV fills the bottom of the screen.
+            gravity = (if (isTv) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = dp(46)
+            y = dp(if (isTv) 24 else 46)
         }
 
-        enableCapsuleDrag(capsule, container, lp)
-        enableCapsuleDrag(badge, container, lp) // folded, there is little else to hold
+        if (!isTv) {
+            enableCapsuleDrag(capsule, container, lp)
+            enableCapsuleDrag(badge, container, lp) // folded, there is little else to hold
+        }
         container.addView(capsule)
+        if (isTv) container.addFocusRings()
         windowManager.addView(container, lp)
         rootContainer = container
         rootParams = lp
@@ -437,6 +474,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEND
             background = null
         }
         promptInput = input
@@ -450,6 +488,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 brain.onUserUtterance(txt)
             }
         }
+        input.setOnEditorActionListener { _, _, _ -> sendBtn.performClick() }
         val closeDrawerBtn = pillIconButton("✕") {
             closeInputDrawer()
         }
@@ -460,7 +499,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     private fun closeInputDrawer() {
         inputDrawer?.visibility = View.GONE
-        setOverlayFocusable(false)
+        if (isTv) setUnfolded(false) else setOverlayFocusable(false)
+    }
+
+    /** For a TV, where the remote control reaches the capsule only while its input field is open. Ends the running task. */
+    private fun openForRemote() {
+        if (brain.isRunning()) brain.interrupt("remote_back_held")
+        if (brain.isLiveListening()) brain.wake()
+        setUnfolded(true)
+        openInputDrawer()
     }
 
     /** Folded, the capsule shows only its state, and the stop button while a task runs. */
@@ -471,15 +518,13 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     }
 
     private fun toggleInputDrawer() {
-        val drawer = inputDrawer ?: return
-        val opening = drawer.visibility != View.VISIBLE
-        if (opening) {
-            drawer.visibility = View.VISIBLE
-            setOverlayFocusable(true)
-            promptInput?.requestFocus()
-        } else {
-            closeInputDrawer()
-        }
+        if (inputDrawer?.visibility == View.VISIBLE) closeInputDrawer() else openInputDrawer()
+    }
+
+    private fun openInputDrawer() {
+        inputDrawer?.visibility = View.VISIBLE
+        setOverlayFocusable(true)
+        promptInput?.requestFocus()
     }
 
     private fun setOverlayFocusable(focusable: Boolean) {
@@ -614,6 +659,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun onStateChanged(state: BrainState) {
         mainHandler.post {
+            // Else the keys that the assistant presses would go to the capsule.
+            if (isTv && unfolded && brain.isRunning()) closeInputDrawer()
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
                 BrainState.LISTENING -> Triple(getString(R.string.state_listening), "#10B981", "#10B981")
@@ -658,6 +705,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
         const val ACTION_ENROLL_VOICE = "ai.miniskydive.app.ENROLL_VOICE"
+        const val ACTION_OPEN_INPUT = "ai.miniskydive.app.OPEN_INPUT"
 
         /** A touch anywhere else is reported to the capsule, which then folds. */
         private const val UNFOLDED_FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or

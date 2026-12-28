@@ -3,6 +3,7 @@ package ai.miniskydive.app.service
 import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.CoordinateMapper
 import ai.miniskydive.app.brain.ScreenSnapshot
+import ai.miniskydive.app.ui.isTelevision
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
@@ -15,15 +16,24 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -43,6 +53,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
+        connectedHook?.invoke()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -50,6 +61,21 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val backHeld = Runnable { backHeldHook?.invoke() }
+
+    /** Only a TV sends the keys here, see `xml-television`. */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_BACK || backHeldHook == null) return false
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0) mainHandler.postDelayed(backHeld, BACK_HELD_MS)
+        } else if (mainHandler.hasCallbacks(backHeld)) {
+            mainHandler.removeCallbacks(backHeld)
+            performGlobalAction(GLOBAL_ACTION_BACK) // a short press after all, which the app has not seen yet
+        }
+        return true
+    }
 
     override fun onDestroy() {
         if (activeInstance === this) {
@@ -73,9 +99,14 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
-        overlayVisibilityHook?.invoke(false)
-        delay(28L)
         val rawBitmap = try {
+            // Frames and not a fixed time, because a slow device needs longer until the capsule is off the screen.
+            withTimeoutOrNull(1000L) {
+                withContext(Dispatchers.Main) {
+                    overlayVisibilityHook?.invoke(false)
+                    repeat(HIDDEN_AFTER_FRAMES) { awaitFrame() }
+                }
+            }
             withTimeoutOrNull(2500L) {
                 val deferred = CompletableDeferred<Bitmap?>()
                 takeScreenshot(
@@ -103,7 +134,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 deferred.await()
             }
         } finally {
-            overlayVisibilityHook?.invoke(true)
+            mainHandler.post { overlayVisibilityHook?.invoke(true) }
         } ?: return null
 
         return withContext(Dispatchers.Default) {
@@ -151,7 +182,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "click", "move" -> {
                 val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
                 onTouchFeedback?.invoke(px, py)
-                dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = 55L)
+                (cmd.verb == "click" && isTelevision() && clickNodeAt(px.toInt(), py.toInt())) ||
+                    dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = 55L)
             }
             "double_click" -> {
                 val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
@@ -198,7 +230,10 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 dispatchSinglePath(path, durationMs = (cmd.points.size * 18L).coerceIn(180L, 1200L))
             }
             "type" -> injectText(cmd.text)
-            "press" -> executeKeyAction(cmd.keys)
+            // On a TV `press down down center` is three keys. It ends at one that fails, or the rest would hit something else.
+            "press" -> (if (isTelevision()) cmd.keys else cmd.keys.takeLast(1)).all { key ->
+                executeKeyAction(key).also { if (cmd.keys.size > 1) delay(KEY_GAP_MS) }
+            }
             "open_app" -> launchAppByName(cmd.text)
             "open_url" -> openWebUrl(cmd.text)
             else -> false
@@ -264,9 +299,36 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun executeKeyAction(keys: List<String>): Boolean {
-        val k = keys.lastOrNull()?.lowercase() ?: return false
-        return when (k) {
+    /** Presses what an app says is at this point. Few TV apps take touches. */
+    private fun clickNodeAt(x: Int, y: Int): Boolean {
+        val box = Rect()
+        fun find(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            node?.getBoundsInScreen(box) ?: return null
+            if (!node.isVisibleToUser || !box.contains(x, y)) return null
+            for (i in node.childCount - 1 downTo 0) find(node.getChild(i))?.let { return it }
+            return node.takeIf { it.isClickable }
+        }
+        return find(rootInActiveWindow)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+    }
+
+    private fun pressDpad(globalAction: Int, direction: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return performGlobalAction(globalAction)
+        // shortcut: older versions let nobody press these keys, so this fails in apps that hide their items from
+        // accessibility services, such as games; it can go when minSdk is 33
+        val root = rootInActiveWindow ?: return false
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (direction == 0) return focused?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+        return (focused ?: root).focusSearch(direction)?.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ?: false
+    }
+
+    private fun changeVolume(direction: Int): Boolean {
+        val audio = getSystemService(AudioManager::class.java)
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        return !audio.isVolumeFixed
+    }
+
+    private fun executeKeyAction(key: String): Boolean {
+        return when (key) {
             "back", "esc", "escape" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
             "recent", "recents", "apps" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
@@ -274,10 +336,33 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "enter", "return", "search", "send" -> {
                 val root = rootInActiveWindow
                 val node = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(root)
+                if (isTelevision() && node?.isEditable != true) return executeKeyAction("center")
                 node?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) ?: false
+            }
+            "up" -> pressDpad(GLOBAL_ACTION_DPAD_UP, View.FOCUS_UP)
+            "down" -> pressDpad(GLOBAL_ACTION_DPAD_DOWN, View.FOCUS_DOWN)
+            "left" -> pressDpad(GLOBAL_ACTION_DPAD_LEFT, View.FOCUS_LEFT)
+            "right" -> pressDpad(GLOBAL_ACTION_DPAD_RIGHT, View.FOCUS_RIGHT)
+            "center", "ok", "select" -> pressDpad(GLOBAL_ACTION_DPAD_CENTER, 0)
+            "volume_up" -> changeVolume(AudioManager.ADJUST_RAISE)
+            "volume_down" -> changeVolume(AudioManager.ADJUST_LOWER)
+            "mute" -> changeVolume(AudioManager.ADJUST_TOGGLE_MUTE)
+            "play_pause" -> {
+                val audio = getSystemService(AudioManager::class.java)
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                }
+                true
             }
             else -> false
         }
+    }
+
+    /** Apps made for TVs often have no ordinary entry, and the settings of a TV have none at all. */
+    private fun launchIntent(pkg: String): Intent? {
+        if (!isTelevision()) return packageManager.getLaunchIntentForPackage(pkg)
+        return packageManager.getLeanbackLaunchIntentForPackage(pkg) ?: packageManager.getLaunchIntentForPackage(pkg)
+            ?: Intent(Settings.ACTION_SETTINGS).setPackage(pkg).takeIf { it.resolveActivity(packageManager) != null }
     }
 
     private fun launchAppByName(rawName: String): Boolean {
@@ -292,7 +377,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
 
         for (pkg in candidates) {
-            val intent = pm.getLaunchIntentForPackage(pkg)
+            val intent = launchIntent(pkg)
             if (intent != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
@@ -314,7 +399,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             null
         }
         if (matched != null) {
-            val intent = pm.getLaunchIntentForPackage(matched.packageName)
+            val intent = launchIntent(matched.packageName)
             if (intent != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
@@ -345,8 +430,21 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         @Volatile
         var activeInstance: MiniSkydiveAccessibilityService? = null
 
+        /** Call it on the main thread. */
         @Volatile
         var overlayVisibilityHook: ((Boolean) -> Unit)? = null
+
+        /** The service is there, for the first time or again. */
+        @Volatile
+        var connectedHook: (() -> Unit)? = null
+
+        /** For a TV: BACK is being held on the remote control. While this is null, that key is left alone. */
+        @Volatile
+        var backHeldHook: (() -> Unit)? = null
+
+        private const val BACK_HELD_MS = 600L
+        private const val HIDDEN_AFTER_FRAMES = 3 // the app draws, then the screen follows
+        private const val KEY_GAP_MS = 180L // for the focus to arrive
 
         private val APP_PACKAGES: Map<String, List<String>> = mapOf(
             "微信" to listOf("com.tencent.mm"),
@@ -379,10 +477,12 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "腾讯会议" to listOf("com.tencent.wemeet.app"),
             "携程" to listOf("ctrip.android.view"),
             "滴滴" to listOf("com.sdu.didi.psnger"),
+            "유튜브" to listOf("com.google.android.youtube", "com.google.android.youtube.tv"),
+            "넷플릭스" to listOf("com.netflix.mediaclient", "com.netflix.ninja"),
             "浏览器" to listOf("com.android.chrome", "com.huawei.browser", "com.android.browser"),
             "chrome" to listOf("com.android.chrome"),
-            "设置" to listOf("com.android.settings"),
-            "settings" to listOf("com.android.settings"),
+            "设置" to listOf("com.android.settings", "com.android.tv.settings"),
+            "settings" to listOf("com.android.settings", "com.android.tv.settings"),
             "相机" to listOf("com.android.camera", "com.huawei.camera"),
             "相册" to listOf("com.google.android.apps.photos", "com.android.gallery3d"),
         )

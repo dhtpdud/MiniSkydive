@@ -99,9 +99,10 @@ if [ -x "$APKSIGNER" ]; then
   "$APKSIGNER" verify --verbose "$APK_OUT"
 fi
 
-# Assert bundled native ARM64 JNI + offline ONNX models exist inside the final signed APK
+# Assert bundled native ARM JNI (64-bit, and 32-bit for TVs) + offline ONNX models exist inside the final signed APK
 APK_TOC="$(unzip -l "$APK_OUT")"
 grep -q "lib/arm64-v8a/libsherpa-onnx-jni.so" <<<"$APK_TOC"
+grep -q "lib/armeabi-v7a/libsherpa-onnx-jni.so" <<<"$APK_TOC"
 grep -q "assets/models/silero_vad.onnx" <<<"$APK_TOC"
 grep -q "assets/models/sensevoice/model.int8.onnx" <<<"$APK_TOC"
 grep -q "assets/models/sensevoice/tokens.txt" <<<"$APK_TOC"

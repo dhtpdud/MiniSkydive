@@ -80,6 +80,9 @@ ANDROID_APP_PACKAGES: dict[str, str] = {
     "chrome": "com.android.chrome",
     "google chrome": "com.android.chrome",
     "youtube": "com.google.android.youtube",
+    "유튜브": "com.google.android.youtube",
+    "netflix": "com.netflix.mediaclient",
+    "넷플릭스": "com.netflix.mediaclient",
     "gmail": "com.google.android.gm",
     "maps": "com.google.android.apps.maps",
     "google maps": "com.google.android.apps.maps",
@@ -100,6 +103,13 @@ ANDROID_APP_PACKAGES: dict[str, str] = {
     "clock": "com.android.deskclock",
     "文件": "com.android.documentsui",
     "files": "com.android.documentsui",
+}
+
+# What the same app is called on a TV.
+ANDROID_TV_PACKAGES: dict[str, str] = {
+    "com.android.settings": "com.android.tv.settings",
+    "com.google.android.youtube": "com.google.android.youtube.tv",
+    "com.netflix.mediaclient": "com.netflix.ninja",
 }
 
 ANDROID_KEYCODES: dict[str, int] = {
@@ -495,13 +505,15 @@ class AndroidExecutor:
                     rc, out, err = await self._adb_shell(
                         adb,
                         target,
-                        f"cmd clipboard set text {shlex.quote(seg)} && input keyevent 279",
+                        f"cmd clipboard set text {shlex.quote(seg)}",
                     )
-                    if rc != 0 or "Error" in out or "Exception" in err:
+                    # A ROM without that command says so and still ends with 0.
+                    if rc != 0 or "Error" in out or "Exception" in err or "No shell command" in out + err:
                         raise RuntimeError(
                             "CJK/Unicode input on this Android ROM requires ADBKeyboard "
                             "(install ADBKeyboard.apk or type via on-screen keyboard)."
                         )
+                    await self._adb_shell(adb, target, "input keyevent 279")
             if idx < len(lines) - 1:
                 await self._adb_shell(adb, target, "input keyevent 66")
 
@@ -614,12 +626,17 @@ class AndroidExecutor:
                 pkg = await self._resolve_package(adb, target, raw_name)
                 if not pkg:
                     raise RuntimeError(f"Unknown Android app {raw_name!r}; pass package ID or tap its home-screen icon.")
-                rc, out, err = await self._adb_shell(
-                    adb,
-                    target,
-                    f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1",
-                )
-                if rc != 0 or "No activities found" in out:
+                # An app made for TVs may have only the second entry, and a name of its own.
+                entries = [(pkg, "LAUNCHER"), (pkg, "LEANBACK_LAUNCHER"), (ANDROID_TV_PACKAGES.get(pkg, pkg), "LEANBACK_LAUNCHER")]
+                for name, category in dict.fromkeys(entries):
+                    rc, out, err = await self._adb_shell(
+                        adb,
+                        target,
+                        f"monkey -p {shlex.quote(name)} -c android.intent.category.{category} 1",
+                    )
+                    if rc == 0 and "No activities found" not in out:
+                        break
+                else:
                     raise RuntimeError(f"Failed to launch {pkg}: {err or out}")
                 if self.app_open_wait_ms > 0:
                     await asyncio.sleep(self.app_open_wait_ms / 1000.0)
