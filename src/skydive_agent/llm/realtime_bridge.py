@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from ..actions.parser import match_instant_clear, names_control, parse_action_line
+from ..actions.risky import REFUSALS
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from . import spending
@@ -266,7 +267,7 @@ def _convert_norm1000_cmd_to_session_space(
     return ActionCommand(verb=cmd.verb, args=args, raw=cmd.raw)
 
 
-_NON_GUI_VERBS = {"say", "done", "noop", "standby", "clear", "pen", "marker", "label", "caption"}
+_NON_GUI_VERBS = {"say", "done", "noop", "standby", "clear", "pen", "marker", "label", "caption", "confirm"}
 
 
 class RealtimeSessionBridge:
@@ -326,6 +327,7 @@ class RealtimeSessionBridge:
         self._turn_any_cmd: bool = False
         self._step_count: int = 0
         self._turn_cancelled: bool = False
+        self._turn_refused: str = ""
         self._active_turn_opened_task: bool = False
         self._gemini_transcript_buf: str = ""
         self._exec_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -422,6 +424,7 @@ class RealtimeSessionBridge:
         self._turn_saw_terminal = False
         self._turn_any_cmd = False
         self._turn_cancelled = False
+        self._turn_refused = ""  # what the user did not agree to. The rest of the turn is left out
         self._turn_t0 = time.perf_counter()
         self.last_ttft_ms = None
         if reset_steps:
@@ -623,7 +626,7 @@ class RealtimeSessionBridge:
             if item is None:
                 await self._on_turn_finished()
                 continue
-            if self._turn_cancelled:
+            if self._turn_cancelled or self._turn_refused:
                 continue
             raw_line = item.strip().strip("`")
             if not raw_line or raw_line.lower() in ("plaintext", "text", "bash"):
@@ -644,7 +647,10 @@ class RealtimeSessionBridge:
 
             frame = self._get_latest_frame()
             mapped_cmd = _convert_norm1000_cmd_to_session_space(parsed, frame, self._get_coord_space())
-            await self._execute_action(mapped_cmd, frame)
+            turn = self._turn_t0
+            done = await self._execute_action(mapped_cmd, frame)
+            if done.error in REFUSALS and turn == self._turn_t0:
+                self._turn_refused = done.error
 
     async def _on_turn_finished(self) -> None:
         if self._turn_cancelled:
@@ -674,9 +680,10 @@ class RealtimeSessionBridge:
             next_frame = fresh or self._get_latest_frame()
             if self._turn_cancelled:
                 return
+            refused = self._turn_refused
             self._reset_turn_state(reset_steps=False)
             await self._set_label("Working", "Action")
-            cont_prompt = (
+            cont_prompt = f"[NOT carried out: {refused}]" if refused else (
                 f"[Step {self._step_count} executed. Inspect the updated screen above: "
                 'emit the next required action line(s), or `done "completed"` if the goal is achieved.]'
             )

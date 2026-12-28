@@ -25,6 +25,7 @@ from typing import Any
 
 from PIL import Image
 
+from ..actions.risky import spots
 from ..actions.windows_executor import map_windows_coords, resolve_windows_vk
 from ..types import ActionCommand, ScreenFrame
 
@@ -49,6 +50,14 @@ _SELECTED = """(() => {
   const e = document.activeElement;
   return e && typeof e.selectionStart === 'number' ? e.value.slice(e.selectionStart, e.selectionEnd) : String(getSelection());
 })()"""
+
+_PRESSED = """((x, y, enter) => {
+  const on = x === null ? document.activeElement : document.elementFromPoint(x, y);
+  const e = on?.closest('button, a, [role=button], [role=link], [role=menuitem], input[type=submit], input[type=button], input[type=image]')
+    ?? (enter && on?.tagName === 'INPUT' ? on.form?.querySelector('[type=submit], button:not([type])') : null);
+  return e && [e.getAttribute('aria-label') || e.innerText || e.value || e.title || e.alt || '', e.matches('a, [role=link]') ? 'link' : 'button',
+    [...document.querySelectorAll('textarea, [contenteditable]')].some(t => (t.value || t.innerText || '').trim() !== '')];
+})"""
 
 
 class BrowserError(RuntimeError):
@@ -370,6 +379,17 @@ class HiddenBrowser:
             data = out.getvalue()
         visited = await self._call("Page.getNavigationHistory", page)
         return ScreenFrame(data, width, height), visited["entries"][visited["currentIndex"]]["url"]
+
+    async def pressed(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None, coord_space: str) -> tuple[str, str, bool] | None:
+        """The button or link that `cmd` would press: its name, "button" or "link", and whether text waits on its page.
+
+        shortcut: not one inside a frame or a shadow root, where `Accessibility.getPartialAXTree` would have to be asked."""
+        space = self._spaces.get(agent)
+        if space is None:
+            return None
+        x, y = next((map_windows_coords(*spot, frame=frame, primary_bounds=(0, 0, *SIZE), coord_space=coord_space) for spot in spots(cmd)), (None, None))
+        enter = cmd.verb == "type" or bool({"enter", "return"} & {str(k).lower() for k in cmd.args.get("keys", [])})
+        return await self._value(await self._page(space), f"{_PRESSED}({json.dumps(x)}, {json.dumps(y)}, {json.dumps(enter)})")
 
     async def act(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None, coord_space: str) -> str | None:
         """Returns what there is to know about it that the picture does not show."""

@@ -263,6 +263,7 @@ class TaskCrew:
         rt.front_bounds = functools.partial(self.front_bounds, lead)
         rt.own_window, rt.is_own = functools.partial(self.window_of, lead), functools.partial(self.owns, lead)
         rt.app_control = owner.app_control
+        rt.ask_user = owner.ask_user and functools.partial(s.ask_user, lead)
         rt.sync_target_prompt()
         rt.on_event(functools.partial(self._on_event, lead))
         return lead

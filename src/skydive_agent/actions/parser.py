@@ -422,6 +422,9 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return ActionCommand(verb="find_old", args={"text": _unquote(parts[1])}, raw=line)
     if first_verb == "move_old" and len(parts) == 2:
         return ActionCommand(verb="move_old", args={"ids": re.findall(r"M\d+", parts[1].upper())}, raw=line)
+    if first_verb == "confirm":  # Only with quotes: "Confirm the order" is a sentence
+        text = _unquote(parts[1]) if len(parts) == 2 and parts[1][0] in "\"'" else ""
+        return ActionCommand(verb="confirm", args={"text": text}, raw=line) if text.strip() else None
     if first_verb in _STRING_VERBS and len(parts) == 2:
         text = _unquote(parts[1])
         if text:
@@ -526,7 +529,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     return None
 
 
-_QUOTING_VERBS = {"remember", "schedule", "caption", "label"}  # those may have something before or after the text
+_QUOTING_VERBS = {"remember", "schedule", "caption", "label", "confirm"}  # those may have something before or after the text
 _QUOTE_RE = re.compile(r'(?<!\\)"')
 _TEXT_BEGINS_RE = re.compile(r'(?:(?:skill|[MS]\d+|[-\d.,()]+|\w+=\S+)\s+)*"', re.IGNORECASE)
 
@@ -580,7 +583,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
-    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "unschedule", "open_skill", "find_old", "move_old", "background"):
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "unschedule", "open_skill", "find_old", "move_old", "background", "confirm"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:
             return f"{v} {json.dumps(val, ensure_ascii=False)}"

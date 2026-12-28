@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from ..actions.bash_tool import BashExecResult
+from ..actions import risky
+from ..actions.bash_tool import BashExecResult, check_bash_safety
 from ..agent_screen import AgentScreen, ScreenGone
 from ..agent_screen.browser import SIZE, BrowserError, HiddenBrowser, SiteRefused
 from ..config import AppConfig, ModeProfile
@@ -66,6 +67,12 @@ class _Hands:
         self._apps: set[str] = set()
         self._address = ""
         self.notes: list[str] = []  # what the next picture does not show
+        self.job = ""
+
+    @property
+    def asks_first(self) -> bool:
+        """The user cannot be asked from here. So what they would be asked about on their own screen is not done at all."""
+        return self._team._owner.asks_first
 
     async def look(self, max_edge: int, jpeg_quality: int) -> ScreenFrame:
         if self._place == "screen":
@@ -96,7 +103,7 @@ class _Hands:
             self._apps.add(app)
         done = await self._team.screen.call(
             "act", agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
-            width=frame.width if frame else 0, height=frame.height if frame else 0,
+            width=frame.width if frame else 0, height=frame.height if frame else 0, job=self.job if self.asks_first else None,
         )
         return None if done.get("ok") else str(done.get("error"))
 
@@ -107,6 +114,10 @@ class _Hands:
         if cmd.verb != "open_url":
             if not self._place:
                 return "nothing is open yet"
+            if self.asks_first and risky.matters(cmd):
+                pressed = await self._team.browser.pressed(self._name, cmd, frame, self._coord_space)
+                if pressed and risky.of_name(pressed[0], pressed[1], typed=pressed[2]) and not risky.asked_for_ai("", pressed[0], self.job):
+                    return risky.NEEDS_YES
             note = await self._team.browser.act(self._name, cmd, frame, self._coord_space)
         else:
             url = str(cmd.args.get("text", "")).strip()
@@ -132,6 +143,8 @@ class _Hands:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if cmd.verb in ("say", "done", "noop", "escalate", "standby"):
             return ActionResult(command=cmd)
+        if cmd.verb == "confirm":
+            return ActionResult(command=cmd, ok=False, error=risky.NEEDS_YES)
         if cmd.verb in _OVERLAY_VERBS:
             return ActionResult(command=cmd, ok=False, error="nobody watches this screen; put it into your `say` report")
         began = time.perf_counter()
@@ -185,6 +198,7 @@ class _Helper(SkyDiveRuntime):
         return frame
 
     async def work(self, job: str) -> dict:
+        self._hands.job = job
         self._store_captured_frame(await self._look(), "initial")
         order = _ORDER.format(folder=self.history.session_dir.resolve(), apps=_APPS if self._team.apps else _NO_APPS)
         return await self.submit_text(order + job, source="planner")
@@ -204,6 +218,8 @@ class _Helper(SkyDiveRuntime):
         return frame
 
     async def _run_bash(self, command: str) -> BashExecResult:
+        if self._hands.asks_first and risky.of_shell(command) and check_bash_safety(command) is None:
+            return BashExecResult(command, -1, "", f"Not run: {risky.NEEDS_YES}", 0.0)
         if not self._team.screen_ready:
             return await super()._run_bash(command)
         limit_s = self.cfg.agent.slow_bash_timeout_s
