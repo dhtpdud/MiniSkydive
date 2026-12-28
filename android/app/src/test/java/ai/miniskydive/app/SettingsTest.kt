@@ -153,12 +153,12 @@ class SettingsTest {
     fun theAgentsOfTheWindowsAppComeAlong() {
         val file = """{"app": "MiniSkydive", "settings": {"mode": "fast", "fast_profile": "a", "planner_profile": "b", "agent_mode": "normal"},
             "profiles": [${profile("a")}, ${profile("b")}, ${profile("live", "gemini_live")}],
-            "modes": [${agent("talk", "live")}, ${agent("fast", "a", "b")}, ${agent("alone", "b", method = "deep")}, ${agent("half", "a", "live")}]}"""
+            "modes": [${agent("talk", "live")}, ${agent("fast", "a", "b")}, ${agent("alone", "b", method = "deep")}, ${agent("both", "a", "a")}, ${agent("half", "a", "live")}]}"""
         val s = SettingsFile.read(file, AgentSettings()).first
-        assertEquals("one that talks in real time cannot work here", listOf("fast", "alone", "half"), s.agents.map { it.id })
+        assertEquals("one that talks in real time cannot work here", listOf("fast", "alone", "both", "half"), s.agents.map { it.id })
         assertEquals("fast", s.agent.id)
         assertEquals("fast 지침", s.commonInstructions)
-        assertEquals("a planner that cannot be used here", "a", s.planningOf(s.agents[2]).id)
+        assertEquals("a planner that cannot be used here", "a", s.planningOf(s.agents.last()).id)
         assertEquals("b", s.copy(agentId = "alone").acting.url.substringAfter("//").substringBefore('.'))
 
         assertEquals("the next profile takes over", "b", s.without(s.profiles[0]).run { actingOf(agents[0]).id })
