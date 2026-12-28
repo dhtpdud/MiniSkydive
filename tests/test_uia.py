@@ -1,4 +1,5 @@
 """What Windows tells about controls, read from a real window on a desktop that nobody sees."""
+import ctypes
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ from skydive_agent.actions import uia
 
 user = ctypes.WinDLL("user32")
 user.CreateDesktopW.restype = user.CreateWindowExW.restype = w.HANDLE
-desktop = w.HANDLE(user.CreateDesktopW("skydive_test_uia", None, None, 0, 0x10000000, None))
+desktop = w.HANDLE(user.CreateDesktopW(sys.argv[1], None, None, 0, 0x10000000, None))
 assert desktop and user.SetThreadDesktop(desktop)
 start = uia._start
 uia._pool._initializer = lambda: (user.SetThreadDesktop(desktop), start())
@@ -28,8 +29,10 @@ def window():
         return user.CreateWindowExW(0, kind, text, style, 20, y, 300, 26, w.HWND(parent), None, None, None)
     made["top"] = top = user.CreateWindowExW(0, "#32770", "Test", 0x10CF0000, 100, 100, 500, 400, None, None, None, None)
     for name, args in {"send": ("BUTTON", "보내기", 0x50010000, 20), "off": ("BUTTON", "Off", 0x58010000, 60),
-                       "text": ("EDIT", "Hello", 0x50810000, 100), "secret": ("EDIT", "geheim", 0x50810020, 140)}.items():
+                       "text": ("EDIT", "Hello", 0x50810000, 100), "secret": ("EDIT", "geheim", 0x50810020, 140),
+                       "list": ("LISTBOX", "", 0x50810100, 180)}.items():
         made[name] = add(*args, top)
+    user.SendMessageW(w.HWND(made["list"]), 0x180, 0, ctypes.c_wchar_p("Row"))  # LB_ADDSTRING
     ready.set()
     msg = w.MSG()
     while user.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -37,6 +40,8 @@ def window():
 
 threading.Thread(target=window, daemon=True).start()
 ready.wait(5)
+'''
+_READS = _WINDOW + r'''
 found = {c.name or c.value or "secret": c for c in uia.read(made["top"], budget_s=10)}
 fields = uia.read(made["top"], fields=True, budget_s=10)
 send = found["보내기"]
@@ -46,15 +51,66 @@ print(json.dumps({"send": [send.kind, send.enabled, send.bounds[2:]], "off": fou
                   "secret": [found["secret"].password, found["secret"].value],
                   "fields": [c.value for c in fields], "down": moved[0].bounds[1] - send.bounds[1]}))
 '''
+_ASKS_ANOTHER_PROGRAM = r'''
+import ctypes, json, subprocess, sys
+from ctypes import wintypes as w
+from skydive_agent.actions import uia, windows_executor as win
+
+sys.stdout = sys.stderr = open(sys.argv[1], "w", encoding="utf-8")
+win.enable_windows_dpi_awareness()
+program = subprocess.Popen([sys.executable, "-c", sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # ends with its input
+made, box = json.loads(program.stdout.readline()), w.RECT()
+row = next(c for c in uia.read(made["top"], budget_s=10) if c.name == "Row")
+ctypes.windll.user32.GetWindowRect(w.HWND(made["list"]), ctypes.byref(box))
+print(json.dumps({"list": [box.left, box.top, box.right, box.bottom], "read": row.bounds,
+                  "at": uia.at(*row.center, budget_s=10).bounds, "now": uia.now(row, budget_s=10).bounds}))
+'''
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 def test_a_real_window_tells_its_controls_but_no_password():
-    done = subprocess.run([sys.executable, "-c", _WINDOW], capture_output=True, text=True, encoding="utf-8", timeout=40,
+    done = subprocess.run([sys.executable, "-c", _READS, f"skydive_test_uia{os.getpid()}"], capture_output=True, text=True, encoding="utf-8", timeout=40,
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PYTHONIOENCODING": "utf-8"})
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.splitlines()[-1]) == {
         "send": ["button", True, [300, 26]], "off": False, "secret": [True, ""], "fields": ["Hello", ""], "down": 230}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_a_row_in_a_program_that_does_not_know_display_scaling_has_one_place(monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+    said, name = tmp_path / "said", f"skydive_test_uia{os.getpid()}"
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    user.CreateDesktopW.restype = ctypes.c_void_p
+    assert user.CreateDesktopW(name, None, None, 0, 0x10000000, None)
+    # Both have to start there: `SetThreadDesktop` is not enough for Windows to ask within the other program
+    startup, process = (ctypes.c_void_p * 13)(104, None, ctypes.cast(ctypes.c_wchar_p(name), ctypes.c_void_p)), (ctypes.c_void_p * 3)()
+    program = _WINDOW.replace("sys.argv[1]", repr(name)) + "print(json.dumps(made), flush=True); sys.stdin.read()"
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline([sys.executable, "-c", _ASKS_ANOTHER_PROGRAM, str(said), program]))
+    assert kernel.CreateProcessW(None, line, None, None, False, 0x08000000, None, None, startup, process)  # CREATE_NO_WINDOW
+    if kernel.WaitForSingleObject(ctypes.c_void_p(process[0]), 40_000):
+        kernel.TerminateProcess(ctypes.c_void_p(process[0]), 1)
+    told = json.loads(said.read_text(encoding="utf-8"))
+    left, top, right, bottom = told["list"]
+    if right - left == 300:
+        pytest.skip("this display is not scaled")
+    x, y, w, h = told["read"]
+    assert left <= x < x + w <= right and top <= y < y + h <= bottom and w > 300
+    assert told["at"] == told["now"] == told["read"]
+
+
+@pytest.mark.parametrize("levels", [1, 8])  # `focused`, and `at` and `now`
+def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, levels):
+    """As above, for a display that is not scaled."""
+    has = {uia._TYPE: 50007, uia._NAME: "Row", uia._RUNTIME_ID: (1, 2)}
+    first, asked_for = {**has, uia._BOUNDS: (80, 80, 80, 16)}, {**has, uia._BOUNDS: (100, 100, 100, 20)}
+    reader = uia._Reader.__new__(uia._Reader)
+    reader.cache = reader.walker = None
+    reader._get = lambda element, prop: element.get(prop)
+    monkeypatch.setattr(uia, "_own_programs", set)
+    refs = type("Refs", (), {"get": lambda _, method, *__: None if method is uia._parent else asked_for})()
+    assert [c.bounds for c in reader._outwards(refs, first, 7, levels)] == [(100, 100, 100, 20)]
+    assert reader._outwards(refs, None, 7, levels) == []  # nothing has the keyboard
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

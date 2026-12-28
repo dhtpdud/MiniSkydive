@@ -102,8 +102,8 @@ def _method(number: int, *args: Any) -> Callable[..., Any]:
 
 
 _element_from_handle = _method(10, wintypes.HWND, _PTR, _OUT)
-_element_from_point = _method(11, wintypes.POINT, _PTR, _OUT)
-_focused_element = _method(12, _PTR, _OUT)
+_element_from_point = _method(7, wintypes.POINT, _OUT)
+_focused_element = _method(8, _OUT)
 _control_walker = _method(14, _OUT)
 _cache_request = _method(20, _OUT)
 _condition = _method(23, ctypes.c_int, _Variant, _OUT)
@@ -113,6 +113,7 @@ _auto_set_focus = _method(59, wintypes.BOOL)
 _connection_timeout = _method(61, wintypes.DWORD)
 _transaction_timeout = _method(63, wintypes.DWORD)
 _find_all = _method(8, ctypes.c_int, _PTR, _PTR, _OUT)
+_updated = _method(9, _PTR, _OUT)
 _property = _method(12, ctypes.c_int, ctypes.POINTER(_Variant))
 _parent = _method(9, _PTR, _PTR, _OUT)
 _length = _method(3, ctypes.POINTER(ctypes.c_int))
@@ -256,14 +257,16 @@ class _Reader:
         user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
         window = user32.GetAncestor(wintypes.HWND(user32.WindowFromPoint(wintypes.POINT(x, y))), 2) or 0  # GA_ROOT
         with _Refs() as refs:
-            return self._outwards(refs, refs.get(_element_from_point, self.automation, wintypes.POINT(x, y), self.cache), window)
+            return self._outwards(refs, refs.get(_element_from_point, self.automation, wintypes.POINT(x, y)), window)
 
     def focused(self) -> list[Control]:
         with _Refs() as refs:
-            return self._outwards(refs, refs.get(_focused_element, self.automation, self.cache), front_window() or 0, levels=1)
+            return self._outwards(refs, refs.get(_focused_element, self.automation), front_window() or 0, levels=1)
 
     def _outwards(self, refs: _Refs, element: Any, window: int, levels: int = 8) -> list[Control]:
         controls: list[Control] = []
+        # Not in one call with the element: Windows leaves its place unscaled then if its program does not know display scaling
+        element = element and refs.get(_updated, element, self.cache)
         if element and self._get(element, _PID) in _own_programs():
             return []
         while element and levels:
