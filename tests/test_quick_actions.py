@@ -66,15 +66,15 @@ def desk(monkeypatch):
 
 
 @pytest.mark.parametrize("do, texts", [
-    (DOWN, "아래로 좀 내려 줘|스크롤 내려 주세요.|아래로|음, 밑으로 내려줄래?|화면좀내려줘요|한 번 더 아래로|scroll down please|Can you scroll down?|向下滚动|请往下翻"),
+    (DOWN, "아래로 좀 내려 줘|스크롤 내려 주세요.|아래로|음, 밑으로 내려줄래?|화면좀내려줘요|한 번 더 아래로|더 아래로|scroll down please|Can you scroll down?|向下滚动|请往下翻"),
     ("scroll 180", "조금만 아래로|아래로 살짝 내려 줘|scroll down a little bit|往下滚动一点"),
     ("scroll 1200", "밑으로 쭉 내려줘|아래로 많이 내려 주세요|아래로 아래로 아래로"),
-    (UP, "위로|위로 좀 올려 줘|스크롤 올려|위로 스크롤해 줘|scroll up|请向上滚动"),
+    (UP, "위로|위로 좀 올려 줘|스크롤 올려|위로 스크롤해 줘|scroll up|scroll back up|请向上滚动"),
     ("press ctrl+home", "맨 위로|제일 위로 올려 줘|scroll to the top|滚动到顶部"),
     ("press ctrl+end", "맨 아래로 내려 줘|끝까지 내려 줘|go to the bottom of the page|到最下面"),
     ("press ctrl+tab", "다음 탭으로 가 줘|다음 탭|옆 탭으로 넘어가 줘|next tab|切换到下一个标签页"),
     ("press ctrl+shift+tab", "이전 탭|왼쪽 탭으로 가 줘|go to the previous tab|上一个标签"),
-    ("press ctrl+t", "새 탭|새 탭 하나 열어 주세요|open a new tab|打开新标签页|新建标签页"),
+    ("press ctrl+t", "새 탭|새 탭 하나 열어 주세요|새 탭 하나만 열어 줘|open a new tab|打开新标签页|新建标签页|开个新标签"),
     ("press ctrl+w", "탭 닫아 줘|이 탭 좀 닫아줘|close this tab|关闭标签页"),
     ("press ctrl+shift+t", "방금 닫은 탭 다시 열어 줘|reopen the last closed tab"),
     ("press alt+left", "뒤로|뒤로 가 줘|이전 페이지로 가 줘|go back|后退"),
@@ -82,10 +82,11 @@ def desk(monkeypatch):
     ("press f5", "새로고침|새로 고침 좀 해 주세요|이 페이지 새로고침해줘|refresh the page|刷新一下"),
     (SOFTER, "소리 좀 줄여 줘|볼륨 낮춰줘|소리를 작게 해 주세요|turn the volume down|volume down|音量调小"),
     (LOUDER, "소리 키워|볼륨 좀 올려 줘|소리 좀 더 크게 해 줘|turn up the volume|把声音调大"),
-    ("press volume_down+volume_down", "소리 조금만 줄여 줘|声音小一点"),
+    ("press volume_down+volume_down", "소리 조금만 줄여 줘|声音小一点|小声点|小点声|把声音关小一点"),
+    ("press volume_up+volume_up", "大点声|大声点儿|声音大点"),
     ("press volume_mute", "음소거|음소거해 줘|소리 꺼 줘|mute|静音"),
     ("press play_pause", "일시정지|노래 멈춰 줘|영상 잠깐 멈춰 줘|재생|다시 재생해 줘|pause the video|resume|暂停|继续播放"),
-    ("press media_next", "다음 곡|다음 노래 틀어 줘|skip this song|下一首"),
+    ("press media_next", "다음 곡|다음 노래 틀어 줘|skip this song|下一首|换一首"),
     ("press media_prev", "이전 곡|previous track|上一首歌"),
     ("press win+d", "바탕화면 보여 줘|창 다 내려 줘|show desktop|显示桌面"),
     ("minimize", "창 최소화해 줘|이 창 내려 줘|minimize the window|最小化窗口"),
@@ -117,6 +118,14 @@ def test_what_needs_no_ai(do, texts):
     "scroll down and find the refund policy|open youtube in a new tab|how do I turn the volume down|set the volume to 30|email what I copied",
     "play some jazz|play music|next|back up my files|copy this file to the desktop|close|close all tabs|stop|delete|send|undo|don't scroll down|turn it off",
     "向下滚动找到退款规定|在新标签页打开油管|把音量调到30|取消静音|停止|播放周杰伦的歌|把复制的内容发给妈妈|下一个|关闭|删除",
+    "아래로 내리지 마|스크롤 그만 내려|아래로 내려서 가격 알려줘|위로가 되네|나 좀 위로해 줘|탭 닫지 마|새 탭 열지 말고 여기서 검색해 줘|이전 탭에 있던 글 요약해 줘",
+    "뒤로 물러나|뒤로 미뤄 줘|앞으로 잘 부탁해|앞으로는 존댓말로 해|앞으로도 그렇게 해 줘|음소거 풀어줘|음소거 꺼줘|소리 안 나|소리 내서 읽어 줘|노래 추천해 줘|음악 꺼 줘",
+    "이 노래 제목이 뭐야|다음 곡이 뭐야|재생 목록 보여 줘|재생 속도 줄여 줘|복사가 안 돼|복사한 내용 붙여넣기 해서 보내 줘|전체 선택해서 복사해 줘|확대해석하지 마|새로고침하지 마",
+    "Don't refresh|Don't go back|Go back to what you were doing|Go back to the first tab|Copy that link|Play it again|Play the next episode|Pause for a second|Turn it down",
+    "Go down to the comments|Scroll down to the comments and read them|Scroll back up to the price|Close tab three|Mute my microphone|Mute him|Unmute|Turn up the brightness",
+    "Go forward with the plan|Zoom meeting|Select all the red ones|Refresh my memory|Go back home|Back up|Sounds good",
+    "不要刷新|别关闭标签页|返回桌面文件夹|复制链接|播放列表|继续播放上次的视频|下一步|下一个视频|声音怎么没有了|暂停更新|最大化利润|放大招|向下兼容|前进方向|大声朗读|小声说话",
+    "换一首歌词|开个新文件|关小|点大声|把灯关小一点|高点|几点了|换一个",
     "", "  ...  ", "아래로 " * 40,
 ])
 def test_everything_else_goes_to_the_ai(texts):
@@ -184,6 +193,19 @@ def test_the_users_own_name_comes_first_and_opens_nothing(monkeypatch):
         monkeypatch.setattr(win, "_windows_shortcuts", lambda: iter(()))
         asyncio.run(win.WindowsExecutor(app_open_wait_ms=0).execute(ActionCommand("open_app", {"text": "다음 탭"}, ""), None))
         assert not any("press" in str(what) for what in started)
+
+
+def test_every_name_that_the_app_shows_as_saved_works():
+    from skydive_agent.context.saved_notes import save_quick_opens
+
+    does = lambda text: (wish := match_quick_action(text, target="windows")) and wish.do  # noqa: E731
+    for name in ("다시", "빨리", "지금", "now", "봐", "줘", "한 번 더"):  # words that make other requests only politer
+        save_quick_opens([name], "press ctrl+l")
+        assert does(name) == does(f"{name}!") == "press ctrl+l", name
+    save_quick_opens(["더 아래로"], "scroll 1000")
+    assert (does("더 아래로"), does("더 아래로 가 줘"), does("아래로"), does("좀 아래로"), does("아래로 조금만")) == ("scroll 1000", "scroll 1000", DOWN, DOWN, "scroll 180")
+    save_quick_opens(["아래로"], "scroll 700")
+    assert (does("더 아래로 가 줘"), does("아래로"), does("좀 더 아래로"), does("좀 아래로 가 줘")) == ("scroll 1000", "scroll 700", "scroll 700", "scroll 700")
 
 
 def test_it_goes_to_the_window_the_user_works_in(desk):
@@ -294,6 +316,25 @@ def test_said_several_times_each_one_counts(tmp_path, desk):
         llm.gate.set()
         await _until(lambda: session._active_task_id is None)
         assert "맛집 찾고 아래로 내려 줘" in str(llm.prompts[-1]) and len(lines) == 5
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_the_end_of_a_request_is_only_left_out_if_it_changes_nothing(tmp_path, desk):
+    async def run():
+        session, llm = _scripted_session(tmp_path)
+        lines = _hands(session)
+        for *parts, keys in (("확대", "원래대로", "ctrl+= ctrl+0"), ("아래로", "쭉 내려 줘", "480 1200"), ("scroll down", "a lot", "480 1200"),
+                             ("go back", "to the top", "alt+left ctrl+home"), ("뒤로", "가 줘", "alt+left"), ("확대", "해 줘", "ctrl+="),
+                             ("아래로", "조금만", "480"), ("scroll down", "a bit", "480")):  # it has gone further already
+            lines.clear()
+            session._voice_goal = ""
+            for text in parts:
+                await _say(session, text)
+                await _until(lambda: session._active_task_id is None)
+            assert " ".join(line.split()[-1] for line in lines) == keys, parts
+        assert not llm.prompts
         await session.runtime.aclose()
 
     asyncio.run(run())

@@ -31,7 +31,7 @@ _LEAD_RE = re.compile(
 _POLITE_RE = re.compile(
     r"(?:(?:줘봐|봐줘|줘|주라|주세요|주십시오|줄래|주실래|주겠니|주시겠어|달라|줄수있(?:어|니|나|을까)|주면안(?:돼|될까|되나|되니)"
     r"|부탁(?:해|드려|드립니다)|봐|라)?요?|(?:please|now|forme|thanks|thankyou)+|(?:一下|吧|好吗|可以吗|谢谢|呗|啊)+)$")
-_LITTLE_RE = re.compile(r"조금만|좀만|조금|약간|살짝|alittlebit|alittle|abit|slightly|稍微|一点点|一点儿|一点|一些")
+_LITTLE_RE = re.compile(r"조금만|좀만|조금|약간|살짝|alittlebit|alittle|abit|slightly|稍微|一点点|一点儿|一点|一些|(?<=[大小高低声])点儿?")
 _LOT_RE = re.compile(r"아주많이|많이|한참|쭈욱|쭉|훨씬|확(?!대|인)|alot|很多|大幅")
 _FILLER_RE = re.compile(r"좀|더|한번|more|再")
 
@@ -53,7 +53,7 @@ _BUILT_IN: tuple[tuple[str, str, str], ...] = (
     ("scroll up", "",  # "위로해 줘" asks for comfort
      rf"{_PAGE}위(?:쪽)?으?로(?:스크롤(?:해)?|(?:스크롤을?)?(?:올려|올라가|올리기|이동(?:해)?|가))?"
      r"|(?:스크롤|화면)(?:을|를)?(?:올려|올라가|올리기)|(?:스크롤|페이지)업|스크롤업해"
-     r"|(?:scroll|page|go)up(?:again|thepage)?|scroll(?:it|thepage)up"
+     r"|(?:scroll|page|go)up(?:again|thepage)?|scroll(?:it|thepage|back)up"
      r"|(?:页面|屏幕|网页)?(?:向上|往上)(?:滚动|滚|翻页?|滑动?|拉)?(?:页面|屏幕|网页)?|上滑|上翻"),
     ("press ctrl+home", "",
      rf"{_PAGE}(?:맨|제일|가장|완전)(?:위|처음|꼭대기)(?:쪽)?(?:으?로|까지)?(?:스크롤(?:해)?|올려|올라가|이동(?:해)?|가)?|(?:위로)?끝까지(?:올려|올라가)"
@@ -70,8 +70,8 @@ _BUILT_IN: tuple[tuple[str, str, str], ...] = (
      rf"(?:이전|왼쪽|앞|전)(?:에)?{_TAB_KO}(?:{_GO_KO}|돌아가)?"
      rf"|(?:goto|switchto|gobackto)?(?:the)?prev(?:ious)?tab|(?:切换?到|去|转到|回到)?上一?个{_TAB_ZH}"),
     ("press ctrl+t", "tabs",
-     r"(?:새|새로운)탭(?:을|를)?(?:하나)?(?:열어|열기|띄워|만들어|추가(?:해)?|켜)?|탭(?:을|를)?(?:하나|새로|새로하나)(?:열어|띄워|추가(?:해)?)"
-     rf"|(?:(?:open|create)(?:a|another)?)?newtab|open(?:a|another)tab|(?:打开|新建|新开|开)?(?:一个)?新(?:的)?{_TAB_ZH}|(?:新建|新开)(?:一个)?{_TAB_ZH}"),
+     r"(?:새|새로운)탭(?:을|를)?(?:하나만?)?(?:열어|열기|띄워|만들어|추가(?:해)?|켜)?|탭(?:을|를)?(?:하나|새로|새로하나)(?:열어|띄워|추가(?:해)?)"
+     rf"|(?:(?:open|create)(?:a|another)?)?newtab|open(?:a|another)tab|(?:打开|新建|新开|开)?(?:一?个)?新(?:的)?{_TAB_ZH}|(?:新建|新开)(?:一个)?{_TAB_ZH}"),
     ("press ctrl+w", "tabs",
      rf"(?:이|현재|지금)?탭(?:을|를)?(?:닫아|닫기|꺼)|close{_THE}tab|(?:关闭|关掉)(?:这个|当前)?{_TAB_ZH}"),
     ("press ctrl+shift+t", "web",
@@ -94,7 +94,7 @@ _BUILT_IN: tuple[tuple[str, str, str], ...] = (
     ("press volume_down", "",
      rf"{_SOUND_KO}(?:줄여|줄이기|낮춰|낮추기|내려|작게(?:해)?|다운(?:해)?)"
      r"|(?:turn)?(?:the)?(?:volume|sound)down|turndown(?:the)?(?:volume|sound)|(?:lower|decrease|reduce)(?:the)?volume|quieter"
-     rf"|(?:把)?{_SOUND_ZH}(?:调|开|弄)?(?:小|低)|(?:调小|调低|降低|减小){_SOUND_ZH}|小声"),
+     rf"|(?:把)?{_SOUND_ZH}(?:调|开|关|弄)?(?:小|低)|(?:调小|调低|降低|减小){_SOUND_ZH}|小声"),
     ("press volume_mute", "",
      rf"음소거(?:를)?(?:해|하기|켜|눌러)?|{_SOUND_KO}(?:꺼|끄기|음소거(?:해)?)|무음(?:으로)?(?:해|바꿔)?"
      r"|mute(?:it|(?:the)?(?:sound|volume|audio))?|静音"),
@@ -106,7 +106,7 @@ _BUILT_IN: tuple[tuple[str, str, str], ...] = (
      r"|play|(?:resume|unpause)(?:it|(?:the|this)?(?:music|song|video|playback))?|(?:继续)?播放"),
     ("press media_next", "",
      r"다음(?:곡|노래|음악|트랙)(?:으?로|을|를)?(?:틀어|재생(?:해)?|넘겨|넘어가|가|바꿔|들려)?|이?(?:곡|노래)(?:을|를)?(?:넘겨|스킵(?:해)?)"
-     r"|(?:play|skipto|goto)?(?:the)?next(?:song|track)|skip(?:this)?(?:song|track)|(?:播放|切换?到|换)?下一?(?:首|曲)(?:歌曲?)?|切歌"),
+     r"|(?:play|skipto|goto)?(?:the)?next(?:song|track)|skip(?:this)?(?:song|track)|(?:播放|切换?到|换)?下一?(?:首|曲)(?:歌曲?)?|换一首(?:歌曲?)?|切歌"),
     ("press media_prev", "",
      r"(?:이전|전)(?:곡|노래|음악|트랙)(?:으?로|을|를)?(?:틀어|재생(?:해)?|돌아가|가|바꿔|들려)?"
      r"|(?:play|goto|gobackto)?(?:the)?previous(?:song|track)|(?:播放|切换?到|换|回到)?上一?(?:首|曲)(?:歌曲?)?"),
@@ -179,12 +179,16 @@ def _bare(said: str) -> str:
     return _POLITE_RE.sub("", _LEAD_RE.sub("", said), count=1)
 
 
+def is_little(text: str) -> bool:
+    return bool(_LITTLE_RE.search(_compact(text)))
+
+
 def match_quick_action(text: str, *, target: str | None = None, taught: bool = True) -> Wish | None:
     """What `text` asks for, if that is one key or one scroll and nothing else. `taught`: also by the names the user has given."""
     said = _compact(text)
     if not 0 < len(said) <= _LONGEST or _resolve_instant_target(target) != "windows":
         return None
-    if taught and (own := _by_own_name(_bare(said))):
+    if taught and (own := _by_own_name(said)):
         return own
     once = re.fullmatch(r"(.{2,}?)\1*", said)  # "아래로 아래로"
     times = len(said) // len(once[1]) if once else 1
@@ -205,13 +209,16 @@ def match_quick_action(text: str, *, target: str | None = None, taught: bool = T
 
 
 def _by_own_name(said: str) -> Wish | None:
-    said = _FILLER_RE.sub("", said) or said
-    for name, target in quick_opens().items():
-        if not is_action(target):
-            continue
-        name = _compact(name)
-        name = _FILLER_RE.sub("", _bare(name)) or name
-        if re.fullmatch(re.escape(name) + r"(?:으?로|을|를)?(?:키|버튼)?(?:을|를)?(?:해|눌러|가|실행(?:해)?)?", said):
+    # The longest first: "더 아래로" may be another name than "아래로"
+    names = sorted(((_compact(name), target) for name, target in quick_opens().items() if is_action(target)), key=lambda own: -len(own[0]))
+    for name, target in names:
+        if name == said:  # as it was saved, even if that is only "다시" or "now"
+            return Wish(target)
+    said = _bare(said)
+    for name, target in names:
+        name = _bare(name) or name
+        words = said if _FILLER_RE.search(name) else _FILLER_RE.sub("", said)
+        if re.fullmatch(re.escape(name) + r"(?:으?로|을|를)?(?:키|버튼)?(?:을|를)?(?:해|눌러|가|실행(?:해)?)?", words):
             return Wish(target)
     return None
 
