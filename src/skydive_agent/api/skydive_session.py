@@ -57,6 +57,7 @@ from ..llm.spending import without_asking
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .calculator import CalculatorDictation
 from .task_crew import Lead, TaskCrew
+from .undo import Undo
 
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -97,7 +98,7 @@ _MODES_MADE = (
 )
 # Said on its own, this ends the previous command instead of continuing it
 _STOP_PHRASE_RE = re.compile(
-    r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}"
+    r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}(?: ?(?:줘|주세요))?"
     r"|(?:stop|cancel)(?: (?:it|that|this|now))?|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)\W*",
     re.IGNORECASE,
 )
@@ -523,6 +524,7 @@ class _SkydiveWireExecutor:
             done = await self._execute(cmd, frame, check)
             if done.ok:
                 await asyncio.to_thread(risky.note, cmd, risk, session.typed)
+                session.undo.final(cmd, risk.what if risk else "")
             return done
 
         done = await self._in_turn(cmd, frame, do)
@@ -551,12 +553,18 @@ class _SkydiveWireExecutor:
         if self._session._resolved_target() == "windows" and sys.platform == "win32":
             if self._alone is None:
                 self._alone = Alone(self._desk())
+                self._alone.came = self._session.undo.came
             return await self._alone.open(cmd, self._local_executor().execute)
         return await self._local_executor().execute(cmd, frame)
 
-    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None, check: Any = None, *, beside: bool = False) -> ActionResult:
+    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None, check: Any = None, *, beside: str = "") -> ActionResult:
         """`check`: asked right before the command goes to the screen. Whatever it returns is why it does not.
-        `beside`: the user asked for it while the task goes on, so it has nothing to do with the window of that."""
+        `beside`: what the user asked for while the task goes on, so it has nothing to do with the window of that."""
+        done = await self._carry_out(cmd, frame, check, beside)
+        self._session.undo.ended(cmd, done.ok)
+        return done
+
+    async def _carry_out(self, cmd: ActionCommand, frame: ScreenFrame | None, check: Any, beside: str) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -572,6 +580,7 @@ class _SkydiveWireExecutor:
         # Visual-only commands never wait for an OS command acknowledgement,
         # even in dry-run or before the first ScreenCaptureKit frame.
         if verb in _OVERLAY_VERBS:
+            self._session.undo.began(cmd, frame, self._lead, beside)
             use_frame = self._seen(frame)
             payload = _ink_payload(cmd, use_frame, self._runtime.cfg.agent.coord_space, model_frame=frame)
             await self._session.emit("ink.draw", **payload)
@@ -601,6 +610,7 @@ class _SkydiveWireExecutor:
                     self._alone.leave()
         if check is not None and (why := await asyncio.to_thread(check)):
             return ActionResult(command=cmd, ok=False, error=why)
+        self._session.undo.began(cmd, frame, self._lead, beside)
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)
@@ -857,6 +867,7 @@ class SkydiveAppSession:
         self._refused: dict[tuple[str, Any], tuple[float, bool | None]] = {}  # what they did not agree to: when, and how
         self._user_spoke_at = 0.0
         self.typed: dict[int, str] = {}  # window -> what the AI has typed there and not sent yet
+        self.undo = Undo(self)
 
         self.latest_app_frame: ScreenFrame | None = None
         self._app_monitor: tuple[int, int, int, int] | None = None  # what the app's frames show from now on
@@ -1458,6 +1469,7 @@ class SkydiveAppSession:
         rec["state"] = "active"
         rec.pop("outcome", None)
         rec.pop("reason", None)
+        self.undo.begin(task_id)
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
 
@@ -1487,6 +1499,7 @@ class SkydiveAppSession:
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
         try:
+            self.undo.heard(ev)
             if ev.type == "task.started":
                 if ev.data.get("source") != "agents":  # what its helpers report still belongs to it
                     self._scheduled = str(ev.data.get("goal")) if ev.data.get("source") == "schedule" else ""
@@ -1628,6 +1641,7 @@ class SkydiveAppSession:
             not self._voice_goal
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
+            or self.undo.meant(text) and not self._listener.awaits_rest
             or quick(text) and (not self._busy or quick(self._voice_goal))  # "아래로" and once more "아래로" are two
         ):
             return text
@@ -1656,7 +1670,7 @@ class SkydiveAppSession:
             return False
         if not sure and not wish.is_sound and not wish.do.startswith("scroll "):  # "close the tab" may come from a video
             return False
-        agent, execute = self.runtime.cfg.agent, functools.partial(self._wire_executor._execute, beside=True)
+        agent, execute = self.runtime.cfg.agent, functools.partial(self._wire_executor._execute, beside=text)
         try:
             async with asyncio.timeout(1.0) as waiting, contextlib.nullcontext() if wish.is_sound else self.crew.room.turn(None):
                 waiting.reschedule(None)  # it has its turn
@@ -1669,6 +1683,8 @@ class SkydiveAppSession:
         if done.ok:
             print("[QUICK] Done beside the tasks", flush=True)
             self.crew.did(text, done)
+            if quick.show:  # which did not go through the executor
+                self.undo.also(done.command.raw, beside=text)
         return done.ok
 
     async def _agents_done(self, request: str, reports: str, lead: Lead | None = None) -> None:
@@ -1772,6 +1788,7 @@ class SkydiveAppSession:
             self.runtime.memory.append_assistant("Understood.", tag="other_tasks_ack")
         rec = {"task_id": tid, "title": title or goal, "state": "active", "notes": notes}
         self._tasks[tid] = rec
+        self.undo.begin(tid, self._voice_began_at if source == "voice" else math.inf)
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
         await self.runtime.submit_text(goal, source=source, wait=False, continued=continues is not None)
@@ -1843,7 +1860,7 @@ class SkydiveAppSession:
                     return
                 if await self._dictate(whole, started_at=self._speech_started_at, continues=whole != partial):
                     return
-                if self.runtime.quick_action(whole):
+                if self.runtime.quick_action(whole) or self.undo.meant(whole):
                     return  # it is done once they have stopped speaking, and the model must not begin on it
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
@@ -1949,6 +1966,9 @@ class SkydiveAppSession:
                         if self._done_already(goal, transcript):
                             self._voice_ended_at = ended_at
                             return await self._settle_label()
+                        if await self.undo.asked(goal, sure=sure):
+                            self._voice_goal, self._voice_to_manager, self._called_at = "", False, -math.inf
+                            return
                         if await self._act_beside(goal, sure=sure):
                             return await self._settle_label()
                         # The rest of a command goes where its first part went
@@ -2222,7 +2242,7 @@ class SkydiveAppSession:
             if text and self._answers(text, time.monotonic(), meant=True):
                 return
             self._user_spoke_at = time.monotonic()
-            if text and not await self._act_beside(text) and not await self._to_task_manager(text):
+            if text and not await self.undo.asked(text) and not await self._act_beside(text) and not await self._to_task_manager(text):
                 await self._start_task(text, source="text")
             return
 

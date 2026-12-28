@@ -182,6 +182,7 @@ class TaskCrew:
             return
         if self.room is None:
             self.room = UsersRoom(UsersDesk(), self.session.runtime.cfg.agent.coord_space)
+            self.room.came = self.session.undo.came
         task = next((t for t in self._tasks if t.id == task_id), None)
         if task is None:
             for old in self._tasks:
@@ -294,6 +295,7 @@ class TaskCrew:
     async def _on_event(self, lead: Lead, ev: EngineEvent) -> None:
         s, task = self.session, self.task_of(lead)
         try:
+            s.undo.heard(ev, lead)
             if ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.notes_changed()
             elif ev.type == "mode.made":

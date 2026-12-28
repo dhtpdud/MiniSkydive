@@ -58,9 +58,9 @@ def nothing_real(request, monkeypatch):
     monkeypatch.setattr(quick_actions, "_desk", lambda: None)
     # Something that moves on the developer's screen would stop a reply halfway
     monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", lambda *_: Image.new("L", (64, 36)))
-    # Nor is what stands in the developer's windows anybody's business. tests/test_press_by_name.py has controls of its own
-    blind = SimpleNamespace(**dict.fromkeys(("read", "now", "at", "front_window"), lambda *_, **__: None), visible_windows=lambda: [])
-    for user in ("agent.runtime", "agent.controls", "api.task_crew"):
+    # Nor is what stands in the developer's windows anybody's business. tests/test_press_by_name.py and tests/test_undo.py have controls of their own
+    blind = SimpleNamespace(**dict.fromkeys(("read", "now", "at", "focused", "front_window"), lambda *_, **__: None), visible_windows=lambda: [])
+    for user in ("agent.runtime", "agent.controls", "api.task_crew", "api.undo"):
         monkeypatch.setattr(f"skydive_agent.{user}.uia", blind)
     # One monitor, however many this machine has. tests/test_several_monitors.py has more
     monkeypatch.setattr(windows_executor, "get_windows_virtual_bounds", lambda: windows_executor.get_windows_primary_bounds())

@@ -60,6 +60,9 @@ class _Desk:
     def windows(self):
         return list(self.open)
 
+    def everything(self):
+        return {x.handle for x in self.open}
+
     def foreground(self):
         return self.open[0].handle if self.open else 0
 
