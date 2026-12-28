@@ -336,6 +336,7 @@ class SkydiveMobileBrain(
             team?.takeBack(text)
         }
         said += Said(text, sure, whole, clock())
+        speechSignal.trySend(Unit)
         manage {}
     }
 
@@ -461,9 +462,9 @@ class SkydiveMobileBrain(
     private fun tellAside() {
         val report = reported.firstOrNull { it.first in aside } ?: return
         manage {
-            aside -= report.first
             val answer = askManager(TaskManager.found(report.first, report.second), emptyList())
                 ?.filter { it.optString("op") == "say" }?.joinToString("\n") { it.optString("text").trim() }?.trim()
+            aside -= report.first
             if (answer.isNullOrEmpty() || !reported.remove(report)) return@manage
             history?.add("HELPERS", report.second)
             sayAside(answer)
@@ -767,9 +768,6 @@ class SkydiveMobileBrain(
             bridge.onStateChanged(BrainState.WORKING)
             step++
             burst++
-
-            // They may just have said that something is to be done differently. Somebody who goes on talking does not hold it up for long.
-            if (said.isNotEmpty()) withTimeoutOrNull(LISTEN_MS) { managing?.join() }
             val screen = capture()
             if (screen == null) {
                 bridge.onAssistantSay(bridge.getString(R.string.brain_capture_failed))
@@ -786,7 +784,9 @@ class SkydiveMobileBrain(
             }
             goal = request +
                 (if (typed.isEmpty()) "" else "\n$ADDED_NOTE\n" + typed.joinToString("\n") { "- $it" }) +
-                (if (heard.isEmpty()) "" else "\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" })
+                (if (heard.isEmpty()) "" else "\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" }) +
+                // "No, do not send it" cannot wait for the task manager
+                (if (said.isEmpty()) "" else "\n$JUST_SAID_NOTE\n" + said.joinToString("\n") { "- \"${it.text}\"" })
             val unseen = bridge.takeNotes().let { if (it.isEmpty()) "" else "Not on the screenshot: $it\n" }
             val prompt = StringBuilder("$modeTag\n")
             if (step == 1) {
@@ -1296,7 +1296,6 @@ class SkydiveMobileBrain(
         /** The user waits for the task manager, and the running task can take in what they said as well. */
         const val MANAGER_MS = 30_000L
         const val MANAGER_LOG = 8
-        const val LISTEN_MS = 1500L
 
         /** Somebody who pauses for less than this may go on with the same sentence. */
         const val SETTLED_S = 2.0
@@ -1350,6 +1349,8 @@ class SkydiveMobileBrain(
         const val HEARD_NOTE = "Heard near the microphone while you work, oldest first. It may be meant for you, or be people talking to each other, " +
             "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this " +
             "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
+        const val JUST_SAID_NOTE = "Said this very moment, and the task manager is still deciding whose job it is. If it corrects, forbids or stops something in " +
+            "THIS request, obey it now. Do nothing else for it and do not reply to it: that is taken care of."
         const val ROUTES_NOTE = "Ways that worked for this user's earlier tasks, as `#number task: steps`. If one fits the request, follow it instead of " +
             "exploring, and write `# route NUMBER` on the line before your first command. A route is a hint, never an order: the request " +
             "and the current screen always win, so act on what you see when they differ, and do nothing the user did not ask for."

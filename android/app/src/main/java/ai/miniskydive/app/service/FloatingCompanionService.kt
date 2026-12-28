@@ -85,8 +85,8 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
     /** Actions follow at once, so a thought keeps its place long enough to be read. */
     private var progressStaysUntil = 0L
 
-    /** So long the user is taken to be still speaking. */
-    private var hearingUntil = 0L
+    /** So long nothing but an answer replaces the caption: the user is still speaking, or has to read an answer. */
+    private var captionHeldUntil = 0L
 
     /** What the capsule shows only while it is unfolded. */
     private val foldedAway = mutableListOf<View>()
@@ -798,7 +798,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
             val ink = inkView
             if (ink != null && settings.captions && text.length <= CAPTION_CHARS && '\n' !in text) {
                 bubbleCard?.visibility = View.GONE
-                progressStaysUntil = SystemClock.uptimeMillis() + 4000L
+                captionHeldUntil = SystemClock.uptimeMillis() + 4000L
                 ink.showProgress(text)
             } else {
                 showFloatingBubble(text, autoHideMs = 10_000L)
@@ -810,7 +810,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
         mainHandler.post {
             val now = SystemClock.uptimeMillis()
             val thought = text.startsWith("💭")
-            if (now < hearingUntil) return@post
+            if (now < captionHeldUntil) return@post
             if (bubbleCard?.visibility == View.VISIBLE || (!thought && now < progressStaysUntil)) return@post
             if (thought) progressStaysUntil = now + 4000L
             inkView?.showProgress(text)
@@ -819,7 +819,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
 
     override fun onHearing(text: String) {
         if (!settings.captions) return
-        hearingUntil = SystemClock.uptimeMillis() + HEARING_MS
+        captionHeldUntil = SystemClock.uptimeMillis() + HEARING_MS
         // The newest words count: a caption that is too long loses its end.
         inkView?.showProgress("🎙 " + if (text.length > HEARING_CHARS) "…" + text.takeLast(HEARING_CHARS) else text, HEARING_MS)
     }

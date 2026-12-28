@@ -943,15 +943,14 @@ class TaskLoopTest {
         acts = { n -> if (n == 1) "click 5 5" else "done \"끝\"" }
         lateinit var brain: SkydiveMobileBrain
         screen = {
-            locked = actionCalls.size == 1 // the lock screen comes first
-            if (locked) brain.onSpeech("검색창도 눌러", 20.0, 21.0)
-            locked = false
+            if (actionCalls.size == 1) brain.onSpeech("검색창도 눌러", 20.0, 21.0)
             true
         }
         brain = brain()
         brain.onSpeech("크롬 열어 줘", 0.0, 0.0)
         advanceUntilIdle()
-        assertTrue("검색창도 눌러" in actionCalls[1].second)
+        assertTrue("before the task manager has judged it", "still deciding whose job it is" in actionCalls[1].second && "- \"검색창도 눌러\"" in actionCalls[1].second)
+        assertEquals(1, managerCalls.size)
     }
 
     @Test
