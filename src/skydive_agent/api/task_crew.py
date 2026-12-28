@@ -246,6 +246,7 @@ class TaskCrew:
             frame_provider=lambda seq: self.see(lead, s._provide_latest_frame(seq, self.view_of(lead))),  # type: ignore[arg-type,return-value]
             fresh_frame_provider=look,
         )
+        rt.share_budget(owner.budget)
         rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
@@ -512,7 +513,9 @@ class TaskCrew:
         if text:
             await self.session.emit("say", text=text)
 
-    async def manager_failed(self) -> None:
+    async def manager_failed(self, why: str = "") -> None:
+        if why:
+            return await self.session.emit("error", code="runtime", message=why)
         await self.session.emit("error", code="task_manager", message="Your last request was not carried out. Please say it again.")
 
     async def manager_rests(self) -> None:

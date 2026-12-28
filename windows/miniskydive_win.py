@@ -57,7 +57,7 @@ if __package__:
     from .echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
+    from .ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -68,7 +68,7 @@ else:
     from echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
+    from ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -1465,6 +1465,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         # For when an agent needs the AI's own screen, which the brain then opens by itself
         cfg_payload["agent_window"] = agent_window_texts(saved.get("ui_language"))
+        cfg_payload["limit_texts"] = limit_texts(saved.get("ui_language"))
         if saved.get("profiles"):
             modes = saved.get("modes") or first_modes(saved, resolve_language(saved.get("ui_language", "auto")))
             cfg_payload.update(brain_modes({**saved, "modes": modes}))
@@ -1530,7 +1531,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
         if isinstance(cfg.get("keep_requests"), bool):
             self.keep_requests_enabled = cfg["keep_requests"]
-        for key in (*_BRAIN_KEEPS, "knows_price"):
+        for key in _BRAIN_KEEPS:
             if isinstance(cfg.get(key), (int, float)):
                 setattr(self, key, cfg[key])
         voice = cfg.get("voice")

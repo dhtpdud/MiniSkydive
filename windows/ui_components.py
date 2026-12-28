@@ -21,12 +21,12 @@ from PIL import Image
 if __package__:
     from . import ui_glass, ui_theme as theme
     from .echo_cancel import DEFAULT_OUTPUT, list_outputs
-    from .ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
+    from .ui_i18n import agent_window_texts, limit_texts, resolve_language, status_label_text, tr
 else:
     import ui_glass
     import ui_theme as theme
     from echo_cancel import DEFAULT_OUTPUT, list_outputs
-    from ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
+    from ui_i18n import agent_window_texts, limit_texts, resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
@@ -34,9 +34,11 @@ from skydive_agent.actions.windows_executor import (
     show_overlays_to_recorders,
     windows_monitor_at,
 )
+from skydive_agent.config import LLMConfig
 from skydive_agent.llm.claude_code import is_claude_code
 from skydive_agent.llm.client import thinks_least
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
+from skydive_agent.llm.spending import knows_price
 
 KEY_COLOR = "#010203"
 REALTIME = ("openai_realtime", "gemini_live")
@@ -231,7 +233,6 @@ class RichWindowsUIMixin:
     _export_keys = False  # ticked anew each time
     read_controls = hide_secrets = confirm_actions = True
     daily_limit_usd = 5.0  # 0 = no limit
-    knows_price = True  # whether the brain can tell what the AI in use costs
 
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
@@ -1473,7 +1474,6 @@ class RichWindowsUIMixin:
                 if self._form is not f or self._notice != notice:
                     return
                 self._reachable = True
-                self.knows_price = cfg.get("knows_price", True)
                 if self._settings_win:
                     self._update_connection()
                 self._key_origin = url_origin(url)
@@ -1538,7 +1538,7 @@ class RichWindowsUIMixin:
                                                      headers={"Content-Type": "application/json"})
                         with self._opener_ref.open(req, timeout=3) as resp:
                             resp.read()
-                if "voice" in payload or "modes" in payload:  # the hints name the wake word, the daily limit unknown prices
+                if "voice" in payload:  # the hints name the wake word
                     self._sync_runtime_config_from_backend()
                 ok = True
             except (OSError, ValueError):
@@ -2075,7 +2075,7 @@ class RichWindowsUIMixin:
     def set_ui_language(self, pref):
         self.ui_language_pref = pref
         self._save_settings_fn({"ui_language": pref})
-        self._post_config({"agent_window": agent_window_texts(pref)})
+        self._post_config({"agent_window": agent_window_texts(pref), "limit_texts": limit_texts(pref)})
         self._change_appearance()
 
     def set_theme(self, pref):
@@ -2417,6 +2417,13 @@ class RichWindowsUIMixin:
         self._label(parent, self._t(key), 12, color="amber", wraplength=self._sp(420), justify="left").pack(
             anchor="w", pady=(0, self._sp(7)))
 
+    def _price_unknown(self):
+        """Whether the agent in use has an AI whose costs cannot be counted."""
+        mode = self._live(self._mode())
+        profiles = [self._edited() if p["id"] == self._open else p for p in self._profiles]
+        used = [mode["fast_profile"], mode["planner_profile"] if mode["agent_mode"] == "normal" and not talks(mode, profiles) else ""]
+        return any(p["id"] in used and p["url"] and not knows_price(LLMConfig(base_url=p["url"], model=p["model"])) for p in profiles)
+
     def _several_tasks(self):
         return int(self._form["max_tasks"].get() or 0) > 1
 
@@ -2732,7 +2739,7 @@ class RichWindowsUIMixin:
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
                     self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days,
-                    self.read_controls, self.hide_secrets, self.confirm_actions, self.daily_limit_usd, self.knows_price)
+                    self.read_controls, self.hide_secrets, self.confirm_actions, self.daily_limit_usd, self._price_unknown())
         return ()
 
     def _is_stale(self, tab):
@@ -2863,7 +2870,7 @@ class RichWindowsUIMixin:
         self._segmented(self._row(group, "lbl_daily_limit_usd", 43, t("desc_daily_limit_usd")),
                         [("0", t("opt_no_limit")), *((f"{n:g}", f"${n:g}") for n in limits)], f"{self.daily_limit_usd:g}",
                         choose("daily_limit_usd", float))
-        if self.daily_limit_usd and not self.knows_price:
+        if self.daily_limit_usd and self._price_unknown():
             self._warning(group, "warn_price_unknown")
 
         def keep_for(value):

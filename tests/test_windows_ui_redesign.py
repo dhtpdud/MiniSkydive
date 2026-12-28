@@ -895,7 +895,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
 
 
 def test_what_the_brain_reports_is_shown(monkeypatch):
-    answer = {"history_days": 7, "read_controls": False, "confirm_actions": False, "daily_limit_usd": 2.5, "knows_price": False}
+    answer = {"history_days": 7, "read_controls": False, "confirm_actions": False, "daily_limit_usd": 2.5}
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER",
                         type("Opener", (), {"open": lambda self, url, timeout: io.BytesIO(json.dumps(answer).encode())})())
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
@@ -916,7 +916,7 @@ def test_the_daily_limit_shows_what_is_set_and_warns_only_if_it_cannot_count():
     client.route_min_actions, client.route_max_mb, client.history_days = 3, 10, 0
 
     def drawn(limit, known):
-        client.daily_limit_usd, client.knows_price = limit, known
+        client.daily_limit_usd, client._price_unknown = limit, lambda: not known
         client._warning.reset_mock()
         client._general_fields(MagicMock())
         _, options, current, choose = client._segmented.call_args_list[-4].args
@@ -1112,7 +1112,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
         "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
         "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen",
         "task_manager", "echo_outputs")}
-    client._modes = [{"id": "m", "mode_name": "one"}]
+    client._modes = [{"id": "m", "mode_name": "one", "agent_mode": "deep", "fast_profile": "", "planner_profile": ""}]
     client._profiles, client._open, client._show_open, client._open_mode = [{"id": "a"}, {"id": "b"}], "a", "", ""
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""

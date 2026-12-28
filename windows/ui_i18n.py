@@ -11,6 +11,8 @@ SUPPORTED_UI_LANGUAGES = ("auto", "en", "ko", "zh-CN")
 # What screen.ps1 shows, sent to it when the AI's screen is turned on
 AGENT_WINDOW_TEXTS = ("title", "approve", "preparing", "sign_in", "ready", "disconnected", "retry", "confirm_close",
                       "not_approved", "too_many", "failed")
+# What the brain asks and says once the AI has cost as much today as the user allows. It fills in the amounts
+LIMIT_TEXTS = ("question", "detail", "stopped")
 
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -211,6 +213,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_daily_limit_usd": "What all AIs together may cost in one day on this PC, estimated from their list prices.\nAbove it, MiniSkydive asks before it goes on.\nClaude Code on a plan and AIs that run on this PC count as free.",
         "opt_no_limit": "None",
         "warn_price_unknown": "The price of an AI in use is not known, so what it costs does not count toward this limit.",
+        "limit_question": "The AI has cost about {spent} today. Allow {limit} more?",
+        "limit_detail": "Your daily limit is {limit}. You can change it in the settings.",
+        "limit_stopped": "I have stopped: the AI has cost about {spent} today, and the daily limit is {limit}. You can change it in the settings.",
         "grp_history": "History",
         "lbl_history_days": "Keep for",
         "opt_forever": "Always",
@@ -494,6 +499,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_daily_limit_usd": "本机所有 AI 一天的费用合计，按官方标价估算。\n超过上限时，会先询问是否继续。\n订阅的 Claude Code 和在本机运行的 AI 按免费计算。",
         "opt_no_limit": "不限",
         "warn_price_unknown": "正在使用的 AI 中有价格未知的，其费用不计入此上限。",
+        "limit_question": "今天的 AI 费用约为 {spent}。允许再用 {limit} 吗？",
+        "limit_detail": "每日限额为 {limit}，可在设置中更改。",
+        "limit_stopped": "已停止：今天的 AI 费用约为 {spent}，每日限额为 {limit}。可在设置中更改限额。",
         "grp_history": "历史记录",
         "lbl_history_days": "保留时间",
         "opt_forever": "一直保留",
@@ -778,6 +786,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "desc_daily_limit_usd": "이 PC에서 모든 AI가 하루에 쓰는 비용의 합계이며, 공식 가격으로 어림합니다.\n한도를 넘으면 계속할지 물어봅니다.\n구독으로 쓰는 Claude Code와 이 PC에서 실행되는 AI는 무료로 계산합니다.",
         "opt_no_limit": "없음",
         "warn_price_unknown": "지금 쓰는 AI 중에 가격을 모르는 것이 있어, 그 비용은 한도에 포함되지 않습니다.",
+        "limit_question": "오늘 AI 비용이 약 {spent}입니다. {limit} 더 써도 될까요?",
+        "limit_detail": "하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
+        "limit_stopped": "오늘 AI 비용이 약 {spent}라서 멈췄습니다. 하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
         "grp_history": "대화 기록",
         "lbl_history_days": "보관 기간",
         "opt_forever": "계속 보관",
@@ -889,6 +900,11 @@ def detect_system_language() -> str:
 def agent_window_texts(lang: str | None) -> dict[str, str]:
     """The words of the window that shows the AI's own screen. The brain opens it, and knows no language."""
     return {key: tr(lang or "auto", "agent_window_" + key) for key in AGENT_WINDOW_TEXTS}
+
+
+def limit_texts(lang: str | None) -> dict[str, str]:
+    """The words about today's limit on the AI's costs, for the brain too."""
+    return {key: tr(lang or "auto", "limit_" + key) for key in LIMIT_TEXTS}
 
 
 def resolve_language(pref: str | None) -> str:

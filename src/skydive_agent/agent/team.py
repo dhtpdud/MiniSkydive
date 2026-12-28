@@ -175,6 +175,7 @@ class _Helper(SkyDiveRuntime):
             history=history,
             fresh_frame_provider=self._look,
         )
+        self.share_budget(owner.budget)
 
     async def _look(self, _seq: int = 0) -> ScreenFrame:
         frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)

@@ -18,6 +18,7 @@ from ..config import ModeProfile
 from ..context import saved_notes
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import user_instructions
+from ..llm.spending import LimitReached, without_asking
 from ..types import ScreenFrame, format_ts
 from .prompts import agents_list
 from .reflector import _extract_json_dict
@@ -84,7 +85,7 @@ class Crew(Protocol):
     async def open_window(self, what: str) -> str: ...
     async def manager_says(self, text: str) -> None: ...
     def heard(self, text: str) -> None: ...
-    async def manager_failed(self) -> None: ...
+    async def manager_failed(self, why: str = "") -> None: ...
     async def manager_rests(self) -> None: ...
     async def picture(self) -> ScreenFrame | None: ...
     def user_is_speaking(self) -> bool: ...
@@ -101,8 +102,9 @@ async def choose_manager(owner: SkyDiveRuntime) -> ModeProfile | None:
         return None
     llm = owner.llm.for_session("choice-" + uuid.uuid4().hex[:12]) if hasattr(owner.llm, "for_session") else owner.llm
     try:
-        async with asyncio.timeout(_CHOICE_S):
-            reply = await llm.reflect_low_thinking([{"role": "user", "content": _CHOOSE.format(agents=agents_list(agent)[0])}])
+        with without_asking():  # about today's limit: there is no time for that here, and the manager's own first request does it
+            async with asyncio.timeout(_CHOICE_S):
+                reply = await llm.reflect_low_thinking([{"role": "user", "content": _CHOOSE.format(agents=agents_list(agent)[0])}])
         return others.get(str(_extract_json_dict(reply.content).get("agent") or "").strip(" `"))
     except Exception as exc:  # any agent can do it, so this must not stop the request
         print(f"[MANAGER] No choice made: {type(exc).__name__}", flush=True)
@@ -157,6 +159,8 @@ class TaskManager:
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         """A request of the user. `sure`: it is meant for MiniSkydive. `whole`: they went on speaking, and this is all of it."""
+        if sure:
+            self._owner.budget.new_request()
         self._inbox.append(_Said(text, sure, whole, sure or whole))
         self._more.set()
         if not self.busy:
@@ -230,6 +234,9 @@ class TaskManager:
                     warned, report = True, self._log(f"{json.dumps(actions, ensure_ascii=False)} -> {_NO_LEAD.format(names=names)}")
                     continue
                 report = await self._carry_out(actions, patient_until=since + _PATIENCE_S)
+        except LimitReached as exc:
+            if exc.asked or any(new.sure for new in said):  # else it was only overheard
+                await self._crew.manager_failed(str(exc))
         except Exception as exc:  # the tasks go on without it
             print(f"[MANAGER] {type(exc).__name__}: {exc}", flush=True)
             await self._gives_up(said, report)
