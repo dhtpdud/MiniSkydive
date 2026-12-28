@@ -30,6 +30,7 @@ else:
 
 from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
+    mark_overlay_window,
     relaunch_windows_as_admin,
     show_overlays_to_recorders,
     windows_monitor_at,
@@ -224,6 +225,7 @@ class RichWindowsUIMixin:
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _commanded = False  # while a command of `skydive-agent app` is at the settings
     _export_keys = False  # ticked anew each time
+    _confirm_win = None  # what the AI wants to do and the user has not answered yet
 
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
@@ -274,15 +276,15 @@ class RichWindowsUIMixin:
     def _rule(self, parent, pad=0):
         self.tk.Frame(parent, bg=self.p["line"], height=1).pack(fill="x", padx=pad)
 
-    def _panel(self, parent, radius=15, *, surface="card_bg", edge=None, inset=14, top=4):
-        """The content sets the height. Only redraw the rounded background when resized."""
+    def _panel(self, parent, radius=15, *, surface="card_bg", edge=None, inset=14, top=4, hidden=False):
+        """The content sets the height. Only redraw the rounded background when resized. `hidden`: from the agent's screenshots."""
         sp, p = self._sp, self.p
         if parent["bg"] == KEY_COLOR:
             caption = surface == "caption_bg"
             opacity = self._bar_opacity if self._appearance == "light" else (.77 if caption else .71)
             fill = p[surface] if radius >= 15 else None
             if not hasattr(parent, "glass_surface"):
-                ui_glass.attach(parent, sp(radius), sp(22), opacity, exclude=caption,
+                ui_glass.attach(parent, sp(radius), sp(22), opacity, exclude=caption or hidden,
                                 fill=fill, clear=self._clear_glass)
             else:
                 ui_glass.tint(parent, fill, clear=self._clear_glass, opacity=opacity)
@@ -986,7 +988,7 @@ class RichWindowsUIMixin:
         gap = self._sp(15)
         above, below = y, y + self._bar_h
         # What was heard comes last, farthest from the bar, so that it never moves the answer
-        for win in (self._drawer_win, self._reply_win, self._caption_win, self._heard_win):
+        for win in (self._drawer_win, self._confirm_win, self._reply_win, self._caption_win, self._heard_win):
             if win is None:
                 continue
             w = win.winfo_reqwidth() if win in (self._caption_win, self._heard_win) else self._bar_w
@@ -1135,6 +1137,77 @@ class RichWindowsUIMixin:
         body.bind("<Configure>", fit_reply)
         self._show_card(win)
         self._reply_expiry = time.monotonic() + max(8, min(40, len(text) / 10))
+
+    def _close_question(self, ident=None):
+        """None = whichever is open, as when the connection is lost."""
+        if self._confirm_win and ident in (None, self._confirm_win.question["confirm_id"]):
+            self._confirm_win.destroy()
+            self._confirm_win = None
+            self._position_cards()
+
+    def _ask_question(self, question):
+        """The AI wants to do something only the user may decide. The window that it is about keeps the keyboard."""
+        self._close_question()
+        tk, sp, p = self.tk, self._sp, self.p
+        win = self._confirm_win = self._floating_window()
+        win.question, shown = question, time.monotonic()
+
+        def answer(yes):
+            if time.monotonic() - shown < .6:
+                return  # a click that was meant for what was here before
+            self._close_question()  # first, as the AI goes on with what is below it
+            self._post_net("json", {"type": "confirm.reply", "data": {"confirm_id": question["confirm_id"], "approved": yes}})
+
+        def shown_first(event):
+            if event.widget is win and sys.platform == "win32":
+                user, hwnd = ctypes.windll.user32, self._hwnd_of(win)
+                user.SetWindowLongW(hwnd, -20, user.GetWindowLongW(hwnd, -20) | 0x08000080)  # NOACTIVATE | TOOLWINDOW
+                mark_overlay_window(hwnd)
+
+        win.bind("<Map>", shown_first)
+        card = self._panel(win, 22, surface="bar_bg", inset=19, top=13, edge=p["amber"], hidden=True)
+        key = "confirm_" + question["question"]
+        title = self._t(key)
+        self._label(card, question["question"] if title == key else title, 15, bold=True, anchor="w", justify="left",
+                    wraplength=self._bar_w - 2 * sp(19)).pack(fill="x", pady=(0, sp(6)))
+        box = self._frame(card)
+        box.pack(fill="x")
+        rail = tk.Canvas(box, width=sp(7), height=1, highlightthickness=0, bg=card["bg"], bd=0)
+        rail.pack(side="right", fill="y")
+        body = tk.Text(box, height=1, width=20, wrap="word", font=self._font(13), fg=p["fg"], bg=card["bg"], relief="flat",
+                       bd=0, highlightthickness=0, spacing2=sp(1), spacing3=sp(2), padx=0, pady=0, cursor="arrow")
+        body.pack(side="left", fill="x", expand=True)
+        body.insert("1.0", question["detail"].strip())
+        body.configure(state="disabled")
+        body.bindtags((str(body), str(win), "all"))  # as an ordinary text it takes the keyboard when clicked
+        body.bind("<MouseWheel>", lambda e: body.yview_scroll(-int(e.delta / 120), "units"))
+
+        def thumb(first, last):
+            rail.delete("all")
+            if float(last) - float(first) < .999:
+                h = rail.winfo_height()
+                rail.create_line(sp(3), h * float(first) + sp(3), sp(3), h * float(last) - sp(3),
+                                 width=sp(4), fill=p["switch_off"], capstyle="round")
+
+        def fit(event):
+            lines = body.count("1.0", "end-1c", "displaylines") if event.width > 1 else None
+            height = min(9, 1 + (lines[0] if lines else 0))
+            if body["height"] != height:
+                body.configure(height=height)
+                win.update_idletasks()
+                self._position_cards()
+
+        body.configure(yscrollcommand=thumb)
+        rail.bind("<B1-Motion>", lambda e: body.yview_moveto(e.y / max(1, rail.winfo_height())))
+        rail.bind("<Configure>", lambda _e: thumb(*body.yview()))
+        body.bind("<Configure>", fit)
+        row = self._frame(card)
+        row.pack(fill="x", pady=(sp(10), 0))
+        self._button(row, self._t("btn_yes"), lambda: answer(True), kind="primary").pack(side="right")
+        self._button(row, self._t("btn_no"), lambda: answer(False)).pack(side="right", padx=sp(8))
+        if self.live_on:
+            self._label(row, self._t("confirm_by_voice"), 12, color="secondary").pack(side="left")
+        self._show_card(win)
 
     def _clear_rich_caption(self):
         if self._caption_win:
@@ -2046,6 +2119,8 @@ class RichWindowsUIMixin:
             expiry = self._reply_expiry
             self._show_reply_card(text, is_warning=warning)
             self._reply_expiry = expiry
+        if self._confirm_win:
+            self._ask_question(self._confirm_win.question)
         if self._caption_win:
             remaining = self._caption_expiry - time.monotonic()
             text = self._caption_text["text"]

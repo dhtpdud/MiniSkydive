@@ -5,6 +5,7 @@ import asyncio
 import json
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from test_agent_team import _owner, _Screen, _Web
@@ -21,6 +22,8 @@ from skydive_agent.api.skydive_session import _answer_in
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
 from skydive_agent.types import ActionResult, ScreenFrame
+from windows import ui_components
+from windows.ui_i18n import tr
 
 ASKS = {
     "send": ("Send", "Send now", "Send message", "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 \u202a(Ctrl-Enter)\u202c", "&Send",
@@ -95,6 +98,7 @@ def pc(monkeypatch):
         windows = {CHAT: ("kakaotalk", "엄마"), SHOP: ("chrome", "주문서 - Google Chrome"), FILES: ("explorer", "Downloads"), NOTES: ("notepad", "Notes")}
         front, at, focus = CHAT, None, None
         own = False  # MiniSkydive's own window is there
+        all = ()
 
     pc = Pc()
     monkeypatch.setattr(risky, "window_at", lambda x, y: pc.front)
@@ -102,6 +106,7 @@ def pc(monkeypatch):
     monkeypatch.setattr(uia, "front_window", lambda: pc.front)
     monkeypatch.setattr(uia, "at", lambda x, y: pc.at)
     monkeypatch.setattr(uia, "focused", lambda: pc.focus)
+    monkeypatch.setattr(uia, "read", lambda **_: pc.all)
     return pc
 
 
@@ -159,13 +164,15 @@ def test_other_programs_ask_nothing_for_enter_but_for_a_button(pc):
 
 def test_files_are_deleted_by_key_but_not_the_letters_of_a_name(pc):
     pc.front, pc.focus = FILES, control("listitem", "a.txt")
-    assert look("press delete") == look("hotkey shift+delete") == look("hotkey ctrl+d") == ("delete", "")
+    assert look("press delete") == look("hotkey shift+delete") == look("hotkey ctrl+d") == ("delete", "a.txt")
+    pc.all = [control("listitem", name, state=state) for name, state in (("a.txt", "selected"), ("b.txt", "selected"), ("c.txt", ""))]
+    assert look("press delete") == ("delete", "a.txt\nb.txt")
     pc.focus = control("field", "이름 바꾸기", "a.txt")
     assert look("press delete") is None
     pc.focus, pc.at = None, control("menuitem", "보내기(N)")
     assert look("click 5 5") is None
     pc.at = control("menuitem", "삭제(D)")
-    assert look("click 5 5") == ("delete", "")
+    assert look("click 5 5") == ("delete", "a.txt\nb.txt")
     pc.front = NOTES
     assert look("press delete") is None
 
@@ -668,3 +675,19 @@ def test_a_realtime_model_is_told_that_the_user_refused():
 
 async def _nothing(*_, **__):
     return None
+
+
+def test_the_card_is_closed_by_its_own_end_only():
+    class Card(ui_components.RichWindowsUIMixin):
+        def _position_cards(self):
+            pass
+
+    card, closed = Card(), []
+    for ident, stays in (("another", True), ("a", False), (None, False)):
+        card._confirm_win = SimpleNamespace(question={"confirm_id": "a"}, destroy=lambda: closed.append(ident))
+        card._close_question(ident)
+        assert (card._confirm_win is not None) == stays
+    card._close_question()  # nothing is open
+    assert closed == ["a", None]
+    for lang in ("en", "ko", "zh-CN"):  # the texts for what the app itself asks about
+        assert all(tr(lang, f"confirm_{what}") != f"confirm_{what}" for what in ("send", "pay", "delete", "settings"))

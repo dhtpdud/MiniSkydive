@@ -165,7 +165,7 @@ class Risk:
     what: str
     window: int
     control: str = ""  # its name, "" = not known
-    text: str = ""  # what is sent
+    text: str = ""  # what is sent, or which files are deleted
     title: str = field(default="", compare=False)
 
     @property
@@ -215,6 +215,12 @@ def _value(focus: uia.Control | None) -> str:
     return focus.value if focus is not None and focus.kind == "field" else ""
 
 
+def _selected() -> str:
+    """The files that are selected in the window in front."""
+    there = uia.read(budget_s=1.0) or []  # slow, but the user is about to be asked
+    return "\n".join(c.name for c in there if c.kind in ("listitem", "row") and c.state == "selected")
+
+
 def asked_for_ai(app: str, control: str, goal: str) -> bool:
     """Whether this sends a prompt to an AI that the user has named. The page of a chat may only have the title of that chat."""
     names = _AIS.get(app) or (sum(_AIS.values(), ()) if re.search("prompt|프롬프트", control, re.IGNORECASE) else ())
@@ -249,6 +255,8 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
             focus = uia.focused()
             if focus is None or not focus.password:
                 text = _value(focus) or (waits if app in ("chat", "mail") else "")
+        elif what and app == "files":
+            text = _selected()
     else:
         window = uia.front_window() or 0
         program, title = of_window(window)
@@ -265,7 +273,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         elif app == "mail" and ({_CTRL, _ENTER} <= keys or program in _MAILERS and {_ALT, 0x53} <= keys):
             what = "send"  # Enter on its own is a new line there
         elif app == "files" and not in_field and (_DELETE in keys or {_CTRL, 0x44} <= keys):
-            what, control = "delete", focus.name if focus is not None else ""
+            what, text = "delete", _selected() or (focus.name if focus is not None else "")
         elif app == "terminal" and enter and of_shell(text):
             what = "delete"
     if what == "send" and not must and asked_for_ai(app, control, goal):

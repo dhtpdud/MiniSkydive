@@ -1571,7 +1571,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold", "rhythm", *(["app_control"] if self._rich_ui else [])],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold", "rhythm", *(["app_control", "confirm"] if self._rich_ui else [])],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1828,6 +1828,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":
                                 self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
+                            elif etype == "confirm.request":
+                                self.ui_queue.put(("ui_callback", lambda d=d: self._ask_question(d)))
+                            elif etype == "confirm.closed":
+                                self.ui_queue.put(("ui_callback", lambda ident=d.get("confirm_id"): self._close_question(ident)))
                             elif etype == "app.command":
                                 def reply(result: dict[str, Any], request_id: Any = d.get("request_id")) -> None:
                                     self._post_net("json", {"type": "app.result", "data": {**result, "request_id": request_id}})
@@ -1878,6 +1882,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 pass
             finally:
                 self.out_queue = None
+                if getattr(self, "_rich_ui", False):
+                    self.ui_queue.put(("ui_callback", self._close_question))
             if not self.stop_flag.is_set():
                 self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
