@@ -297,6 +297,26 @@ async def _playing(world):
     await world.until(lambda: world.played(OMOK) > 2 and world.played(SNAKE) > 2)
 
 
+def test_it_listens_as_long_as_a_task_is_shown_as_running(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        world.runtime.cfg.voice.wake_enabled = world._awake = True
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None)
+        assert world.cards() == {TRAVEL: "active"}  # only its helpers are at work, but the user sees a running task
+        world._awake_until = 0.0
+        await world._sleep_if_idle()
+        assert world._awake
+        world.researched.set()
+        await world.until(lambda: world.cards() == {TRAVEL: "done"})
+        world._awake_until = 0.0
+        await world._sleep_if_idle()
+        assert not world._awake
+        await world.close()
+
+    asyncio.run(run())
+
+
 def test_the_greek_journey_two_games_and_a_change_of_mind(tmp_path, monkeypatch):
     async def run():
         world = _World(tmp_path, monkeypatch)

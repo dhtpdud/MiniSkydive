@@ -1146,11 +1146,18 @@ class SkydiveAppSession:
             and started_at - self._voice_ended_at <= _CONTINUE_S
         )
 
+    def _wake(self) -> None:
+        """The user has turned to us: listen without the wake word from now on."""
+        self._awake = True
+        self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
+
     async def _sleep_if_idle(self) -> None:
         """Require the wake word again once no task has run for `idle_timeout_s`."""
         if not self._awake or not self.runtime.cfg.voice.wake_enabled:
             return
-        if self._active_task_id is not None or self.crew.working:
+        # The clients show a task as running also while only its helpers are at work
+        shown = any(task.get("state") == "active" for task in self._tasks.values())
+        if shown or self._active_task_id is not None or self.crew.working:
             self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
         elif time.monotonic() >= self._awake_until and not self.runtime.vad.in_speech and not self._asr_in_flight:
             self._awake = False
@@ -1673,8 +1680,7 @@ class SkydiveAppSession:
                 command = self._after_wake_word(transcript) if live else None
                 called = command is not None
                 if command is not None:
-                    self._awake = True
-                    self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
+                    self._wake()
                     transcript = command
                     self._voice_goal = ""  # addressed anew
                     if not transcript:
@@ -1963,8 +1969,10 @@ class SkydiveAppSession:
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
-            if text and not await self._to_task_manager(text):
-                await self._start_task(text, source="text")
+            if text:
+                self._wake()  # or nothing said while it works on this would be heard
+                if not await self._to_task_manager(text):
+                    await self._start_task(text, source="text")
             return
 
         if etype == "input.audio.end":
@@ -2068,6 +2076,7 @@ class SkydiveAppSession:
             else:
                 await self.runtime.stop_current(reason=etype)
             if etype == "task.activate":
+                self._wake()
                 await self._start_task(rec["title"], source="task_reactivate")
             else:
                 rec["state"] = "stopped" if etype == "task.dismiss" else "done"
