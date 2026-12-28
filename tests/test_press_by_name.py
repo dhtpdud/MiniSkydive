@@ -14,6 +14,7 @@ from skydive_agent.actions.uia import Control
 from skydive_agent.agent import controls, runtime
 from skydive_agent.agent.controls import Controls, find, in_picture, label, useful
 from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.reflector import PostActionReflector
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.agent.team import AgentTeam, _Helper
 from skydive_agent.agent_screen.shared import UsersRoom
@@ -24,6 +25,7 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.context.memory import SharedKVCacheMemory32K
+from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
 from test_agent_team import _NoWeb, _Screen
@@ -119,6 +121,30 @@ def test_a_tool_call_names_a_control_too():
     assert _tool_call("right_click", name="Save") == _tool_call("right_click", text="Save") == [{"name": "Save"}]
     assert _tool_call("click", name="12") == [{"name": "12"}]  # a day in a calendar
     assert _tool_call("click", name='Say "hi"') == [{"name": "Say 'hi'"}]  # as it is listed
+
+
+def test_the_planner_may_plan_with_numbers_where_there_are_any():
+    by_number = "its `#N` from the list of controls, or exact pixel coordinates"
+    assert by_number in build_system_prompt("windows")
+    for plain in (build_system_prompt("windows", controls=False), *map(build_system_prompt, ("macos", "linux", "android"))):
+        assert "#N" not in plain and "step 1 with exact pixel coordinates" in plain
+
+    async def asked(*said):
+        class LLM:
+            async def reflect_low_thinking(self, messages):
+                prompts.append(str(messages[-1]["content"]))
+                return LLMCallResult(content='{"task_completed": true}', reasoning_content="", elapsed_ms=1, usage={})
+
+        memory = SharedKVCacheMemory32K("sys")
+        for text in said:
+            memory.append_user(text, frame=None)
+            memory.append_assistant("noop")
+        prompts = []
+        await PostActionReflector(LLM()).evaluate(goal="g", step=1, action_results=[], memory=memory, post_action_frame=None)
+        return prompts[0]
+
+    assert by_number in asyncio.run(asked(Controls().note([_c("Save")], None, lambda mark: True)))
+    assert "(with exact pixel coordinates for the immediate next step)" in asyncio.run(asked("hello"))
 
 
 def test_names_are_one_harmless_line_each():

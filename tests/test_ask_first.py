@@ -591,9 +591,11 @@ def test_the_command_that_asks_is_read_only_with_quotes():
 def test_only_who_can_be_asked_is_told_of_it():
     with_it = build_system_prompt("windows", asks_first=True)
     assert 'confirm "QUESTION"' in with_it and "Sending, paying, deleting" in with_it
+    assert "they will be asked at that time" in with_it and "approval before something" not in with_it
     for target in ("windows", "macos", "linux", "android"):
         plain = build_system_prompt(target)
         assert "confirm \"" not in plain and "__CONFIRM" not in plain
+        assert "will be asked" not in plain and plain.count("or approval before something irreversible or paid") == 2
         assert target == "windows" or build_system_prompt(target, asks_first=True) == plain
 
 
