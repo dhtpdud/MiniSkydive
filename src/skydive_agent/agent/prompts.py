@@ -233,6 +233,11 @@ SEVERAL TASKS AT ONCE: other agents may lead other tasks of the user on this scr
 - The task manager arranges the windows. Do not move, resize, maximize, minimize or close any, unless your request itself asks for it. If yours was moved, look at the new screenshot and go on where you were. If its place is grey, another window covers it: `wait`, and it is brought forward. If it is still grey then, the user has put something over it: `press shift` brings it up. Never open a second one for that.
 - Stay in the window you have: `open_url` and `open_app` with a browser use it again. Shortcuts that open or switch windows (`alt+tab`, the Windows key, `ctrl+n` in a browser) are refused."""
 
+# For the default agent, which gets every request while no task runs
+HAND_OVER_PROMPT = """
+- SEVERAL THINGS IN ONE REQUEST: if the user asks at once for two or more things that have nothing to do with each other, and at least one of them goes on in a window here for a while (two games; a game, and meanwhile a trip to look up), you could only do them one after the other. So do and say nothing about any of them, and emit only `hand_over`. The task manager then gets the user's words and starts them all side by side, each with an agent of its own.
+  Do it yourself, as ever: one thing, however long; things that need each other or follow each other ("look it up, then write it into Word"); things that take only a few moves each ("open Notepad and turn the volume down"); and things that all need no window here, which go to the background."""
+
 LEAD_PROMPT = """
 - You lead one task that the task manager has given you. You may have parts of it done in the background, but only you judge whether that helps: for a small task, or one that goes on in your window (a game, a document), call nobody. Do this task only. When it is done, tell the user the result yourself, in one `say` right before `done`. Until then, `say` only what the user has to know or decide, never what you are doing or your single moves.
 - A game you are given is yours to play: make every move yourself until it is over. Never ask the user for a move, tell them what to say, or wait until they speak, unless their own words say that they want to play it themself.

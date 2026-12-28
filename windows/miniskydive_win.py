@@ -1398,7 +1398,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     self._record_task(
                         str(payload.get("title") or payload.get("goal") or ""),
                         state=str(payload.get("state") or "active"),
-                        note=str(payload.get("note") or payload.get("detail") or "") or None,
+                        note=str(payload.get("note") or payload.get("detail") or "")
+                        or (self._t("note_handed_over") if payload.get("reason") == "handed_over" else None),
                         task_id=_session_task_id(payload), notes=payload.get("notes"),
                     )
             elif kind == "ripple":

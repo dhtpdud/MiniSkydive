@@ -1628,3 +1628,147 @@ def test_the_user_hears_how_a_task_ended_also_from_a_lead_that_forgets_to_say_it
         await world.close()
 
     asyncio.run(run())
+
+
+def _hands_over(world, *requests, first=()):
+    """The default agent finds several tasks in these requests. `first`: what it does before it says so."""
+    act = world.act
+
+    async def splitting(llm, text, messages):
+        if llm.name.startswith("s_") and any(r in text for r in requests):
+            for line in first if llm.turn == 1 else ():
+                yield line
+            yield "hand_over"
+            yield 'say "제가 할게요"'  # it has nothing to say any more
+        else:
+            async for line in act(llm, text, messages):
+                yield line
+
+    world.act = splitting
+
+
+def test_several_things_in_one_request_go_to_the_task_manager(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        _games(world)
+        _hands_over(world, GAMES)
+        await world.say(GAMES)  # nothing else is going on
+        await world.until(lambda: GAMES in world.cards() and world.crew.takes_requests and world.cards()[GAMES] == "stopped")
+        await world.say("야추도")  # at once, so the manager gets it after the first
+        await world.until(lambda: world.played(OMOK) > 2 and world.played(SNAKE) > 2)
+        assert world.cards() == {GAMES: "stopped", "오목": "active", "스네이크": "active"}
+        assert world.desk.rect(OMOK) == (0, 0, 200, 300) and world.desk.rect(SNAKE) == (200, 0, 400, 300)
+        closed = next(d for k, d in world.sent if k == "task.outcome")
+        assert (closed["outcome"], closed["reason"]) == ("superseded", "handed_over")
+        news = world.managers[0][2]
+        assert f"New request of the user: {GAMES}\\nNew request of the user: 야추도" in news and "the newest last:\\nnone\\n" in news  # not as if somebody were at it
+        assert len([a for a in world.asked if a[0].startswith("s_")]) == 1  # the default agent is done with it
+        assert "제가 할게요" not in world.said() and not [d for k, d in world.sent if k == "error"]
+        assert "interrupted" not in str(world.runtime.memory.messages())
+
+        await world.crew.stop("over")
+        await world.until(lambda: not world.crew.takes_requests)
+        _games(world)
+        began = time.monotonic()
+        await world.say(GAMES)  # the same manager once more
+        await world.until(lambda: world.played(OMOK, began) and world.played(SNAKE, began))
+        assert len({name for name, _, _ in world.managers}) == 1
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_the_rest_of_a_request_that_was_handed_over_goes_to_the_manager(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        world.runtime.cfg.voice.wake_enabled = False
+
+        async def speak(text):
+            async def transcribe(*_):
+                return SimpleNamespace(text=text, elapsed_ms=1.0)
+
+            world.runtime.asr = SimpleNamespace(transcribe=transcribe)
+            world._speech_started_at = time.monotonic()
+            world._spawn_asr_job(b"", live=True)
+            await asyncio.gather(*world._asr_tasks)
+
+        _hands_over(world, "오목이랑 야추")
+        world.answers = {"오목이랑 야추": [[], [{"op": "say", "text": "알겠어요"}]]}
+        await speak("오목이랑 야추 해줘")
+        await world.until(lambda: world.managers and not world.crew.deciding and not world.crew.takes_requests)
+        await speak("오목은 왼쪽에")
+        await world.until(lambda: "알겠어요" in world.said())
+        assert "The whole request now: 오목이랑 야추 해줘 오목은 왼쪽에" in world.managers[-1][2]
+        assert len([a for a in world.asked if a[0].startswith("s_")]) == 1
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_a_request_is_handed_over_only_before_anything_is_done_for_it(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        steps = iter([["click 100 100"], ["hand_over", 'say "하나씩 할게요"'], ['done "ok"']])
+        planned = []
+
+        async def act(llm, text, messages):
+            for line in next(steps):
+                yield line
+
+        async def reflect(messages):
+            planned.append(str(messages[-1]["content"]))
+            done = len(planned) > 1
+            return LLMCallResult(content=json.dumps({"task_completed": done, "should_continue": not done, "next_action_plan": "go on"}), elapsed_ms=1.0)
+
+        world.runtime.llm.reflect_low_thinking = reflect
+        world.act = act
+        await world.say("글 쓰면서 오목 둬줘")
+        await world.until(lambda: "하나씩 할게요" in world.said() and "active" not in world.cards().values())
+        assert not world.managers and world.cards() == {"글 쓰면서 오목 둬줘": "done"}
+        assert "do all of it yourself" in planned[0]  # and goes on with it
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_esc_stops_a_request_that_was_just_handed_over(tmp_path, monkeypatch):
+    ais = [AIProfile(name, name, LLMConfig(model=name)) for name in ("main", "quick")]
+    modes = [ModeProfile("나", "deep", "main", chosen=True), ModeProfile("반장감", "deep", "quick", use_for="정리")]
+
+    async def run():
+        world = _World(tmp_path, monkeypatch, modes, ais)
+        _games(world)
+        _hands_over(world, GAMES)
+        choosing, manage = asyncio.Event(), world.manage
+
+        async def slowly(llm, text):
+            if llm.name.startswith("choice"):
+                choosing.set()
+                await asyncio.sleep(0.3)
+            return await manage(llm, text)
+
+        world.manage = slowly
+        await world.say(GAMES)
+        await asyncio.wait_for(choosing.wait(), 5)
+        await world.handle_json(json.dumps({"type": "computer.input.nack", "data": {"scope": "user"}}))
+        await asyncio.sleep(0.5)
+        assert not world.crew.takes_requests and world.cards() == {GAMES: "stopped"} and not world.managers[1:]
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_only_the_default_agent_is_told_of_handing_over_and_only_where_it_can(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        world.runtime.sync_target_prompt()
+        assert "`hand_over`" in world.runtime.memory.system_prompt
+        lead = world.crew._make_lead("task-x", None)
+        assert "SEVERAL TASKS" in lead.runtime.memory.system_prompt and "`hand_over`" not in lead.runtime.memory.system_prompt
+        await world.crew._dismiss(lead)
+        world.runtime.cfg.agent.device_target = "android"
+        world.runtime.sync_target_prompt()
+        assert "SEVERAL TASKS" not in world.runtime.memory.system_prompt
+        await world.close()
+
+    asyncio.run(run())

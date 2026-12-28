@@ -67,7 +67,7 @@ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old", "monitor"})  # The model needs their result before it can go on
 _UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
-_NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
+_NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background", "hand_over"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as long as the screen changes
 _MOVING_VERBS = frozenset({"click", "double_click", "right_click", "scroll"})  # What else is on the screen may be elsewhere after it
@@ -198,6 +198,7 @@ class SkyDiveRuntime:
         self.app_control = False  # whether the app takes the commands of `skydive-agent app`
         self.rules = ""  # what else its system prompt says
         self.shares_screen: Callable[[], bool] = lambda: False  # whether other tasks move things on it at the same time
+        self.may_hand_over: Callable[[], bool] = lambda: False  # whether a task manager can take the request
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
@@ -439,7 +440,8 @@ class SkyDiveRuntime:
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
             app_control=self.app_control and self.cfg.agent.allow_slow_bash)
-        return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (
+        several = team and self.cfg.agent.max_tasks > 1 and self._resolved_target() == "windows"  # as `TaskCrew.enabled`
+        return prompt + (self.rules if several else "") + user_instructions(self.cfg.agent.common_instructions) + (
             saved_notes.prompt(opens=self._resolved_target() == "windows") if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
@@ -1406,6 +1408,7 @@ class SkyDiveRuntime:
             burst_action_results: list[ActionResult] = []
             any_gui_executed_in_task = False
             ordered = False  # a job for the background, by the acting model itself
+            handed_over = False  # the whole request, to the task manager
             any_overlay_executed_in_task = False
             active_plan = ""
             recalled_history = ""
@@ -1700,13 +1703,13 @@ class SkyDiveRuntime:
                 asked_at = time.monotonic()
 
                 async def executor_worker() -> None:
-                    nonlocal ordered, refused, left_out
+                    nonlocal ordered, handed_over, refused, left_out
                     seen = await self._glance()  # what the reply is made for, taken while the model is at work
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
-                        if self._cancel_event.is_set() or refused or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
+                        if self._cancel_event.is_set() or refused or handed_over or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
                             continue  # what follows a look-up was chosen without seeing what it finds
                         if cmd.verb != "mouse_up":  # always let through, or the button would stay pressed
                             last = next((r for r in reversed(step_results) if r.command.verb not in _NON_GUI_VERBS | {"wait"}), None)
@@ -1788,6 +1791,10 @@ class SkyDiveRuntime:
                             await self.agents.order(request, [str(cmd.args["text"])])
                             ordered = True
                             res = ActionResult(command=cmd, ok=True)
+                        elif cmd.verb == "hand_over":
+                            handed_over = may_order and not any_gui_executed_in_task and self.may_hand_over()
+                            res = ActionResult(command=cmd, ok=handed_over, error=None if handed_over else (
+                                "nobody can take this over now: do all of it yourself, one thing after the other"))
                         elif cmd.verb in ("open_app", "open_url") and self.just_opened(cmd, asked_at):
                             res = ActionResult(command=cmd, ok=True)  # its window is on the way: not a second one
                         elif early_partial and cmd.verb in ("open_app", "open_url"):
@@ -1930,6 +1937,10 @@ class SkyDiveRuntime:
                 if ephemeral_probe:
                     _commit_ephemeral_user()
                 self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
+
+                if handed_over:
+                    final_status = "handed_over"
+                    break
 
                 if proactive_watch and step == 1 and has_real_action:
                     acted_any = True

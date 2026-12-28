@@ -38,7 +38,7 @@ A model profile is a brain: a server, a key and a model. An agent is who works w
 
 - **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, these settings are here as well, and they stay when you pick another agent:
   - **Maximum tasks at once**: how many of your requests are worked on at the same time, see below. With 2, up to two. With 1, which is the default, a new request stops what the AI is doing on your screen and takes its place.
-  - **Task manager** (only with 2 tasks or more): the agent that hears what you ask for while a task is running, and hands it out. With *Automatic*, the default agent's AI picks one of your agents when it is needed. If you delete the agent you chose, or its AI cannot be called, it is Automatic as well.
+  - **Task manager** (only with 2 tasks or more): the agent that hears what you ask for while a task is running, or several things you ask for at once, and hands them out. With *Automatic*, the default agent's AI picks one of your agents when it is needed. If you delete the agent you chose, or its AI cannot be called, it is Automatic as well.
   - **Maximum sub-agents**: the most sub-agents that may be at work at the same time, for all your tasks together, also while your screen is being worked on, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
   - **AI's own screen**: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours, see below. The AI opens it when it needs it, and you close it.
 - **Agent profiles** lists them all. *Normal* and *Deep* are there to start with, and you can add, copy and delete agents, or click one to change it. That does not change the default.
@@ -60,8 +60,8 @@ If none of your agents fits, the AI can make one for that request from the model
 
 Set **Maximum tasks at once** to 2 or more. Then you can give MiniSkydive another request while it works on one, and it does not drop the first:
 
-1. The first request is a **task**, and the default agent is its **lead**. A lead can call sub-agents if it finds that this helps, and use and change your memory and skills.
-2. If you ask for something while a task is running, a **task manager** takes charge: the agent you chose for that in the settings. If you chose none, the default agent picks one like itself, or the one of your agent profiles that suits the job better.
+1. The first request is a **task**, and the default agent is its **lead**, unless it asks for several things at once (see 2). A lead can call sub-agents if it finds that this helps, and use and change your memory and skills.
+2. If you ask for something while a task is running, or for several unrelated things in one request ("play Gomoku on the left and Snake on the right"), a **task manager** takes charge: the agent you chose for that in the settings. If you chose none, the default agent picks one like itself, or the one of your agent profiles that suits the job better.
 3. The task manager opens and arranges windows, and starts a new task for what is new. Each task gets a lead of its own, chosen among your agents or made for it. What only changes or adds to a running task goes to its lead, which carries on with it.
 4. Everything you say is heard by the task manager from then on. Once no task is running, the default agent takes your requests again.
 5. Each lead tells you its result itself. With several tasks, `[task]` stands before it.
