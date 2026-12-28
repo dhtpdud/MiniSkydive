@@ -100,6 +100,10 @@ class SpeechTest {
         assertArrayEquals(sound.copyOfRange(600, 700), roll.before(700, sound.copyOfRange(700, 750)), 0f)
         assertArrayEquals("up to the end of the speech before", sound.copyOfRange(750, 800), roll.before(800, sound.copyOfRange(800, 900)), 0f)
         assertEquals("not at that position", 0, roll.before(950, FloatArray(20)).size)
+        roll.since(980).let { (soFar, lead) ->
+            assertArrayEquals("not what was already given out", sound.copyOfRange(970, 1000), soFar, 0f)
+            assertEquals(10, lead)
+        }
         roll.reset()
         roll.feed(sound.copyOf(50))
         assertEquals(30, roll.before(30, sound.copyOfRange(30, 50)).size)

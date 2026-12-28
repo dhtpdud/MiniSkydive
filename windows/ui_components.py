@@ -174,7 +174,7 @@ _FILE_MODE = {"id": r"\w+", "mode_name": ".*", "agent_mode": "normal|deep", "fas
               "use_for": ".*", "common_instructions": ".*"}
 _FILE_FORM = {
     "mode": r"\w*",
-    # Of the chosen mode. The phone app and older versions know only these.
+    # Of the chosen mode. Older versions know only these.
     "agent_mode": "normal|deep", "fast_profile": r"\w*", "planner_profile": r"\w*", "common_instructions": ".*",
     "own_screen": "[01]", "max_agents": "[0-9]{0,2}", "max_tasks": "[0-9]{0,2}", "task_manager": r"\w*",
     "asr_mode": r"\w*", "asr_endpoint": ".*", "asr_model": ".*", "capture_max_edge": ".*", "capture_jpeg_quality": ".*",
@@ -1655,7 +1655,7 @@ class RichWindowsUIMixin:
         return {k: self._form[k].get() for k in _MODE} if self._open_mode and mode.get("id") == self._open_mode else mode
 
     def _used(self):
-        """All that older versions and the phone app know: the one mode in use, without its name."""
+        """All that older versions know: the one mode in use, without its name."""
         mode = self._mode()
         return {k: mode[k] for k in ("agent_mode", "fast_profile", "planner_profile", "common_instructions")}
 
@@ -1995,7 +1995,7 @@ class RichWindowsUIMixin:
         self._store_mode()
         if modes:
             self._modes = modes
-        else:  # from the phone app or an older version: what it holds becomes one more mode, unless there is one like it
+        else:  # from an older version: what it holds becomes one more mode, unless there is one like it
             method, ids = settings.get("agent_mode", self._mode()["agent_mode"]), [p["id"] for p in profiles]
             mode = next(m for m in first_modes({**settings, "profiles": profiles}, self._lang()) if m["id"] == method)
             wanted = {"agent_mode": method, "fast_profile": mode["fast_profile"] if mode["fast_profile"] in ids else ids[0],

@@ -40,6 +40,12 @@ class PreRoll(private val extra: Int = 4800, size: Int = 12 * 16000) {
         for (s in samples) ring[(fed++ % ring.size).toInt()] = s
     }
 
+    /** All since `start`, and right before it as in [before]. Also how many of them come before it. */
+    fun since(start: Long): Pair<FloatArray, Int> {
+        val from = maxOf(start - extra, previousEnd, fed - ring.size, 0L)
+        return FloatArray((fed - from).toInt()) { at(from + it) } to (start - from).toInt().coerceAtLeast(0)
+    }
+
     private fun at(position: Long) = ring[(position % ring.size).toInt()]
 
     /** The sound right before `speech`, but nothing that belongs to the speech before it. */
@@ -66,10 +72,16 @@ class LocalSpeechEngine(private val assets: AssetManager) {
     @Volatile
     private var recognizerInstance: OfflineRecognizer? = null
 
+    private companion object {
+        /** Speech is only taken for some after `minSpeechDuration`. */
+        const val NOTICED_AFTER = 2880L + 512L
+    }
+
     private val initLock = Any()
     private val vadLock = Any()
     private val asrLock = Any()
     private val preRoll = PreRoll()
+    private var speechFrom = -1L // where the speech that still goes on began, -1 = there is none
 
     fun ensureInitialized() {
         if (vadInstance != null && recognizerInstance != null) return
@@ -122,6 +134,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
             vadInstance?.reset()
             vadInstance?.clear()
             preRoll.reset()
+            speechFrom = -1L
         }
     }
 
@@ -136,6 +149,8 @@ class LocalSpeechEngine(private val assets: AssetManager) {
             preRoll.feed(samples512)
             vad.acceptWaveform(samples512)
             val speaking = vad.isSpeechDetected()
+            if (!speaking || !vad.empty()) speechFrom = -1L
+            if (speaking && speechFrom < 0) speechFrom = maxOf(preRoll.fed - NOTICED_AFTER, 0L)
             if (vad.empty()) return (speaking to emptyList())
             val done = mutableListOf<Utterance>()
             while (!vad.empty()) {
@@ -149,6 +164,13 @@ class LocalSpeechEngine(private val assets: AssetManager) {
             }
             return (speaking to done)
         }
+    }
+
+    /** The speech that still goes on, so far. */
+    fun unfinished(): Utterance? = synchronized(vadLock) {
+        if (speechFrom < 0) return null
+        val (samples, lead) = preRoll.since(speechFrom)
+        Utterance(samples, lead, (preRoll.fed - speechFrom) / 16000.0)
     }
 
     fun decodeFloatSamples(samples: FloatArray, sampleRate: Int = 16000): String {

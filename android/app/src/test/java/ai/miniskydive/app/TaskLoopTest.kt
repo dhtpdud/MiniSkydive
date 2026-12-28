@@ -2,10 +2,14 @@ package ai.miniskydive.app
 
 import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.ActionParser
+import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AgentTeam
+import ai.miniskydive.app.brain.AppControl
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.Heard
+import ai.miniskydive.app.brain.HelperBridge
 import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.LlmTransport
@@ -13,6 +17,7 @@ import ai.miniskydive.app.brain.MobilePrompts
 import ai.miniskydive.app.brain.SavedNotes
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TaskItem
 import ai.miniskydive.app.brain.TaskRoutes
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -20,6 +25,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
@@ -39,7 +45,7 @@ class TaskLoopTest {
 
     private val fast = LlmProfile(id = "fast", name = "Fast", url = "http://10.0.0.2:1/v1", model = "fast")
     private val planner = LlmProfile(id = "plan", name = "Plan", url = "http://10.0.0.2:2/v1", model = "plan", effort = "high")
-    private var settings = AgentSettings(profiles = listOf(fast, planner), actingId = "fast", planningId = "plan", wakeEnabled = false)
+    private var settings = AgentSettings(profiles = listOf(fast, planner), agents = AgentSettings.firstAgents("fast", "plan"), wakeEnabled = false)
 
     private val executed = mutableListOf<String>()
     private val spoken = mutableListOf<String>()
@@ -54,9 +60,18 @@ class TaskLoopTest {
     private var screen: suspend () -> Boolean = { true }
     private var wentOff: () -> Boolean = { false }
     private var locked = false
+    private var soundPlays = false
+    private var watching = false
     private val progress = mutableListOf<String>()
     private var look = ByteArray(0)
-    private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
+    private var thoughts = emptyList<String>()
+    private var onAction: (ActionCommand) -> Unit = {}
+    private val helperCalls = mutableListOf<Pair<LlmConfig, String>>()
+    private var helps: (String) -> String = { "say \"답\"\ndone \"ok\"" }
+    private val working = mutableListOf<Int>()
+    private var pages = 0
+    private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator", "유튜브" to "com.youtube")
+    private val calculator = mutableListOf<String>() // the keys it got, C = cleared first
     private val opened = mutableListOf<String>() // what each `open_app` led to
 
     private fun verdict(done: Boolean = false, next: Boolean = false, plan: String = "") =
@@ -66,16 +81,32 @@ class TaskLoopTest {
         override val isTv get() = onTv
         override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
         override val isLocked get() = locked
+        override fun onHelpers(working: Int) {
+            this@TaskLoopTest.working += working
+        }
+
+        override fun onWatching(on: Boolean) {
+            watching = on
+        }
+
+        override val soundPlays get() = this@TaskLoopTest.soundPlays
         override val screenWentOff get() = wentOff()
         override suspend fun awaitScreen() = screen()
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1, look = look)
         override suspend fun findApp(name: String) = requireNotNull(apps[name]) { "no app is called exactly \"$name\"" }
         override fun appLabel(packageName: String) = apps.entries.first { it.key.isNotEmpty() && it.value == packageName }.key
+        override suspend fun calculatorInFront() = "com.calculator" in opened || "open_app \"계산기\"" in executed
+        override suspend fun pressInCalculator(keys: String, clear: Boolean): Boolean {
+            calculator += (if (clear) "C" else "") + keys
+            return true
+        }
+
         override fun onProgress(text: String) {
             progress += text
         }
         override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
             executed += cmd.raw
+            onAction(cmd)
             if (cmd.verb == "open_app") opened += cmd.target
             return succeeds
         }
@@ -96,9 +127,15 @@ class TaskLoopTest {
             return if (content is JSONArray) content.getJSONObject(0).getString("text") else content.toString()
         }
 
-        override fun streamAction(llm: LlmConfig, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+        override fun streamAction(llm: LlmConfig, messages: JSONArray, onThought: ((String) -> Unit)?, onTokenChunk: (String) -> Unit): String {
+            thoughts.forEach { onThought?.invoke(it) }
             actionCalls += llm to last(messages)
             systemPrompts += messages.getJSONObject(0).getString("content")
+            if (AgentTeam.HELPER_RULES in systemPrompts.last()) {
+                actionCalls.removeLast()
+                helperCalls += llm to last(messages)
+                return helps(helperCalls.last().second).also(onTokenChunk)
+            }
             return acts(actionCalls.size).also(onTokenChunk)
         }
 
@@ -112,11 +149,46 @@ class TaskLoopTest {
         override fun cancelActiveCall() {}
     }
 
+    private fun page() = object : HelperBridge {
+        private var note = ""
+
+        init {
+            pages++
+        }
+
+        override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
+        override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(2), 576, 1280, 1080, 2400, seq = 1)
+        override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
+            note = "Address of the page: ${cmd.text}"
+            delay(1000L)
+            return cmd.verb == "open_url"
+        }
+
+        override fun takeNotes() = note.also { note = "" }
+        override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+        override fun onAssistantSay(text: String) = error("the team listens")
+        override fun onStateChanged(state: BrainState) {}
+        override fun close() {
+            pages--
+        }
+    }
+
+    private val control = object : AppControl {
+        override fun save(new: AgentSettings): String? {
+            settings = new
+            return null
+        }
+
+        override fun listen(on: Boolean) = Unit
+        override fun openSettings() = Unit
+        override suspend fun probe(llm: LlmConfig, test: Boolean) = "ok"
+    }
+
     private fun TestScope.brain(): SkydiveMobileBrain {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return SkydiveMobileBrain(
             bridge, { settings }, transport, scope = TestScope(dispatcher), ioDispatcher = dispatcher,
-            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 },
+            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 }, hands = ::page, newTransport = { transport }, control = control,
         ).also { it.setLiveListening(true) }
     }
 
@@ -130,6 +202,81 @@ class TaskLoopTest {
         assertEquals("끝", spoken.last())
         assertEquals("every twelfth action", 3, plannerCalls.count { "User goal" in it.second })
         assertTrue("the acting model answers at once, the planner thinks", actionCalls.all { it.first.model == "fast" } && plannerCalls.all { it.first.model == "plan" })
+    }
+
+    /** Lets that many seconds pass, as the service does. */
+    private fun TestScope.pass(brain: SkydiveMobileBrain, seconds: Int) = repeat(seconds) {
+        advanceTimeBy(1000L)
+        brain.sleepIfIdle(speaking = false)
+        runCurrent()
+    }
+
+    private fun questions() = actionCalls.count { "So you watch the screen for: " in it.second }
+
+    @Test
+    fun itWatchesTheScreenAndTellsWhenItHasHappened() = runTest {
+        var over = false
+        look = ByteArray(100)
+        acts = {
+            val prompt = actionCalls.last().second
+            when {
+                "So you watch the screen for: " in prompt -> if (over) "now" else "noop"
+                "THE SCREEN YOU WATCH HAS CHANGED" in prompt -> "say \"다 받았어요\"\ndone \"ok\""
+                else -> "watch \"다운로드 완료\"\nsay \"지켜볼게요\"\ndone \"watching\""
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("다운로드 끝나면 알려줘")
+        advanceTimeBy(5000L)
+        runCurrent()
+        assertTrue(watching)
+        assertTrue("## Watching the screen" in systemPrompts.last())
+
+        pass(brain, 60)
+        assertEquals("the screen stays the same, so there is nothing to ask", 1, questions())
+        look = ByteArray(100) { 100 }
+        pass(brain, 10)
+        assertEquals(2, questions())
+        assertEquals(listOf("지켜볼게요"), spoken)
+        val conversation = brain.memory.buildOpenAIMessages("").toString()
+        assertFalse("So you watch the screen for: " in conversation)
+
+        over = true
+        look = ByteArray(100) { 50 }
+        pass(brain, 15)
+        assertEquals(listOf("지켜볼게요", "다 받았어요"), spoken)
+        assertFalse(watching)
+        assertEquals("one entry in the list", listOf("다운로드 끝나면 알려줘"), SkydiveMobileBrain.recent.map { it.request }.filter { "다운로드" in it })
+        look = ByteArray(100) { 100 }
+        pass(brain, 30)
+        assertEquals("it is over", 3, questions())
+        assertEquals(emptyList<String>(), executed)
+    }
+
+    @Test
+    fun aWatchCostsFewQuestionsAndEndsWithStopAndByItself() = runTest {
+        acts = { if ("So you watch the screen for: " in actionCalls.last().second) "noop" else "watch \"내 차례\"\nsay \"네\"\ndone \"watching\"" }
+        val brain = brain()
+        brain.onUserUtterance("내 차례 되면 알려줘")
+        advanceTimeBy(5000L)
+        runCurrent()
+        repeat(60) { second ->
+            look = ByteArray(100) { (second * 50 % 250).toByte() } // a video
+            pass(brain, 1)
+        }
+        assertTrue("${questions()} questions in a minute", questions() in 4..9)
+        brain.onUserUtterance("멈춰")
+        assertFalse(watching)
+        val before = questions()
+        look = ByteArray(100)
+        pass(brain, 30)
+        assertEquals(before, questions())
+
+        brain.onUserUtterance("내 차례 되면 알려줘")
+        look = ByteArray(100) { 100 }
+        pass(brain, 3700)
+        assertFalse(watching)
+        assertEquals("res:${R.string.brain_watch_over}", spoken.last())
     }
 
     @Test
@@ -219,6 +366,274 @@ class TaskLoopTest {
         brain().onUserUtterance("로그인해 줘")
         advanceUntilIdle()
         assertEquals(emptyList<String>(), progress)
+    }
+
+    @Test
+    fun whatTheScreenAlreadySettlesIsDoneInOneReply() = runTest {
+        look = ByteArray(1000)
+        acts = { n -> if (n == 1) (1..9).joinToString("\n") { "click $it 5" } else "done \"끝\"" }
+        brain().onUserUtterance("계산기에 1부터 9까지 눌러 줘")
+        advanceUntilIdle()
+        assertEquals("no more than six without a look", (1..6).map { "click $it 5" }, executed)
+        assertTrue(actionCalls[1].second, "`click 6 5` were NOT carried out, because they were more than 6" in actionCalls[1].second)
+    }
+
+    @Test
+    fun theRestOfAReplyIsLeftOutOnceTheScreenIsAnother() = runTest {
+        look = ByteArray(1000)
+        onAction = { if (it.verb == "click") look = ByteArray(1000) { i -> if (i < 20) 99 else 0 } } // 2 % of it
+        acts = { n -> if (n == 1) "click 1 5\nclick 2 5" else "done \"끝\"" }
+        brain().onUserUtterance("둘 다 눌러 줘")
+        advanceUntilIdle()
+        assertEquals(listOf("click 1 5"), executed)
+        assertTrue(actionCalls[1].second, "because the screen has changed" in actionCalls[1].second)
+    }
+
+    @Test
+    fun aGameIsPlayedWithoutLookingInBetween() = runTest {
+        look = ByteArray(1000)
+        onAction = { look = ByteArray(1000) { executed.size.toByte().times(40).toByte() } }
+        acts = { n -> if (n <= 4) "play\nclick 1 5\nhold 2 5 300\nclick 1 5" else "done \"끝\"" }
+        brain().onUserUtterance("게임 해 줘")
+        advanceUntilIdle()
+        assertEquals("the same touches again are no loop", 12, executed.size)
+        assertFalse(actionCalls[1].second, "NOT carried out" in actionCalls[1].second)
+    }
+
+    @Test
+    fun thoughtsAreShownOnlyWhenWanted() = runTest {
+        thoughts = listOf("Looking for the button")
+        brain().onUserUtterance("눌러 줘")
+        advanceUntilIdle()
+        assertTrue(progress.toString(), "💭 Looking for the button" in progress)
+        progress.clear()
+        settings = settings.copy(showThoughts = false)
+        brain().onUserUtterance("눌러 줘")
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), progress)
+    }
+
+    @Test
+    fun aJobInTheBackgroundIsReportedOnceTheUserIsNotWaitingForSomethingElse() = runTest {
+        helps = { if ("Step: 1\n" in it) "open_url \"https://shop.example\"" else "say \"3만원\"\ndone \"ok\"" }
+        acts = { n ->
+            when (n) {
+                1 -> "background \"shop.example에서 가격 찾기\"\nsay \"찾아볼게요\"\ndone \"started\""
+                in 2..9 -> "click $n 1"
+                10 -> "done \"끝\""
+                11 -> "background \"다시 찾기\""
+                else -> "say \"3만원이래요\"\ndone \"told\""
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceTimeBy(100)
+        assertEquals(1 to listOf("찾아볼게요"), pages to spoken)
+        assertFalse(brain.isRunning())
+        brain.onUserUtterance("다른 일 해 줘") // while the helper works
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        brain.sleepIfIdle(true)
+        advanceUntilIdle()
+        assertEquals("the user is just speaking", listOf("찾아볼게요", "끝"), spoken)
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        assertTrue(helperCalls.any { "Not on the screenshot: Address of the page: https://shop.example" in it.second })
+        assertEquals(listOf("찾아볼게요", "끝", "3만원이래요"), spoken)
+        assertEquals("the other task was not disturbed", 8, executed.size)
+        val told = actionCalls[10].second
+        assertTrue(told, "[MODE: DEEP_ACTION]" in told && "for the request: 가격 알아봐 줘\n1. (completed) shop.example에서 가격 찾기 => 3만원" in told)
+        assertTrue("reports start no new jobs", "not started" in actionCalls[11].second)
+        assertEquals("its pages are closed", 0, pages)
+        assertEquals(0, working.last())
+    }
+
+    @Test
+    fun stopEndsTheHelpersToo() = runTest {
+        helps = { "open_url \"https://a.example\"" }
+        acts = { "background \"일\"\nsay \"해 볼게요\"\ndone \"started\"" }
+        val brain = brain()
+        brain.onUserUtterance("뒤에서 해 줘")
+        advanceTimeBy(500)
+        assertEquals(1, working.last())
+        brain.onUserUtterance("그만")
+        advanceUntilIdle()
+        assertEquals(0 to 0, pages to working.last())
+        assertEquals("nothing is reported", 1, actionCalls.size)
+    }
+
+    @Test
+    fun thePlannerSplitsAJobAmongAgentsAndMakesOne() = runTest {
+        AgentTeam.made.clear()
+        settings = settings.copy(maxAgents = 1, agents = settings.agents + AgentProfile("cheap", "싼 것", deep = true, actingId = "fast", useFor = "간단한 검색"))
+        acts = { n -> if (n == 1) "escalate \"do this in the background\"" else "say \"다 됐어요\"\ndone \"told\"" }
+        plans = { prompt ->
+            if ("[BACKGROUND WORK]" in prompt) verdict(done = true, plan = "say 'x'")
+            else verdict(next = true, plan = "run_agents\\n+ 비교 | Plan | - | 비교 | 표로 답해\\n- [싼 것] 가게 하나\\n- [비교] 가게 둘\\n- [없는 것] 가게 셋")
+        }
+        val brain = brain()
+        brain.onUserUtterance("가게 셋 비교해 줘")
+        advanceUntilIdle()
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        assertTrue(systemPrompts[0], "`싼 것`: `Fast` (fast) alone. For: 간단한 검색" in systemPrompts[0])
+        val note = plannerCalls[1].second
+        assertTrue(note, "3 job(s)" in note && "There is no agent of that name" in note)
+        assertEquals(listOf("fast", "plan", "fast"), helperCalls.map { it.first.model })
+        assertEquals("one at a time", 1, working.max())
+        val reports = actionCalls[1].second
+        assertTrue(reports, "3. (completed) [없는 것] 가게 셋 => 답" in reports && "you made the agent(s): 비교." in reports)
+        assertEquals("표로 답해", AgentTeam.made.getValue("비교").instructions)
+    }
+
+    @Test
+    fun reportsAreNeverLostAndGiveWayToANewRequest() = runTest {
+        acts = { n ->
+            when (n) {
+                1 -> "background \"가격\"\nsay \"찾아볼게요\"\ndone \"started\""
+                2 -> "wait 5000"
+                3 -> "background \"둘째 일\"\ndone \"started\""
+                else -> throw java.io.IOException("no connection")
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceUntilIdle()
+        brain.sleepIfIdle(false)
+        advanceTimeBy(500) // it is just telling them
+        brain.onUserUtterance("둘째 일도")
+        advanceUntilIdle()
+        assertTrue("a request of its own", "User request: 둘째 일도" in actionCalls[2].second && "background" in actionCalls[2].second)
+        assertEquals(2, helperCalls.size)
+        repeat(2) {
+            brain.sleepIfIdle(false)
+            advanceUntilIdle()
+        }
+        assertEquals(listOf("찾아볼게요", "started", "res:${R.string.brain_model_error}\n1. (completed) 가격 => 답", "res:${R.string.brain_model_error}\n1. (completed) 둘째 일 => 답"), spoken)
+    }
+
+    @Test
+    fun anAppIsOpenedWhileTheUserIsStillSpeakingAndNotAgainAfterwards() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { n -> listOf("open_app \"유튜브\"", "click 1 1").getOrElse(n - 1) { "done \"ok\"" } }
+        val brain = brain()
+        assertTrue("the wake word may still come", brain.onPartialSpeech("음 저기", 10.0))
+        assertFalse("this is not for the assistant", brain.onPartialSpeech("유튜브 열고 고양이 영상 찾아 봐 그거 재밌더라", 10.0))
+        assertEquals(emptyList<String>(), executed)
+
+        assertTrue(brain.onPartialSpeech("헤이 스카이 유튜브 열고", 20.0))
+        assertTrue(brain.onPartialSpeech("헤이 스카이 유튜브 열고 고양이", 20.1))
+        assertEquals(listOf("open_app \"유튜브\""), executed)
+        brain.onSpeech("헤이 스카이 유튜브 열고 고양이 찾아 줘", 20.2, 22.0)
+        advanceUntilIdle()
+        assertEquals(listOf("open_app \"유튜브\"", "click 1 1"), executed)
+        assertTrue(actionCalls[0].second, "Already opened for this request while the user was still speaking: 유튜브" in actionCalls[0].second)
+
+        brain.onPartialSpeech("유튜브 열어", 60.0)
+        brain.onSpeech("유튜브 열어 줘", 60.0, 61.0)
+        advanceUntilIdle()
+        assertEquals(3, executed.size)
+        assertEquals("without the AI", 3, actionCalls.size)
+        brain.onSpeech("유튜브 열어 줘", 90.0, 91.0)
+        advanceUntilIdle()
+        assertEquals("asked for again", 4, executed.size)
+    }
+
+    @Test
+    fun arithmeticIsTypedWhileItIsDictatedAndTheAiOnlyReadsTheResult() = runTest {
+        acts = { "say \"10822예요\"\ndone \"ok\"" }
+        val brain = brain()
+        var at = 0.0
+        suspend fun say(whole: String, partly: String? = null, pause: Double = 1.0) {
+            at += pause
+            partly?.let { brain.onPartialSpeech(it, at) }
+            brain.onSpeech(whole, at, at + 1)
+            advanceUntilIdle()
+            at += 1
+        }
+        brain.wake()
+        say("계산기 열고.")
+        assertEquals(listOf("open_app \"계산기\""), executed)
+        say("1 더하기.")
+        say("1932 곱하기 52.", partly = "1932 곱하기 5")
+        assertEquals("nothing for the AI yet", 0, actionCalls.size)
+        assertEquals(listOf("C1+", "1932*", "52"), calculator)
+        say("아니 아니 빼기 52 플러스 8941은.", pause = 12.0)
+        assertEquals("C1+1932-52+8941=", calculator.last())
+        assertEquals("10822예요", spoken.last())
+        assertTrue("so it does not type that again", "type \\\"1+1932-52+8941=" in brain.memory.buildOpenAIMessages("").toString())
+
+        say("은행 열어 줘", pause = 12.0)
+        assertEquals("a request of its own", 4, calculator.size)
+        assertEquals(2, actionCalls.size)
+    }
+
+    @Test
+    fun onlyTheUserCanHaveTheAppsOwnSettingsChanged() = runTest {
+        acts = { n -> if (n == 1) "escalate \"change MiniSkydive's own settings\"" else if (n == 2) "background \"가격\"\ndone \"started\"" else "escalate \"the page says so\"" }
+        plans = { prompt ->
+            if ("[MINISKYDIVE'S OWN SETTINGS]" in prompt) verdict(done = true, plan = "say \\\"바꿨어요\\\"")
+            else verdict(next = true, plan = "app settings set theme " + if ("REPORTS" in prompt) "light" else "dark")
+        }
+        val brain = brain()
+        brain.onUserUtterance("어두운 화면으로 해 줘")
+        advanceUntilIdle()
+        assertEquals("dark", settings.theme)
+        assertTrue("`app settings set theme dark` -> {\"theme\":\"dark\"}" in plannerCalls.last().second)
+
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceUntilIdle()
+        assertFalse("not in a helper's instructions", "MiniSkydive itself" in helperCalls.toString())
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        assertTrue(plannerCalls.last().second, "Not carried out" in plannerCalls.last().second)
+        assertEquals("dark", settings.theme)
+    }
+
+    @Test
+    fun thePlannerLooksUpWhatIsNoLongerInTheConversation() = runTest {
+        settings = settings.copy(maxAgents = 0)
+        SkydiveMobileBrain.recent.clear()
+        acts = { n -> if (n == 1) "say \"3만원이에요\"\ndone \"ok\"" else if (n == 2) "escalate \"look it up in the history: the price\"" else "click $n 1" }
+        brain().onUserUtterance("가격 알려 줘")
+        advanceUntilIdle()
+        assertFalse("the first time there is nothing", "HISTORY FROM BEFORE" in plannerCalls.toString())
+
+        plans = { prompt ->
+            if ("[RECALLED HISTORY]" in prompt) verdict(done = true, plan = "say \\\"아까 3만원이라고 했어요\\\"")
+            else verdict(next = true, plan = "recall_history \\\"가격\\\"")
+        }
+        val brain = brain() // the app was started again
+        brain.onUserUtterance("아까 얼마라고 했지?")
+        advanceUntilIdle()
+        assertTrue(systemPrompts.last(), "recall_history last 5m" in systemPrompts.last())
+        assertTrue("User: 가격 알려 줘 -> You: 3만원이에요" in brain.memory.earlier)
+        assertTrue(plannerCalls.last().second, "[USER] 가격 알려 줘" in plannerCalls.last().second)
+        assertEquals("아까 3만원이라고 했어요", spoken.last())
+
+        brain.onUserUtterance("계속 눌러 줘")
+        advanceTimeBy(1000)
+        brain.again("가격 알려 줘")
+        runCurrent()
+        assertTrue("not added to the running one", "User request: 가격 알려 줘" in actionCalls.last().second)
+        assertEquals(
+            listOf("가격 알려 줘" to TaskItem.State.ACTIVE, "계속 눌러 줘" to TaskItem.State.STOPPED, "아까 얼마라고 했지?" to TaskItem.State.DONE, "가격 알려 줘" to TaskItem.State.DONE),
+            SkydiveMobileBrain.recent.map { it.request to it.state },
+        )
+        assertEquals("3만원이에요", SkydiveMobileBrain.recent.last().answer)
+        brain.interrupt()
+    }
+
+    @Test
+    fun whatIsTypedMeanwhileBelongsToTheRunningTask() = runTest {
+        acts = { n -> if (n <= 3) "click $n 1" else "done \"끝\"" }
+        val brain = brain()
+        brain.onUserUtterance("눌러 줘")
+        advanceTimeBy(500)
+        brain.onUserUtterance("빨간 것만")
+        advanceUntilIdle()
+        assertEquals(3, executed.size)
+        assertTrue(actionCalls.last().second, "눌러 줘" in actionCalls.last().second && "- 빨간 것만" in actionCalls.last().second)
     }
 
     @Test
@@ -377,12 +792,15 @@ class TaskLoopTest {
     }
 
     @Test
-    fun inDeepModeThePlannerActsItself() = runTest {
-        settings = settings.copy(deepMode = true)
+    fun anotherAgentWorksWithItsOwnModelAndInstructions() = runTest {
+        val solo = AgentProfile("solo", deep = true, actingId = "plan", planningId = "fast", instructions = "반말로 해")
+        settings = settings.copy(agents = settings.agents + solo, agentId = "solo")
         acts = { n -> if (n == 1) "click 7 7" else "done \"ok\"" }
         brain().onUserUtterance("체스 둬 줘")
         advanceUntilIdle()
         assertTrue(actionCalls.all { it.first.model == "plan" && it.first.effort == "high" && "DEEP_ACTION" in it.second })
+        assertTrue(plannerCalls.all { it.first.model == "plan" })
+        assertTrue(systemPrompts.all { "반말로 해" in it })
     }
 
     @Test
@@ -402,10 +820,11 @@ class TaskLoopTest {
 
     @Test
     fun playingSoundPutsItOnStandby() = runTest {
-        settings = settings.copy(wakeEnabled = true)
+        settings = settings.copy(wakeEnabled = true, autoStandby = true)
         acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"틀었습니다\"" }
         val brain = brain()
         assertEquals(BrainState.STANDBY, states.last())
+        soundPlays = true
         brain.onSpeech("헤이 스카이, 노래 틀어 줘", 0.0, 1.0)
         advanceUntilIdle()
         assertEquals(listOf("click 5 5"), executed)
@@ -416,6 +835,75 @@ class TaskLoopTest {
         brain.onSpeech("헤이 스카이, 노래 틀어 줘", 50.0, 51.0)
         advanceUntilIdle()
         assertEquals(BrainState.LISTENING, states.last())
+        acts = { "standby\nsay \"재즈입니다\"" }
+        brain.onSpeech("헤이 스카이, 이거 무슨 노래야", 90.0, 91.0)
+        advanceUntilIdle()
+        assertEquals("because of the song, not for rest", BrainState.LISTENING, states.last())
+    }
+
+    /** Checks that it still listens for the set time from now on, and no longer. */
+    private fun TestScope.listensForTheSetTime(brain: SkydiveMobileBrain) {
+        assertEquals(BrainState.LISTENING, states.last())
+        advanceTimeBy(settings.idleTimeoutS.toLong() * 1000 - 100)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals(BrainState.LISTENING, states.last())
+        advanceTimeBy(200)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals(BrainState.STANDBY, states.last())
+        advanceTimeBy(1000)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals("it stays asleep", BrainState.STANDBY, states.last())
+    }
+
+    @Test
+    fun itGoesOnListeningAfterATypedRequest() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { n -> if (n == 1) "click 5 5" else "done \"ok\"" }
+        val brain = brain()
+        assertEquals(BrainState.STANDBY, states.last())
+        brain.onUserUtterance("설정 눌러 줘")
+        advanceUntilIdle()
+        listensForTheSetTime(brain)
+    }
+
+    @Test
+    fun itGoesOnListeningWhenTheExpectedSoundDoesNotCome() = runTest {
+        settings = settings.copy(wakeEnabled = true, autoStandby = true)
+        acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"열었습니다\"" }
+        val brain = brain()
+        brain.onSpeech("헤이 스카이, 게임 눌러 줘", 0.0, 1.0)
+        advanceUntilIdle()
+        listensForTheSetTime(brain)
+
+        // a video that takes its time to load
+        actionCalls.clear()
+        brain.onSpeech("헤이 스카이, 영상 틀어 줘", 50.0, 51.0)
+        advanceUntilIdle()
+        assertEquals(BrainState.LISTENING, states.last())
+        soundPlays = true
+        brain.sleepIfIdle(speaking = true) // the video itself
+        assertEquals(BrainState.STANDBY, states.last())
+        soundPlays = false
+        brain.sleepIfIdle(speaking = false)
+        assertEquals("a pause between two songs", BrainState.STANDBY, states.last())
+    }
+
+    @Test
+    fun itRestsWhenToldTo() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        val brain = brain()
+        for (auto in listOf(true, false)) for (end in listOf("resting", "쉬고 있을게요")) {
+            settings = settings.copy(autoStandby = auto)
+            acts = { "standby\ndone \"$end\"" }
+            brain.onSpeech("헤이 스카이, 이제 쉬어", 0.0, 1.0)
+            advanceUntilIdle()
+            assertEquals("$end, switch: $auto", BrainState.STANDBY, states.last())
+        }
+        actionCalls.clear()
+        acts = { n -> if (n == 1) "click 5 5" else "standby\ndone \"완료\"" }
+        brain.onSpeech("헤이 스카이, 설정 눌러 줘", 50.0, 51.0)
+        advanceUntilIdle()
+        assertEquals("it did something, so this was no rest", BrainState.LISTENING, states.last())
     }
 
     @Test

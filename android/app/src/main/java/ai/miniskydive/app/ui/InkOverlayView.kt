@@ -273,8 +273,9 @@ class InkOverlayView(context: Context) : View(context) {
         val cx = ((panel.left + panel.right) / 2).coerceIn(w / 2, max(w / 2, width - w / 2))
         val top = if (panel.top > height / 2f) panel.top - gap - h else panel.bottom + gap
         boxRect.set(cx - w / 2, top, cx + w / 2, top + h)
-        fillPaint.color = DARK
-        fillPaint.alpha = (215 * visible).toInt()
+        fillPaint.color = Look.color("#111824")
+        progressPaint.color = Look.color("#FFFFFF")
+        fillPaint.alpha = ((if (Look.isGlass) 150 else 215) * visible).toInt()
         canvas.drawRoundRect(boxRect, pad, pad, fillPaint)
         progressPaint.alpha = (255 * visible).toInt()
         canvas.save()

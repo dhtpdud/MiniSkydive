@@ -51,21 +51,29 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
     private var called = false
     private var awakeUntil = 0.0
     private var standbyAt = 0.0
+
+    /** On standby only for a sound that has not been heard yet. */
+    private var awaitsSound = false
     private var calledAt = Double.NEGATIVE_INFINITY
     private var command = ""
     private var commandBeganAt = 0.0
     private var commandEndedAt = 0.0
+
+    /** Whether `text` is certainly the rest of the command `before`, even after a long silence. */
+    var goesOn: (before: String, text: String) -> Boolean = { _, _ -> false }
 
     /** False = only the wake word starts anything. */
     val isAwake get() = called || !settings().wakeEnabled
 
     fun wake() {
         called = true
+        awaitsSound = false
         stayAwake()
     }
 
-    /** Requires the wake word from now on, also while the current task goes on. */
-    fun standby() {
+    /** Requires the wake word from now on, also while the current task goes on. `forSound`: see [taskEnded]. */
+    fun standby(forSound: Boolean = false) {
+        awaitsSound = forSound && (called || awaitsSound)
         called = false
         standbyAt = now()
     }
@@ -75,12 +83,22 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         command = ""
     }
 
+    /** From now on it listens for the set time, also after a standby for sound if nothing `sounds`: the AI only expects sound, and may be wrong. */
+    fun taskEnded(sounds: Boolean) {
+        if (awaitsSound) {
+            called = !sounds
+            awaitsSound = !sounds // it may still be loading
+        }
+        stayAwake()
+    }
+
     /** Call this regularly. True = it has just fallen asleep. */
-    fun sleepIfIdle(running: Boolean, speaking: Boolean): Boolean {
+    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false): Boolean {
         if (!called || !settings().wakeEnabled) return false
         if (running) stayAwake()
-        if (running || speaking || now() < awakeUntil) return false
-        called = false
+        val soundCame = awaitsSound && sounds // then `speaking` may be that sound
+        if (running || (!soundCame && (speaking || now() < awakeUntil))) return false
+        standby()
         return true
     }
 
@@ -119,6 +137,17 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         return Heard.Command(whole, continued)
     }
 
+    /** The command that [judge] would find in `said` if it ended here, without keeping anything. Null = there is none, or a running task takes it. */
+    fun peek(said: String, startedAt: Double, running: Boolean): Heard.Command? {
+        val cfg = settings()
+        val parts = if (cfg.wakeEnabled) splitWakeWord(said.trim(), cfg.wakeWords) else null
+        val addressed = parts != null && (!isAwake || isVoiceFiller(parts.first))
+        val text = if (addressed) parts!!.second else said.trim()
+        if (!addressed && !isAwake || isVoiceFiller(text)) return null
+        val whole = if (addressed) text else withPrevious(text, startedAt)
+        return if (running && whole == text) null else Heard.Command(whole, continued = whole != text)
+    }
+
     private fun stayAwake() {
         awakeUntil = now() + settings().idleTimeoutS
     }
@@ -126,12 +155,12 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
     private fun endsCommand(text: String) =
         ActionParser.matchInstantStop(text) || ActionParser.matchInstantExit(text) || ActionParser.matchInstantClear(text) != null
 
-    private fun withPrevious(text: String, startedAt: Double): String =
-        if (command.isEmpty() || startedAt - commandEndedAt > CONTINUE_S || startedAt - commandBeganAt > SENTENCE_S || endsCommand(text)) {
-            text
-        } else {
-            "${command.trimEnd('.', '。', ' ')} $text"
-        }
+    private fun withPrevious(text: String, startedAt: Double): String {
+        if (command.isEmpty() || endsCommand(text)) return text
+        val silence = startedAt - commandEndedAt
+        val same = silence <= CONTINUE_S && startedAt - commandBeganAt <= SENTENCE_S || silence <= CALCULATION_S && goesOn(command, text)
+        return if (same) "${command.trimEnd('.', '。', ' ')} $text" else text
+    }
 
     /**
      * Speech from before `standby` is the rest of the command being worked on, not the sound that command starts.
@@ -147,6 +176,9 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
 
         /** No sentence takes longer than this: what still follows then is talk going on around the task. */
         const val SENTENCE_S = 12.0
+
+        /** In a calculation the user may have to think. */
+        const val CALCULATION_S = 30.0
 
         /** After the wake word on its own, the command is awaited this long. */
         const val CALL_S = 5.0

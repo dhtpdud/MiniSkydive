@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
 import tempfile
 import time
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -21,6 +23,8 @@ from skydive_agent.context.saved_notes import HEADER
 from skydive_agent.llm import claude_code
 from skydive_agent.llm.client import UnifiedDualModeLLM
 from skydive_agent.llm.providers import check_connection, list_models
+
+ROOT = Path(__file__).resolve().parents[1]
 
 # Does what the last text of the message says. Its events are the ones that Claude Code 2.1.317 printed.
 FAKE_CLI = r'''
@@ -344,3 +348,85 @@ def test_the_settings_screen_can_try_save_and_leave_it(started, tmp_path):
             assert [live[k]["base_url"] for k in ("llm", "fast_llm")] == [saved["url"]] * 2
             assert live["llm"]["has_api_key"] is bool(saved["token"])
     assert all(p.returncode is not None for p in started)
+
+
+def _termux_bridge():
+    spec = importlib.util.spec_from_file_location("termux_bridge", ROOT / "android" / "termux" / "bridge.py")
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+    return bridge
+
+
+@asynccontextmanager
+async def _bridge_running():
+    transport = claude_code.ClaudeCodeTransport()
+    async with await _termux_bridge().serve(transport, "secret", 0) as server:
+        yield server
+    await transport.aclose()
+
+
+async def _bridge_request(server, ask, *, key="secret", stream=True, timeout=20.0, system=""):
+    """What the phone's app sends, and what it gets back."""
+    body = {"model": "sonnet", "stream": stream, "messages": [{"role": "user", "content": [{"type": "text", "text": ask}]}],
+            "system": [{"type": "text", "text": system}]}
+    host, port = server.sockets[0].getsockname()
+    async with httpx.AsyncClient(timeout=timeout) as app:
+        return await app.post(f"http://{host}:{port}/v1/messages", json=body, headers={"x-api-key": key})
+
+
+def test_the_bridge_in_termux_answers_only_the_app(started):
+    async def scenario():
+        async with _bridge_running() as server:
+            refused = [await _bridge_request(server, "hello", key=key) for key in ("", "secre")]
+            assert [r.status_code for r in refused] == [401] * 2 and not started
+
+            reply = await _bridge_request(server, "hello")
+            assert reply.headers["content-type"] == "text/event-stream" and '"text": "click 5 5\\n"' in reply.text
+            whole = await _bridge_request(server, "hello", stream=False)
+            assert whole.json()["content"] == [{"type": "text", "text": "click 5 5\n"}]
+            port = server.sockets[0].getsockname()[1]
+            async with httpx.AsyncClient() as app:
+                models = await app.get(f"http://127.0.0.1:{port}/v1/models?limit=1000", headers={"x-api-key": "secret"})
+            assert [m["id"] for m in models.json()["data"]][-1] == "claude-opus-4-8"
+            signed_out = await _bridge_request(server, "signed out")
+            assert signed_out.status_code == 500 and "claude auth login" in signed_out.text
+
+    asyncio.run(scenario())
+
+
+def test_several_helpers_can_ask_the_bridge_at_once(started):
+    async def run():
+        async with _bridge_running() as server:
+            asks = [_bridge_request(server, "report", stream=False, system=f"helper {i % 3}") for i in range(5)]
+            replies = [json.loads(r.json()["content"][0]["text"]) for r in await asyncio.gather(*asks)]
+            assert [r["system"] for r in replies] == [f"helper {i % 3}" for i in range(5)]  # nobody gets the answer of another
+            await asyncio.sleep(0.5)
+            assert sum(p.returncode is None for p in started) <= claude_code._SPARES + 1  # a phone has little memory for those that wait
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ask", ["retry", "error", "stop"])
+def test_the_bridge_in_termux_tells_the_app_that_a_reply_was_cut_short(started, ask):
+    async def scenario():
+        async with _bridge_running() as server:
+            last = (await _bridge_request(server, ask)).text.strip().splitlines()[-1]
+            assert json.loads(last.removeprefix("data: "))["error"]["message"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ask", ["silent", "hang"])
+def test_the_bridge_in_termux_ends_a_reply_that_the_app_gave_up(started, ask):
+    async def scenario():
+        async with _bridge_running() as server:
+            with pytest.raises(httpx.ReadTimeout):
+                await _bridge_request(server, ask, timeout=1.5)
+            await asyncio.wait_for(started[0].wait(), 5)
+
+    asyncio.run(scenario())
+
+
+def test_the_bridge_in_termux_knows_where_the_saved_notes_begin():
+    kotlin = (ROOT / "android/app/src/main/java/ai/miniskydive/app/brain/SavedNotes.kt").read_text(encoding="utf-8")
+    assert _termux_bridge().HEADER == HEADER and f"const val HEADER = {json.dumps(HEADER)}" in kotlin

@@ -18,6 +18,15 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlin.math.log10
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,23 +37,25 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.concurrent.thread
-import kotlin.math.log10
-import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class VoiceInputController(
-    context: Context,
+    private val context: Context,
     private val settingsProvider: () -> AgentSettings,
     private val transport: LlmTransport,
     /** Times are in seconds, by [System.nanoTime]. */
     private val onTranscript: (text: String, startedAt: Double, endedAt: Double) -> Unit,
+    /** The same for speech that still goes on. False = no more of it is wanted before its end. */
+    private val onPartial: suspend (text: String, startedAt: Double) -> Boolean,
     private val onNotice: (text: String, ms: Long) -> Unit,
 ) {
+    /** One piece of speech that still goes on. */
+    private class Hearing {
+        var job: Job? = null
+
+        @Volatile
+        var over = false // it has ended, or no more of it is wanted
+    }
+
     private val appContext = context.applicationContext
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -76,7 +87,7 @@ class VoiceInputController(
             try {
                 localSpeech.ensureInitialized()
             } catch (e: Throwable) {
-                onStatusError(appContext.getString(R.string.voice_model_load_failed, e.message ?: "unknown"))
+                onStatusError(context.getString(R.string.voice_model_load_failed, e.message ?: "unknown"))
             }
         }
     }
@@ -94,7 +105,7 @@ class VoiceInputController(
                 localSpeech.ensureInitialized()
                 localSpeech.resetVad()
             } catch (e: Throwable) {
-                onStatusError(appContext.getString(R.string.voice_engine_init_failed, e.message ?: "unknown"))
+                onStatusError(context.getString(R.string.voice_engine_init_failed, e.message ?: "unknown"))
                 return@launch
             }
 
@@ -105,7 +116,7 @@ class VoiceInputController(
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBuf <= 0) {
-                onStatusError(appContext.getString(R.string.voice_mic_init_failed))
+                onStatusError(context.getString(R.string.voice_mic_init_failed))
                 return@launch
             }
             val shortWin = ShortArray(512)
@@ -116,15 +127,18 @@ class VoiceInputController(
             // preempts or silences the background microphone stream on Android 10+.
             while (isActive && listeningEnabled.get()) {
                 val recorder = try {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        (minBuf * 2).coerceAtLeast(sampleRate * 2)
-                    )
+                    AudioRecord.Builder()
+                        // For calls, the phone itself takes out what its speaker plays.
+                        .setAudioSource(if (settingsProvider().ignoreSpeaker) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                        .setPrivacySensitive(false) // or no other app could record meanwhile
+                        .setAudioFormat(
+                            AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+                        )
+                        .setBufferSizeInBytes((minBuf * 2).coerceAtLeast(sampleRate * 2))
+                        .build()
                 } catch (e: Exception) {
-                    onStatusError(appContext.getString(R.string.voice_mic_open_failed, e.message))
+                    onStatusError(context.getString(R.string.voice_mic_open_failed, e.message))
                     delay(reopenBackoffMs)
                     reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2500L)
                     continue
@@ -157,6 +171,7 @@ class VoiceInputController(
                 var consecutiveReadErrors = 0
                 var consecutiveZeroWindows = 0
                 var needReopen = false
+                var hearing = Hearing()
 
                 try {
                     recorder.startRecording()
@@ -218,6 +233,15 @@ class VoiceInputController(
 
                         val (inSpeech, completed) = localSpeech.feedWindow(floatWin)
                         speaking = inSpeech
+                        if (!inSpeech || completed.isNotEmpty()) {
+                            hearing.over = true
+                            hearing = Hearing()
+                        } else if (hearing.job?.isActive != true && !hearing.over && rmsDbfsFromMeanSq(sumSq / 512) >= segmentThreshold) {
+                            // Only while it is loud: once it may have ended, the whole of it must not have to wait for this.
+                            val current = hearing
+                            localSpeech.unfinished()?.takeIf { it.ageS >= PARTIAL_FROM_S && segmentRmsDbfs(it.samples, from = it.lead) >= segmentThreshold }
+                                ?.let { soFar -> current.job = sessionScope.launch { understandSoFar(soFar, current, sampleRate) } }
+                        }
                         for (utterance in completed) {
                             if (listeningEnabled.get() && segmentRmsDbfs(utterance.samples, from = utterance.lead) >= segmentThreshold) {
                                 dispatchSegment(sessionScope, utterance, sampleRate)
@@ -251,6 +275,22 @@ class VoiceInputController(
         }
     }
 
+    private suspend fun understandSoFar(utterance: Utterance, hearing: Hearing, sampleRate: Int) {
+        val now = System.nanoTime() / 1e9
+        if (enrollment != null || settingsProvider().asrMode == "remote") return // each would cost a request there
+        try {
+            if (speaker.isMyVoice(utterance.samples)) {
+                val text = localSpeech.decodeFloatSamples(utterance.samples, sampleRate)
+                if (text.isNotBlank() && !hearing.over && listeningEnabled.get() && !onPartial(text.trim(), now - utterance.ageS)) hearing.over = true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) { // all of it comes soon
+            Log.w("VoiceInput", "Partial speech: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        delay(PARTIAL_PAUSE_MS)
+    }
+
     private fun dispatchSegment(targetScope: CoroutineScope, utterance: Utterance, sampleRate: Int) {
         enrollment?.let {
             it.trySend(utterance.samples)
@@ -273,7 +313,7 @@ class VoiceInputController(
                 if (text.isNotBlank()) onTranscript(text.trim(), endedAt - utterance.ageS, endedAt)
             } catch (e: Exception) {
                 if (listeningEnabled.get() && isActive) {
-                    onStatusError(appContext.getString(R.string.voice_asr_error, (e.message ?: "unknown").take(90)))
+                    onStatusError(context.getString(R.string.voice_asr_error, (e.message ?: "unknown").take(90)))
                 }
             }
         }.invokeOnCompletion { decoding.decrementAndGet() }
@@ -286,13 +326,13 @@ class VoiceInputController(
             var result = R.string.enroll_failed
             val heard = Channel<FloatArray>(Channel.UNLIMITED)
             try {
-                onNotice(appContext.getString(R.string.enroll_preparing), ENROLL_MS)
+                onNotice(context.getString(R.string.enroll_preparing), ENROLL_MS)
                 speaker.prepare()
                 enrollment = heard
                 val samples = mutableListOf<FloatArray>()
                 withTimeout(ENROLL_MS) {
                     while (samples.size < ENROLL_COUNT) {
-                        onNotice(appContext.getString(R.string.enroll_listening, samples.size + 1, ENROLL_COUNT, wakeWord), ENROLL_MS)
+                        onNotice(context.getString(R.string.enroll_listening, samples.size + 1, ENROLL_COUNT, wakeWord), ENROLL_MS)
                         samples += heard.receive().takeIf { it.size >= ENROLL_MIN_SAMPLES } ?: continue
                     }
                 }
@@ -301,7 +341,7 @@ class VoiceInputController(
                 Log.w("VoiceInput", "Enrollment failed: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
                 if (enrollment === heard) enrollment = null
-                onStatusError(appContext.getString(result))
+                onStatusError(context.getString(result))
             }
         }
     }
@@ -324,6 +364,9 @@ class VoiceInputController(
     }
 
     companion object {
+        /** Less is hardly ever the name of an app and what to do with it. */
+        private const val PARTIAL_FROM_S = 0.7
+        private const val PARTIAL_PAUSE_MS = 250L
         private const val ENROLL_COUNT = 5
         private const val ENROLL_MS = 60_000L
 

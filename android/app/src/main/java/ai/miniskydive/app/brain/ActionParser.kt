@@ -159,19 +159,39 @@ object ActionParser {
      * With `name`, one that the user has chosen, only that. Then "켜 줘" will do too: for "라디오 켜 줘" opening an app may not be enough.
      */
     fun matchOpen(text: String, name: String? = null): String? {
-        val said = name?.codePoints()?.toArray()?.map { String(Character.toChars(it)) }?.filter { it.isNotBlank() }
-            ?.joinToString("\\s*", postfix = "(?![a-z0-9])") { Regex.escape(it) } ?: ".+?"
+        val said = said(name)
         val korean = "열자|열어|띄워|실행\\s*(?:해|시켜)" + if (name == null) "" else "|켜"
         val others = "打开|启动|\\b(?:open|launch" + if (name == null) ")\\b" else "|start|go to|visit|switch to)\\b|切到|切换|进入|回到|进一下|开一下"
         val request = "$KO_LEAD($said)$KO_BEFORE_VERB(?:$korean)$KO_THAT_IS_ALL|$LEAD(?:$others)$NAMING($said)$THAT_IS_ALL"
         return Regex(request, RegexOption.IGNORE_CASE).matchEntire(text.trim())?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim()
     }
 
+    private val NOT_BEFORE_THE_END = Regex(
+        "删|清空|卸载|发送|发出|提交|付款|支付|关闭|退出|重启|关机|\\b(?:delete|remove|send|submit|pay|purchase|close|quit|exit|kill|shutdown)\\b|" +
+            "삭제|지우|지워|닫|종료|끄|꺼|보내|전송|제출|결제|구매|송금",
+        RegexOption.IGNORE_CASE,
+    )
+    private const val KO_OPENS = "(?:열고|열자|띄우고|실행\\s*(?:하고|시키고)|(?:열어|띄워|실행\\s*(?:해|시켜)__ON__)(?!\\s*(?:져|졌|진|둔|놓은|놨|도|봤)" +
+        "|\\s*(?:줘|달라)?(?:라?고)?\\s*(?:하면|했|그랬)))" // "카톡 열어줘 했는데 왜 ..." talks about it
+
+    /** What `text` asks to open first of all while the user is still speaking: "카톡 열고 엄마한테 ...", "open KakaoTalk and ...". `name` as in [matchOpen]. */
+    fun matchOpening(text: String, name: String? = null): String? {
+        if (NOT_BEFORE_THE_END.containsMatchIn(text)) return null
+        val korean = KO_OPENS.replace("__ON__", if (name == null) "" else "|켜")
+        val others = "打开|启动|\\b(?:open|launch)\\b"
+        // Without a verb behind it, a name may still go on: "open YouTube Mu-".
+        val request = "$KO_LEAD(${said(name)})$KO_BEFORE_VERB$korean|$LEAD(?:$others)$NAMING(${said(name)})(?:\\s*[,，]|\\s+(?:and|then)\\b|\\s*(?:然后|并|再))"
+        return Regex(request, RegexOption.IGNORE_CASE).find(text.trim())?.takeIf { it.range.first == 0 }?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim()
+    }
+
+    private fun said(name: String?) = name?.codePoints()?.toArray()?.map { String(Character.toChars(it)) }?.filter { it.isNotBlank() }
+        ?.joinToString("\\s*", postfix = "(?![a-z0-9])") { Regex.escape(it) } ?: ".+?"
+
     // `parseLine` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it.
     private const val REMOTE_KEY = "(?:up|down|left|right|center|ok|select|back|home|recent|enter|play_pause|volume_up|volume_down|mute)"
     private val NOTHING_ELSE = Regex(
         "(?:press|key|hotkey)\\s+(?:\\S+|$REMOTE_KEY(?:\\s+$REMOTE_KEY)+)" +
-            "|[a-z_]+(?:\\s+(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[-\\d.,()]+(?:ms)?|left|right|middle|skill|here|rest|[MS#]\\d+|\\w+=\\S+))*",
+            "|[a-z_]+(?:\\s+(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[-\\d.,()]+(?:ms)?|left|right|middle|skill|here|rest|off|[MS#]\\d+|\\w+=\\S+))*",
         RegexOption.IGNORE_CASE,
     )
 
@@ -181,7 +201,7 @@ object ActionParser {
             parseLine(line)?.takeIf { NOTHING_ELSE.matches(LEADING_BULLET_RE.replace(line.trim(), "").trim()) } ?: return emptyList()
         }
 
-    private val TEXT_VERBS = setOf("say", "speak", "type", "input", "open_app", "launch", "open_url", "browse", "done", "finish", "escalate")
+    private val TEXT_VERBS = setOf("say", "speak", "type", "input", "open_app", "launch", "open_url", "browse", "done", "finish", "escalate", "background", "watch")
     private val QUOTING_VERBS = setOf("remember", "caption", "label") // those may have something before or after the text
     private val QUOTE = Regex("(?<!\\\\)\"")
     private val TEXT_BEGINS = Regex("^(?:(?:skill|[MS]\\d+|[-\\d.,()]+|\\w+=\\S+)\\s+)*\"", RegexOption.IGNORE_CASE)
@@ -285,7 +305,7 @@ object ActionParser {
 
         return try {
             when (verbRaw) {
-                "noop", "standby" -> ActionCommand(verb = verbRaw, raw = line)
+                "noop", "standby", "play" -> ActionCommand(verb = verbRaw, raw = line)
                 "remember" -> { // `remember "text"`, `remember skill "text"`, or `remember M3 "text"` to replace M3
                     val rest = line.drop(tokens[0].length).trim()
                     val id = NOTE_ID.find(rest)?.value.orEmpty()
@@ -299,8 +319,12 @@ object ActionParser {
                     val what = pos.drop(1).joinToString(" ").trim()
                     if (names.isEmpty() || what.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, keys = names, text = what)
                 }
-                "escalate", "find_old" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
+                "escalate", "find_old", "background", "watch" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
+                "hold" -> { // a finger that stays down, mostly in games
+                    val ms = (pos.getOrNull(2)?.removeSuffix("ms")?.toFloatOrNull()?.roundToInt() ?: 650).coerceIn(60, 5000)
+                    ActionCommand(verb = "hold", raw = line, x = pos[0].trim(',').toFloat(), y = pos[1].trim(',').toFloat(), ms = ms)
+                }
                 "wait", "sleep" -> {
                     // `wait rest`: until the user has finished their sentence, which ends any wait
                     val ms = if (pos.firstOrNull().equals("rest", ignoreCase = true)) 4000 else (pos.firstOrNull()?.toFloatOrNull()?.roundToInt() ?: 350).coerceIn(0, 5000)

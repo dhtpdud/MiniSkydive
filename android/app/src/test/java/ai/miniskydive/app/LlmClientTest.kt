@@ -1,7 +1,19 @@
 package ai.miniskydive.app
 
+import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.CLAUDE_CODE
+import ai.miniskydive.app.brain.ClaudeCodeClosed
+import ai.miniskydive.app.brain.EFFORTS
 import ai.miniskydive.app.brain.LlmConfig
+import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.OpenAICompatibleClient
+import ai.miniskydive.app.brain.SavedNotes
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.ConnectException
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -9,6 +21,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -16,7 +29,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.IOException
 
 class LlmClientTest {
 
@@ -41,6 +53,125 @@ class LlmClientTest {
         .put(JSONObject().put("role", "user").put("content", JSONArray()
             .put(JSONObject().put("type", "text").put("text", "Look"))
             .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,QUJD")))))
+
+    /** A server for one realtime request after another: `reply` gives the events for each message that arrives. Returns its address. */
+    private fun realtimeServer(heads: MutableList<String>, reply: (JSONObject?) -> List<String>): String {
+        val server = ServerSocket(0, 5, InetAddress.getLoopbackAddress())
+        thread(isDaemon = true) {
+            while (true) server.accept().use { s ->
+                val input = DataInputStream(s.getInputStream())
+                val head = generateSequence { input.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+                heads += head.joinToString("\n")
+                val key = head.first { it.startsWith("Sec-WebSocket-Key:", true) }.substringAfter(": ")
+                val accept = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encodeUtf8().sha1().base64()
+                s.getOutputStream().write("HTTP/1.1 101 Go\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n".toByteArray())
+                fun tell(events: List<String>) = events.map { it.toByteArray() }.forEach {
+                    s.getOutputStream().write(byteArrayOf(0x81.toByte(), 126, (it.size shr 8).toByte(), it.size.toByte()) + it)
+                }
+                try {
+                    tell(reply(null))
+                    while (input.readByte() == 0x81.toByte()) {
+                        val short = input.readByte().toInt() and 127
+                        val size = if (short == 126) input.readUnsignedShort() else short
+                        val mask = ByteArray(4).also(input::readFully)
+                        val data = ByteArray(size).also(input::readFully)
+                        for (i in data.indices) data[i] = (data[i].toInt() xor mask[i % 4].toInt()).toByte()
+                        tell(reply(JSONObject(String(data))))
+                    }
+                } catch (_: IOException) { // the client has what it wanted
+                }
+            }
+        }
+        return "ws://127.0.0.1:${server.localPort}/v1/realtime"
+    }
+
+    @Test
+    fun aRealtimeModelIsAskedOverItsSocket() {
+        val heads = mutableListOf<String>()
+        val got = mutableListOf<JSONObject>()
+        var status = "completed"
+        val url = realtimeServer(heads) { message ->
+            message?.let(got::add)
+            when {
+                message == null -> listOf("""{"type": "session.created"}""")
+                message.getJSONObject(if (message.has("session")) "session" else "response").has("reasoning") ->
+                    listOf("""{"type": "error", "error": {"message": "Unsupported parameter: session.reasoning"}}""")
+                message.has("session") -> listOf("""{"type": "session.updated"}""")
+                else -> listOf("""{"type": "response.created"}""", """{"type": "response.output_text.delta", "delta": "click 5 5\n"}""",
+                    """{"type": "response.output_text.delta", "delta": "done"}""", """{"type": "response.done", "response": {"status": "$status", "status_details": "secret-key"}}""")
+            }
+        }
+        val llm = LlmConfig(url, "gpt-realtime-2.1", "secret-key", "openai_realtime", effort = "none", instructions = "Short.")
+        val client = OpenAICompatibleClient()
+        val heard = mutableListOf<String>()
+        val talk = JSONArray(messages.toString()).put(JSONObject().put("role", "assistant").put("content", "say \"hi\""))
+        assertEquals("click 5 5\ndone", client.streamAction(llm, talk) { heard += it })
+        assertEquals(listOf("click 5 5\n", "done"), heard)
+        assertTrue("GET /v1/realtime?model=gpt-realtime-2.1 " in heads[0] && "Bearer secret-key" in heads[0] && "OpenAI-Beta" !in heads[0])
+
+        val session = got[0].getJSONObject("session")
+        assertEquals("""["text"]""", session.getJSONArray("output_modalities").toString())
+        assertEquals("minimal", session.getJSONObject("reasoning").getString("effort"))
+        assertTrue(session.getString("instructions").run { startsWith("Be brief.") && endsWith("Short.") })
+        assertFalse("not every model reasons", got[1].getJSONObject("session").has("reasoning"))
+        val request = got[2].getJSONObject("response")
+        assertEquals("none", request.getString("conversation"))
+        val said = request.getJSONArray("input")
+        assertEquals("the system prompt went with the session", listOf("user", "assistant"), listOf(0, 1).map { said.getJSONObject(it).getString("role") })
+        val seen = said.getJSONObject(0).getJSONArray("content")
+        assertEquals("input_text", seen.getJSONObject(0).getString("type"))
+        assertEquals("data:image/jpeg;base64,QUJD", seen.getJSONObject(1).getString("image_url"))
+        assertEquals("output_text", said.getJSONObject(1).getJSONArray("content").getJSONObject(0).getString("type"))
+
+        got.clear()
+        status = "failed"
+        val failed = assertThrows(IOException::class.java) { client.reflect(llm, messages) }
+        assertTrue(failed.message!!, "failed" in failed.message!! && "secret-key" !in failed.message!!)
+        assertEquals("what the model refused is remembered", 2, got.size)
+    }
+
+    @Test
+    fun aRealtimeRequestCanBeCancelledAndSaysWhyItWasRefused() {
+        val silent = LlmConfig(realtimeServer(mutableListOf()) { emptyList() }, "m")
+        val client = OpenAICompatibleClient()
+        thread { Thread.sleep(300); client.cancelActiveCall() }
+        assertThrows(IOException::class.java) { client.streamAction(silent, messages) {} }
+
+        val server = ServerSocket(0, 5, InetAddress.getLoopbackAddress())
+        thread(isDaemon = true) {
+            server.accept().use { s ->
+                s.getInputStream().read(ByteArray(4096))
+                val body = """{"error": {"message": "Incorrect API key: k3y"}}"""
+                s.getOutputStream().write("HTTP/1.1 401 No\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray())
+            }
+        }
+        val refused = assertThrows(IOException::class.java) { client.streamAction(LlmConfig("ws://127.0.0.1:${server.localPort}", "m", "k3y"), messages) {} }
+        assertEquals("Incorrect API key: ***", refused.message)
+    }
+
+    @Test
+    fun claudeCodeIsAskedThroughTheBridgeInTermux() {
+        val llm = LlmConfig(CLAUDE_CODE, "sonnet", "key", webSearch = true)
+        val client = client { Triple(200, "text/event-stream", """data: {"type": "content_block_delta", "delta": {"text": "click 5 5\n"}}""") }
+        val heard = mutableListOf<String>()
+        client.streamAction(llm, messages) { heard += it }
+        assertEquals("actions start while it is still writing", listOf("click 5 5\n"), heard)
+        val (request, body) = requests.single()
+        assertEquals("http://127.0.0.1:47113/v1/messages", request.url.toString())
+        assertEquals("key", request.header("x-api-key"))
+        assertFalse(body.has("tools"))
+
+        // how the bridge says that Claude Code died in the middle: what is there of the reply must not count as one
+        val cut = client { Triple(200, "text/event-stream", """data: {"type": "error", "error": {"message": "stopped"}}""") }
+        assertThrows(IOException::class.java) { cut.streamAction(llm, messages) {} }
+
+        fun failing(why: String) = client { throw ConnectException("Failed to connect to /127.0.0.1:47113").apply { initCause(IOException(why)) } }
+        val closed = failing("connect failed: ECONNREFUSED (Connection refused)")
+        assertThrows(ClaudeCodeClosed::class.java) { closed.streamAction(llm, messages) {} }
+        assertThrows(ConnectException::class.java) { closed.streamAction(llm.copy(url = "http://10.0.0.2:8000/v1"), messages) {} }
+        val forbidden = assertThrows(IOException::class.java) { failing("connect failed: EPERM").streamAction(llm, messages) {} }
+        assertEquals("opening Termux would not help", "connect failed: EPERM", forbidden.message)
+    }
 
     @Test
     fun fieldsThatTheServerRefusesAreLeftOutAndRemembered() {
@@ -181,6 +312,42 @@ class LlmClientTest {
         assertEquals("image/jpeg" to "QUJD", image.getString("media_type") to image.getString("data"))
         assertEquals("web_search", body.getJSONArray("tools").getJSONObject(0).getString("name"))
         for (field in listOf("temperature", "reasoning_effort", "stream_options", "response_format")) assertFalse(field, body.has(field))
+    }
+
+    @Test
+    fun claudeTellsTheTitlesOfItsThoughtsUntilAModelRefusesThat() {
+        val events = listOf(
+            """{"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Finding the""" + " button\\nChecking it\"}}",
+            """{"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 5 6"}}""",
+        )
+        val client = client { body ->
+            if (body.getString("model") == "old" && body.has("thinking")) Triple(400, "application/json", """{"error": {"message": "thinking.display: unknown"}}""")
+            else Triple(200, "text/event-stream", events.joinToString("") { "data: $it\n\n" })
+        }
+        val thoughts = mutableListOf<String>()
+        val llm = LlmConfig("https://api.anthropic.com/v1", "claude-opus-5-6", "key", effort = "high")
+        assertEquals("click 5 6", client.streamAction(llm, messages, { thoughts += it }) {})
+        assertEquals(listOf("Finding the button", "Checking it"), thoughts)
+        assertEquals("titles", requests[0].second.getJSONObject("thinking").getString("display"))
+        assertEquals("thinking-display-titles-2026-12-01", requests[0].first.header("anthropic-beta"))
+        client.streamAction(llm, messages) {}
+        assertFalse("nobody wants to see them", requests[1].second.has("thinking"))
+        client.streamAction(llm.copy(model = "old"), messages, {}) {}
+        assertEquals(listOf(true, false), requests.drop(2).map { it.second.has("thinking") })
+        assertEquals("it keeps its effort", "high", requests.last().second.getJSONObject("output_config").getString("effort"))
+    }
+
+    @Test
+    fun theLeastEffortAsksClaudeInWordsToHardlyThink() {
+        val s = AgentSettings(listOf("claude-sonnet-5-6", "claude-opus-5-6").map { LlmProfile(it, it, "https://api.anthropic.com/v1", it, effort = "none") })
+        val (sonnet, opus) = s.profiles.map { s.config(it) }
+        assertEquals(EFFORTS, sonnet.efforts)
+        assertEquals("it cannot be turned off", "low", opus.efforts.first())
+        val talk = JSONArray().put(JSONObject().put("role", "system").put("content", "RULES" + SavedNotes.HEADER + "- M1")).put(messages.get(0))
+        fun system(llm: LlmConfig) = OpenAICompatibleClient.actionPayload(llm, talk).getJSONArray("messages").getJSONObject(0).getString("content")
+        assertTrue(system(sonnet), Regex("RULES\\s+## Thinking\\s+Hardly think.*\\s+## Saved notes[\\s\\S]*- M1").matches(system(sonnet)))
+        assertFalse("Hardly think" in system(opus))
+        assertFalse("only the profile itself can ask for it", "Hardly think" in system(s.config(s.profiles[0].copy(effort = "low")).copy(effort = "none")))
     }
 
     @Test

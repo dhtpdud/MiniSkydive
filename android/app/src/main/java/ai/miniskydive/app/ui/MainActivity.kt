@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -19,6 +20,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -29,6 +31,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 
@@ -44,13 +47,22 @@ class MainActivity : AppCompatActivity() {
     private var headerStopBtn: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        Look.use(this, AppPreferences.option(this, "theme"))
+        if (Look.isLight) setTheme(androidx.appcompat.R.style.Theme_AppCompat_Light_NoActionBar) // for the dialogs and switches
         super.onCreate(savedInstanceState)
-        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService) { launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE) }
-        window.statusBarColor = Color.parseColor("#0B0F19")
+        if (Look.isGlass) window.run {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+        }
+        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = Look.isLight
+        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService, ::launchCompanion, { launchCompanion(FloatingCompanionService.ACTION_AGAIN, it) }) {
+            launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE)
+        }
+        window.statusBarColor = Look.color("#0B0F19")
         setContentView(buildRootLayout())
     }
 
-    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.scaledForTelevision())
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(newBase.scaledForTelevision().inChosenLanguage())
 
     override fun onDestroy() {
         scope.cancel()
@@ -60,12 +72,19 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
-        form.refreshVoice() // it may have been enrolled meanwhile
+        form.resume() // it may have been enrolled meanwhile
+        isOpen = true
+    }
+
+    override fun onPause() {
+        isOpen = false
+        super.onPause()
     }
 
     private fun buildRootLayout(): View {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F19"))
+            id = android.R.id.list // so that it stays where it was when another language or look builds the screen anew
+            setBackgroundColor(Look.color("#0B0F19"))
             isFillViewport = true
         }
         val root = LinearLayout(this).apply {
@@ -88,13 +107,13 @@ class MainActivity : AppCompatActivity() {
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
             text = "MiniSkydive"
-            setTextColor(Color.WHITE)
+            setTextColor(Look.color("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             paint.isFakeBoldText = true
         })
         titleCol.addView(TextView(this).apply {
             text = "You Speak, I Act"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Look.color("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         })
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -187,7 +206,7 @@ class MainActivity : AppCompatActivity() {
         if (FloatingCompanionService.isRunningService) startService(Intent(this, FloatingCompanionService::class.java))
     }
 
-    private fun launchCompanion(action: String? = null) {
+    private fun launchCompanion(action: String? = null, request: String? = null) {
         if (!isTelevision() && !Settings.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_need_overlay), Toast.LENGTH_LONG).show()
             openSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
@@ -199,10 +218,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val svcIntent = Intent(this, FloatingCompanionService::class.java).setAction(action)
+        val svcIntent = Intent(this, FloatingCompanionService::class.java).setAction(action).putExtra(FloatingCompanionService.EXTRA_REQUEST, request)
         ContextCompat.startForegroundService(this, svcIntent)
         headerStopBtn?.visibility = View.VISIBLE
         if (action == null) Toast.makeText(this, getString(R.string.toast_started), Toast.LENGTH_LONG).show()
+        if (action == FloatingCompanionService.ACTION_AGAIN) moveTaskToBack(true) // it is hardly about these settings
         if (action == FloatingCompanionService.ACTION_OPEN_INPUT) {
             Toast.makeText(this, getString(R.string.toast_started_tv), Toast.LENGTH_LONG).show()
             moveTaskToBack(true) // the first request is hardly about these settings
@@ -243,7 +263,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setBadgeState(tv: TextView, granted: Boolean) {
         tv.text = if (granted) getString(R.string.status_on) else getString(R.string.status_off)
-        tv.setTextColor(Color.parseColor(if (granted) "#10B981" else "#F59E0B"))
+        tv.setTextColor(Look.color(if (granted) "#10B981" else "#F59E0B"))
         tv.background = cardDrawable(if (granted) "#1A10B981" else "#1AF59E0B", if (granted) "#10B981" else "#F59E0B", 12f)
     }
 
@@ -254,7 +274,7 @@ class MainActivity : AppCompatActivity() {
             background = cardDrawable("#131B2E", "#26324D", 16f)
             val title = TextView(context).apply {
                 text = header
-                setTextColor(Color.parseColor("#38BDF8"))
+                setTextColor(Look.color("#38BDF8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 paint.isFakeBoldText = true
                 setPadding(0, 0, 0, dp(10))
@@ -287,13 +307,13 @@ class MainActivity : AppCompatActivity() {
         val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         left.addView(TextView(this).apply {
             text = title
-            setTextColor(Color.WHITE)
+            setTextColor(Look.color("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             paint.isFakeBoldText = true
         })
         left.addView(TextView(this).apply {
             text = desc
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Look.color("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         })
         row.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -327,7 +347,7 @@ class MainActivity : AppCompatActivity() {
     internal fun fieldLabel(label: String): TextView =
         TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Look.color("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, 0, 0, dp(4))
         }
@@ -335,8 +355,8 @@ class MainActivity : AppCompatActivity() {
     internal fun inputBox(hintText: String, secret: Boolean = false): EditText =
         EditText(this).apply {
             hint = hintText
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.WHITE)
+            setHintTextColor(Look.color("#64748B"))
+            setTextColor(Look.color("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setSingleLine(true)
             setPadding(dp(12), dp(9), dp(12), dp(9))
@@ -357,7 +377,7 @@ class MainActivity : AppCompatActivity() {
     internal fun actionChip(textStr: String, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = textStr
-            setTextColor(Color.parseColor("#FCD34D"))
+            setTextColor(Look.color("#FCD34D"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(10), dp(7), dp(10), dp(7))
             background = cardDrawable("#1F2937", "#F59E0B", 10f)
@@ -390,10 +410,16 @@ class MainActivity : AppCompatActivity() {
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusDp * resources.displayMetrics.density
-            setColor(Color.parseColor(fillHex))
-            setStroke((1.1f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
+            setColor(Look.color(fillHex))
+            setStroke((1.1f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Look.color(strokeHex))
         }
 
     internal fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    companion object {
+        /** On the screen now, so the user may be changing something. */
+        var isOpen = false
+            private set
+    }
 }
