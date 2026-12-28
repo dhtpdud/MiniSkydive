@@ -1792,7 +1792,10 @@ class SkyDiveRuntime:
                             ordered = True
                             res = ActionResult(command=cmd, ok=True)
                         elif cmd.verb == "hand_over":
-                            handed_over = may_order and not any_gui_executed_in_task and self.may_hand_over()
+                            # Not once something is done or handed out for it, or it would be done twice, nor back to who gave it
+                            begun = ordered or any_gui_executed_in_task or any(
+                                r.command.verb not in _NON_GUI_VERBS | {"wait"} for r in step_results)
+                            handed_over = may_order and not begun and source != "task manager" and self.may_hand_over()
                             res = ActionResult(command=cmd, ok=handed_over, error=None if handed_over else (
                                 "nobody can take this over now: do all of it yourself, one thing after the other"))
                         elif cmd.verb in ("open_app", "open_url") and self.just_opened(cmd, asked_at):

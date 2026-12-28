@@ -1630,14 +1630,16 @@ def test_the_user_hears_how_a_task_ended_also_from_a_lead_that_forgets_to_say_it
     asyncio.run(run())
 
 
-def _hands_over(world, *requests, first=()):
-    """The default agent finds several tasks in these requests. `first`: what it does before it says so."""
+async def _never(*_):
+    return ""
+
+
+def _hands_over(world, *requests):
+    """The default agent finds several tasks in these requests."""
     act = world.act
 
     async def splitting(llm, text, messages):
         if llm.name.startswith("s_") and any(r in text for r in requests):
-            for line in first if llm.turn == 1 else ():
-                yield line
             yield "hand_over"
             yield 'say "제가 할게요"'  # it has nothing to say any more
         else:
@@ -1705,14 +1707,18 @@ def test_the_rest_of_a_request_that_was_handed_over_goes_to_the_manager(tmp_path
     asyncio.run(run())
 
 
-def test_a_request_is_handed_over_only_before_anything_is_done_for_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("begun", [
+    [["click 100 100"], ["hand_over"]], [["click 100 100", "hand_over"]], [['background "그리스 조사"', "hand_over"]]])
+def test_a_request_is_handed_over_only_before_anything_is_done_for_it(tmp_path, monkeypatch, begun):
     async def run():
         world = _World(tmp_path, monkeypatch)
-        steps = iter([["click 100 100"], ["hand_over", 'say "하나씩 할게요"'], ['done "ok"']])
-        planned = []
+        monkeypatch.setattr(world.runtime, "_breaks_off", _never)  # else it may not even get to it
+        steps = iter([*begun[:-1], [*begun[-1], 'say "하나씩 할게요"']])
+        planned, orders, order = [], [], world.runtime.agents.order
+        monkeypatch.setattr(world.runtime.agents, "order", lambda *job: orders.append(job) or order(*job))
 
         async def act(llm, text, messages):
-            for line in next(steps):
+            for line in next(steps, ['done "ok"']) if llm.name.startswith("s_") else ('say "산토리니"', 'done "ok"'):
                 yield line
 
         async def reflect(messages):
@@ -1723,9 +1729,26 @@ def test_a_request_is_handed_over_only_before_anything_is_done_for_it(tmp_path, 
         world.runtime.llm.reflect_low_thinking = reflect
         world.act = act
         await world.say("글 쓰면서 오목 둬줘")
-        await world.until(lambda: "하나씩 할게요" in world.said() and "active" not in world.cards().values())
-        assert not world.managers and world.cards() == {"글 쓰면서 오목 둬줘": "done"}
-        assert "do all of it yourself" in planned[0]  # and goes on with it
+        await world.until(lambda: "하나씩 할게요" in world.said() and planned)
+        assert "do all of it yourself" in planned[0] and not world.managers  # and goes on with it
+        assert list(world.cards()) == ["글 쓰면서 오목 둬줘"] and world.crew._tasks[0].lead is world.crew.default
+        assert len(orders) == ("background" in str(begun))
+        await world.close()
+
+    asyncio.run(run())
+
+
+def test_what_the_manager_tells_the_default_agent_does_not_come_back(tmp_path, monkeypatch):
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await _playing(world)
+        _hands_over(world, "식당이랑 날씨도")
+        world.answers = {"식당이랑 날씨도": [[{"op": "tell", "task": "1", "text": "식당이랑 날씨도"}]]}
+        await world.say("식당이랑 날씨도")
+        await world.until(lambda: any(text.endswith("제가 할게요") for text in world.said()))  # it was refused, so what follows it is carried out
+        await world.until(lambda: not world.crew.deciding)
+        assert len(_manager_hears(world, "식당이랑 날씨도")) == 1
+        assert next(t for t in world.crew._tasks if t.request.startswith(TRAVEL)).lead is world.crew.default
         await world.close()
 
     asyncio.run(run())
