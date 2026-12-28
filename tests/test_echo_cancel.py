@@ -134,62 +134,77 @@ def test_what_was_played_is_found_by_its_time():
     assert played_at(T0 + FRAME_TIME) == [0] * n  # it starts later
     assert played_at(T0 + FRAME_TIME * 2) == [0] * (n // 2) + samples[: n // 2].tolist()  # in the middle of this frame
     assert played_at(T0 + FRAME_TIME * 3) == samples[n // 2: n // 2 + n].tolist()
-    late = 3 * echo_cancel._SAMPLE  # the clocks drifted: one sample is left out, not three
+    late = (echo_cancel._APART + 3) * echo_cancel._SAMPLE  # the clocks drifted: one sample is left out, not all of them
     assert played_at(T0 + FRAME_TIME * 4 + late) == samples[n // 2 + n + 1: n // 2 + 2 * n + 1].tolist()
     assert played_at(T0 + FRAME_TIME * 9) == [0] * n  # what is too old is not taken for what plays now
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own DSP")
-def test_the_sound_of_an_output_is_removed(monkeypatch):
-    rng, seconds = np.random.default_rng(1), 16
-    n = echo_cancel.RATE * seconds
-    loudness = np.repeat(rng.uniform(0.02, 0.3, n // 1600), 1600)  # changes like speech does
-    played = np.convolve(rng.normal(size=n), np.hanning(9) / 4, "same") * loudness * 0.5
-    room = np.r_[np.zeros(640), rng.normal(size=2000) * np.exp(-np.arange(2000) / 400) * 0.1]
-    echo = np.convolve(played, room)[:n]
+RATE = echo_cancel.RATE
 
-    def packets(sound):
-        pcm = (np.clip(sound, -1, 1) * 32767).astype(np.int16).tobytes()
-        return [(T0 + i // FRAME * FRAME_TIME, pcm[i: i + FRAME]) for i in range(0, len(pcm), FRAME)]
 
+def _like_speech(seed, seconds, loudness):
+    """Noise that changes every 0.1 s, as loud as `loudness` on average."""
+    rng = np.random.default_rng(seed)
+    sound = np.convolve(rng.normal(size=RATE * seconds), np.hanning(9) / 4, "same") * np.repeat(rng.uniform(0.02, 1, seconds * 10), RATE // 10)
+    return sound * loudness / np.std(sound)
+
+
+def _in_the_room(played, delay_ms):
+    rng = np.random.default_rng(1)
+    room = np.r_[np.zeros(delay_ms * RATE // 1000), 1, rng.normal(size=2000) * np.exp(-np.arange(2000) / 300) * 0.05]
+    return np.convolve(played, room)[: len(played)] * 0.05
+
+
+def _packets(sound):
+    pcm = (np.clip(sound, -1, 1) * 32767).astype(np.int16).tobytes()
+    return [(T0 + i // FRAME * FRAME_TIME, pcm[i: i + FRAME]) for i in range(0, len(pcm), FRAME)]
+
+
+def _cleaned(monkeypatch, played, heard):
     monkeypatch.setattr(echo_cancel, "_device", lambda *_a: None)
-    monkeypatch.setattr(echo_cancel, "_Capture", lambda *_a, **_kw: Capture(packets(played)))
-    ct.windll.ole32.CoInitializeEx(None, 0)
-    try:
-        try:
-            output = echo_cancel._Output(None, "")
-        except OSError as exc:
-            pytest.skip(f"this Windows has no Voice Capture DSP: {exc}")
-        heard = packets(echo)
-        cleaned = np.frombuffer(b"".join(sound for _t, sound in output.remove(heard, heard[-1][0])), np.int16) / 32768
-        output.close()
-    finally:
-        ct.windll.ole32.CoUninitialize()
-    assert n - 800 < len(cleaned) <= n
-    last = slice(n - 4 * echo_cancel.RATE, n - 1600)
-    assert np.std(cleaned[last]) < np.std(echo[last]) / 2.5  # 8 dB; out of step it is none
-    assert not echo_cancel._Buffer._alive
+    monkeypatch.setattr(echo_cancel, "_Capture", lambda *_a, **_kw: Capture(_packets(played)))
+    output, heard = echo_cancel._Output(None, ""), _packets(heard)
+    cleaned = output.remove(heard, heard[-1][0])
+    output.close()
+    assert [begin for begin, _sound in cleaned] == [begin for begin, _sound in heard]
+    return np.frombuffer(b"".join(sound for _begin, sound in cleaned), np.int16) / 32768
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="COM calling convention")
-def test_buffer_hands_over_what_was_written_once_and_lives_until_its_last_reference_is_gone():
-    buffer = echo_cancel._Buffer(size=100)
-    data, length = echo_cancel.P(), echo_cancel.U()
-    echo_cancel._invoke(buffer.pointer, 4, ct.pointer(length))
-    assert length.value == 100
-    echo_cancel._invoke(buffer.pointer, 5, ct.pointer(data), ct.pointer(length))
-    ct.memmove(data, b"abcd", 4)
-    echo_cancel._invoke(buffer.pointer, 3, echo_cancel.U(4))
-    assert buffer.take() == b"abcd"
-    assert buffer.take() == b""
+def test_what_an_output_plays_is_silenced_also_when_its_delay_jumps(monkeypatch):
+    played = _like_speech(1, 12, 0.2)
+    echo = np.r_[_in_the_room(played, 300)[: 6 * RATE], _in_the_room(played, 230)[6 * RATE:]]  # as measured with a mixer
+    echo += np.random.default_rng(2).normal(size=len(echo)) * 1e-4
+    cleaned = _cleaned(monkeypatch, played, echo)
+    assert not cleaned[: RATE // 2].any()  # the delay is not known yet
+    assert not cleaned[2 * RATE: 6 * RATE].any() and not cleaned[8 * RATE:].any()
 
-    out = echo_cancel.P()
-    echo_cancel._invoke(buffer.pointer, 0, ct.pointer(echo_cancel._guid(str(echo_cancel._IMEDIABUFFER))), ct.pointer(out))
-    assert out.value == buffer.pointer.value
-    with pytest.raises(OSError):
-        echo_cancel._invoke(buffer.pointer, 0, ct.pointer(echo_cancel._guid(echo_cancel._AUDIO)), ct.pointer(out))
-    assert out.value is None
-    echo_cancel._release(buffer.pointer)
-    assert buffer.pointer.value in echo_cancel._Buffer._alive
-    echo_cancel._release(buffer.pointer)
-    assert buffer.pointer.value not in echo_cancel._Buffer._alive
+
+def test_a_video_that_goes_on_with_another_delay_is_silenced_from_the_start(monkeypatch):
+    played = _like_speech(1, 14, 0.2)
+    played[5 * RATE: 9 * RATE] = 0
+    echo = np.r_[_in_the_room(played, 300)[: 7 * RATE], _in_the_room(played, 230)[7 * RATE:]]
+    speech = np.zeros(len(played))
+    speech[int(9.3 * RATE): int(9.7 * RATE)] = _like_speech(3, 1, 0.1)[: int(0.4 * RATE)]
+    noise = np.random.default_rng(2).normal(size=len(echo)) * 1e-4
+    after = _cleaned(monkeypatch, played, echo + noise)[9 * RATE:]
+    assert np.std(after[RATE // 4:]) < np.std(echo[9 * RATE:]) / 30
+    # Whoever speaks up clearly in that first second is heard
+    said = _cleaned(monkeypatch, played, echo + noise + speech)[int(9.32 * RATE): int(9.68 * RATE)]
+    assert np.std(said) > 0.05
+
+
+def test_who_speaks_over_the_sound_of_an_output_is_heard(monkeypatch):
+    played, speech = _like_speech(1, 10, 0.2), _like_speech(3, 10, 0.01)  # as loud as the echo
+    speech[: 5 * RATE] = 0
+    cleaned = _cleaned(monkeypatch, played, _in_the_room(played, 250) + speech)
+    said = slice(int(5.2 * RATE), 10 * RATE)
+    assert np.corrcoef(cleaned[said], speech[said])[0, 1] > 0.9
+    assert np.std(cleaned[2 * RATE: 5 * RATE]) < 1e-3
+
+
+def test_the_microphone_stays_as_it_is_without_an_echo(monkeypatch):
+    speech = _like_speech(3, 4, 0.01)
+    as_it_is = np.frombuffer(b"".join(sound for _begin, sound in _packets(speech)), np.int16) / 32768
+    assert np.array_equal(_cleaned(monkeypatch, np.zeros(4 * RATE), speech), as_it_is)  # nothing plays
+    with_headphones = _cleaned(monkeypatch, _like_speech(1, 4, 0.2), speech)
+    assert np.array_equal(with_headphones[RATE:], as_it_is[RATE:])
