@@ -310,6 +310,7 @@ class SkydiveMobileBrain(
         var plan = ""
         var previous = ""
         var lastAction: ActionCommand? = null
+        var standby = false // it asked for it
         val signatures = mutableListOf<String>()
         val screens = mutableListOf<ScreenSnapshot?>() // on which each of them was chosen, null = doing it again gets nowhere anyway
         val sinceCheck = mutableListOf<Pair<ActionCommand, Boolean>>() // command, worked
@@ -357,6 +358,7 @@ class SkydiveMobileBrain(
             val spoken = mutableSetOf<String>()
             val (commands, reply) = ask(actor, memory.buildOpenAIMessages(instructions), screen, spoken)
             memory.appendAssistant(reply)
+            standby = standby || commands.any { it.verb == "standby" }
             ROUTE_USED.find(reply)?.let { m -> shownRoutes.firstOrNull { it.id == m.groupValues[1].toIntOrNull() } }?.let { routeInUse = it }
 
             // What the model says in plain prose instead of commands is its answer.
@@ -497,7 +499,8 @@ class SkydiveMobileBrain(
         }
 
         overheard = null
-        if (lastAction == null && !gate.isAwake) gate.standby() // it only went to rest, whatever words its `done` has
+        // It did nothing else, so the user wanted it to rest, whatever words its `done` has. Unless it is about sound and the user has switched that off.
+        if (standby && lastAction == null && (settings.autoStandby || !bridge.soundPlays)) gate.standby()
         settleRoutes(settings, request, outcome, plannerChecks, worked, instructions)
         if (settings.keepRequests) updateRequests(planner, standing, instructions)
     }

@@ -72,7 +72,7 @@ data class AgentSettings(
     val wakeEnabled: Boolean = true,
     val wakeWords: List<String> = DEFAULT_WAKE_WORDS,
     val idleTimeoutS: Double = 30.0,
-    val autoStandby: Boolean = true,
+    val autoStandby: Boolean = false,
     val keepRequests: Boolean = false,
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,

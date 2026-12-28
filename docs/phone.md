@@ -43,7 +43,7 @@ This also works for a TV: turn on USB or network debugging in its developer opti
 Of the standalone app:
 
 - **AI Profiles**: Save several AIs and use one to act and another to plan. **Deep mode** lets the planning model decide every move, for games and other hard tasks. API keys are encrypted with the Android Keystore, and a key is only ever sent to the server it was saved for.
-- **Hands-Free Without Mishaps**: Wake word, automatic standby before sound plays, and a running task that carries on while people talk nearby.
+- **Hands-Free Without Mishaps**: Wake word, optional standby before sound plays, and a running task that carries on while people talk nearby.
 - **Keeps the Screen On While It Works**: If you turn it off anyway, the AI finishes its answer and goes on once the phone is unlocked again within 10 minutes. It cannot touch apps while the screen is off or locked. Where Android hides floating windows, such as permission dialogs, the usual display timeout may still apply.
 - **Learns What Worked**: Keeps the steps of finished tasks as short notes on the phone, without typed text, and uses them for similar requests.
 - **Your Own Names for Apps and Sites**: Tell it once what you call an app ("this is KakaoTalk, open it when I say Katalk"). From then on "open Katalk" opens it at once, without asking the AI, and so does "open" with the exact name of any installed app. If the wrong one opens, just say so and the AI corrects it. The names are encrypted on the phone and sent to your AI with each request.

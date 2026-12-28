@@ -404,7 +404,7 @@ class TaskLoopTest {
 
     @Test
     fun playingSoundPutsItOnStandby() = runTest {
-        settings = settings.copy(wakeEnabled = true)
+        settings = settings.copy(wakeEnabled = true, autoStandby = true)
         acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"틀었습니다\"" }
         val brain = brain()
         assertEquals(BrainState.STANDBY, states.last())
@@ -419,6 +419,10 @@ class TaskLoopTest {
         brain.onSpeech("헤이 스카이, 노래 틀어 줘", 50.0, 51.0)
         advanceUntilIdle()
         assertEquals(BrainState.LISTENING, states.last())
+        acts = { "standby\nsay \"재즈입니다\"" }
+        brain.onSpeech("헤이 스카이, 이거 무슨 노래야", 90.0, 91.0)
+        advanceUntilIdle()
+        assertEquals("because of the song, not for rest", BrainState.LISTENING, states.last())
     }
 
     /** Checks that it still listens for the set time from now on, and no longer. */
@@ -448,7 +452,7 @@ class TaskLoopTest {
 
     @Test
     fun itGoesOnListeningWhenTheExpectedSoundDoesNotCome() = runTest {
-        settings = settings.copy(wakeEnabled = true)
+        settings = settings.copy(wakeEnabled = true, autoStandby = true)
         acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"열었습니다\"" }
         val brain = brain()
         brain.onSpeech("헤이 스카이, 게임 눌러 줘", 0.0, 1.0)
@@ -472,11 +476,12 @@ class TaskLoopTest {
     fun itRestsWhenToldTo() = runTest {
         settings = settings.copy(wakeEnabled = true)
         val brain = brain()
-        for (end in listOf("resting", "쉬고 있을게요")) {
+        for (auto in listOf(true, false)) for (end in listOf("resting", "쉬고 있을게요")) {
+            settings = settings.copy(autoStandby = auto)
             acts = { "standby\ndone \"$end\"" }
             brain.onSpeech("헤이 스카이, 이제 쉬어", 0.0, 1.0)
             advanceUntilIdle()
-            assertEquals(end, BrainState.STANDBY, states.last())
+            assertEquals("$end, switch: $auto", BrainState.STANDBY, states.last())
         }
         actionCalls.clear()
         acts = { n -> if (n == 1) "click 5 5" else "standby\ndone \"완료\"" }
