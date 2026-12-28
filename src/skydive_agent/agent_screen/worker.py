@@ -196,8 +196,8 @@ class Desk:
                 self._k.GlobalUnlock(data)
                 self._u.SetClipboardData(13, data)
 
-    def picture(self, *, max_edge: int, jpeg_quality: int, edit: Any) -> ScreenFrame:
-        return win.capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, edit=edit)
+    def picture(self, *, max_edge: int, jpeg_quality: int, edit: Any, hide_secrets: bool) -> ScreenFrame:
+        return win.capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, edit=edit, hide_secrets=hide_secrets)
 
     def bounds(self) -> tuple[int, int, int, int]:
         return win.get_windows_primary_bounds()
@@ -388,10 +388,11 @@ class Room:
                 return "it opens only once and another agent is using it; do it with something else, or report that it is taken"
         return None
 
-    async def look(self, agent: str, max_edge: int, jpeg_quality: int) -> ScreenFrame:
+    async def look(self, agent: str, max_edge: int, jpeg_quality: int, hide_secrets: bool = True) -> ScreenFrame:
         async with self.turn(agent):
             frame = await asyncio.to_thread(
-                self.desk.picture, max_edge=max_edge, jpeg_quality=jpeg_quality, edit=functools.partial(self._cover, agent))
+                self.desk.picture, max_edge=max_edge, jpeg_quality=jpeg_quality, edit=functools.partial(self._cover, agent),
+                hide_secrets=hide_secrets)
             await asyncio.to_thread(self._step_back, agent, "look")
             return frame
 
@@ -428,7 +429,7 @@ async def answer(room: Room, msg: dict[str, Any]) -> dict[str, Any]:
             error = await room.act(msg["agent"], ActionCommand(msg["verb"], msg["args"], msg["raw"]), frame)
             return {"id": msg["id"], "ok": error is None, "error": error}
         if msg["op"] == "look":
-            shot = await room.look(msg["agent"], msg["max_edge"], msg["jpeg_quality"])
+            shot = await room.look(msg["agent"], msg["max_edge"], msg["jpeg_quality"], msg["hide_secrets"])
             return {"id": msg["id"], "ok": True, "jpeg": base64.b64encode(shot.jpeg_bytes).decode("ascii"),
                     "width": shot.width, "height": shot.height}
         if msg["op"] == "bash":

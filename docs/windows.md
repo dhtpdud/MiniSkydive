@@ -106,6 +106,15 @@ If an agent needs a mouse and keyboard, this screen opens for it, so that yours 
 - Closing the screen closes every program inside, and what was not saved is lost. It also closes when MiniSkydive ends.
 - If the right password is refused, this PC may only remember an older one. Run `runas /user:"MicrosoftAccount\YOUR E-MAIL" winver` once in a terminal, then try again.
 
+## Passwords and card numbers in screenshots
+
+Before a screenshot goes to an AI or to the history, MiniSkydive paints black boxes over password fields and over fields that hold a card number, or whose name says card number, CVC, PIN, password or verification code (English, Korean, Chinese). This goes for every window in sight, and on the AI's own screen too. The AI knows what the boxes are and can still click and type there. The setting `hide_secrets` turns it off.
+
+- Only fields that programs tell Windows about can be found. Pictures, PDFs, numbers in the plain text of a page or a document, remote desktops, and a card number spread over several fields without names stay visible. So does a number that is still being typed into a field whose name says nothing.
+- If a program does not answer in time (0.3 seconds for all windows together), or runs as administrator while MiniSkydive does not, its fields stay visible in that screenshot.
+- Chrome and Edge tell up to half a second late where a field is after scrolling. Until that is certain, a black column covers the whole height of the page there, and the screenshot takes up to 0.8 seconds longer. This only happens on pages with such fields.
+- It does not cover the hidden browser of the sub-agents, where you are not signed in. What the AI itself types is still in the history, which is encrypted.
+
 ## The app from the command line
 
 While MiniSkydive runs, `skydive-agent app` controls it from a terminal or a script, in the folder MiniSkydive is installed in:

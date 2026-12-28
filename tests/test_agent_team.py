@@ -16,6 +16,7 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 from skydive_agent.actions.parser import LineActionParser, parse_agents_directive
+from skydive_agent.agent import team
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import _DEEP_OUTPUT, SkyDiveRuntime
 from skydive_agent.agent.team import AgentTeam, _Helper
@@ -90,7 +91,8 @@ class _Desk:
     def bounds(self):
         return FULL
 
-    def picture(self, *, max_edge, jpeg_quality, edit):
+    def picture(self, *, max_edge, jpeg_quality, edit, hide_secrets):
+        self.log.append(f"secrets {'hidden' if hide_secrets else 'shown'}")
         out = io.BytesIO()
         edit(Image.new("RGB", SIZE, "white")).save(out, "JPEG")
         return ScreenFrame(out.getvalue(), *SIZE)
@@ -190,6 +192,19 @@ def test_an_agent_pastes_only_what_it_copied_itself():
         await room.act("b", _cmd("hotkey", keys=["ctrl", "c"]), FRAME)
         await room.act("a", _cmd("hotkey", keys=["ctrl", "v"]), FRAME)
         assert hands.done[-1][2] == mine != None  # noqa: E711
+
+    asyncio.run(run())
+
+
+def test_the_setting_for_secrets_reaches_the_other_screen():
+    async def run():
+        screen = _Screen()
+        for hide in (True, False):
+            owner = SimpleNamespace(cfg=SimpleNamespace(agent=SimpleNamespace(hide_secrets=hide)))
+            hands = team._Hands(team.AgentTeam(screen, None, owner, None), "a", "pixel", None)
+            hands._place = "screen"
+            await hands.look(400, 60)
+        assert [line for line in screen.desk.log if "secrets" in line] == ["secrets hidden", "secrets shown"]
 
     asyncio.run(run())
 

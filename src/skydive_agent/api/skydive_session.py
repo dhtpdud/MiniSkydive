@@ -961,6 +961,7 @@ class SkydiveAppSession:
             adb_serial=cfg_a.adb_serial,
             adb_path=cfg_a.adb_path,
             bounds=bounds,
+            hide_secrets=cfg_a.hide_secrets,
         )
 
     def _provide_latest_frame(self, seq: int, bounds: tuple[int, int, int, int] | None = None) -> ScreenFrame:
@@ -1035,7 +1036,9 @@ class SkydiveAppSession:
         self._fresh_frame_futures[req_id] = fut
         try:
             await self.emit("media.frame.request", request_id=req_id)
-            fresh = await asyncio.wait_for(fut, timeout=0.9)
+            # Where a page with secrets was scrolled, only a wait of half a second tells where they are now (`secret_cover.py`)
+            hides = self.runtime.cfg.agent.hide_secrets and self._resolved_target() == "windows"
+            fresh = await asyncio.wait_for(fut, timeout=1.8 if hides else 0.9)
             await self.emit(
                 "frame.confirmed",
                 request_id=req_id,

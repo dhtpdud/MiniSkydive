@@ -37,7 +37,9 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'Windows tips: use `open_app "App Name"` directly instead of pressing the Windows key / Start search; '
             "use `ctrl+...` shortcuts (not `cmd+...`); "
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
-            "Keep `wait` short (300–1500 ms)."
+            "Keep `wait` short (300–1500 ms). "
+            "Black boxes in the screenshots hide passwords and card numbers on purpose. They are not on the real screen: click and type "
+            "there as usual. A hidden field looks the same empty and filled, so rely on your `type` and do not repeat it."
         ),
         "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
         "canvas_app_example": '(e.g. `open_app "Paint"`)',

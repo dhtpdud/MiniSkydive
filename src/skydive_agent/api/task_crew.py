@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
 
 _KEPT_LEADS = 5  # that are done, in case the user comes back to their task
-_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality", "hide_secrets")
 _ADDED = "\nThe user has added this since:\n"
 _MEANWHILE = (
     "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
