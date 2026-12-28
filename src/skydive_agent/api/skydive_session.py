@@ -987,18 +987,24 @@ class SkydiveAppSession:
         return not (
             self._active_task_id or not self.runtime.is_idle or self.hears_user or self._pending or self._enroll is not None
             or self.crew.takes_requests or self.crew.working or helpers is not None and helpers.busy
-            or requests is not None and not requests.done())
+            or requests is not None and not requests.done()
+            or self._realtime is not None and self._realtime.hears_user)
 
     async def run_scheduled(self, what: str) -> None:
         text = f"{SCHEDULED_RUN}: {what}" if self._realtime_active() else what  # else the runtime says so
         await self._start_task(text, source="schedule", title=f"⏰ {what}")
 
     async def tell_undone(self, runs: list[str]) -> None:
-        text = " / ".join(runs)
+        text = "\n".join(runs)
         await self.emit("error", code="schedule_undone", message=f"Scheduled, but not done: {text}", what=text)
         # For "then do it now"
         self.runtime.memory.append_user(f"[SCHEDULED, BUT NOT DONE, and the user has just been told] {text}", frame=None, tag="schedule_undone")
         self.runtime.memory.append_assistant("Understood.", tag="schedule_undone_ack")
+
+    def _left_undone(self) -> None:
+        """The scheduled run at work, if there is one, does not do what it is for."""
+        if (what := self._scheduled[:80]) and what not in self.undone:
+            self.undone.append(what)
 
     def _realtime_active(self) -> bool:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
@@ -1059,6 +1065,7 @@ class SkydiveAppSession:
 
             async def _open_rt_task(title: str) -> None:
                 self._user_spoke_at = time.monotonic()
+                self.runtime.budget.new_request()
                 await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
                 self._task_serial += 1
                 tid = str(self._task_serial)
@@ -1383,6 +1390,8 @@ class SkydiveAppSession:
     async def ask_user(self, lead: Lead, question: str, detail: str) -> bool | None:
         """As `SkyDiveRuntime.ask_user`."""
         answer = await self.ask(lead, question, detail, question if question in ("delete", "settings") else None)
+        if answer is None and lead is self.crew.default:
+            self._left_undone()
         return None if answer is None else answer is True
 
     def _drop_question(self) -> None:
@@ -1487,6 +1496,8 @@ class SkydiveAppSession:
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
         try:
+            if ev.type in ("task.completed", "task.stopped") and not (self.runtime.agents and self.runtime.agents.busy):
+                self._scheduled = ""  # what fails from here on, as a look at the screen, is not part of it
             if ev.type == "task.started":
                 if ev.data.get("source") != "agents":  # what its helpers report still belongs to it
                     self._scheduled = str(ev.data.get("goal")) if ev.data.get("source") == "schedule" else ""
@@ -1521,8 +1532,7 @@ class SkydiveAppSession:
             elif ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.crew.notes_changed()
             elif ev.type == "action.result" and self._scheduled and "nobody answered" in str(ev.data.get("error")):
-                if (what := self._scheduled[:80]) not in self.undone:
-                    self.undone.append(what)
+                self._left_undone()
             elif ev.type == "mode.made":
                 await self.emit("mode.made", **ev.data)
             elif ev.type == "reflection.started":
@@ -1609,6 +1619,8 @@ class SkydiveAppSession:
                 stage = str(ev.data.get("stage", "runtime"))
                 msg = str(ev.data.get("message") or "Unknown error")[:200]
                 print(f"[ERROR] {stage}: {msg}", flush=True)
+                if ev.data.get("goal") is not None:  # it has ended the run
+                    self._left_undone()
                 await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
@@ -1717,7 +1729,8 @@ class SkydiveAppSession:
         # If an early-action preparatory step from THIS utterance is already acting, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            self.runtime._state == "early_acting"
+            source == "voice"
+            and self.runtime._state == "early_acting"
             and self.runtime._early_on_screen
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
@@ -2222,8 +2235,19 @@ class SkydiveAppSession:
             if text and self._answers(text, time.monotonic(), meant=True):
                 return
             self._user_spoke_at = time.monotonic()
-            if text and not await self._act_beside(text) and not await self._to_task_manager(text):
-                await self._start_task(text, source="text")
+            if not text:
+                return
+
+            async def take() -> None:
+                if not await self._act_beside(text) and not await self._to_task_manager(text):
+                    await self._start_task(text, source="text")
+
+            if self._busy and self.runtime.quick_action(text):
+                task = asyncio.create_task(take())  # its acknowledgement comes over the connection that waits for this method
+                self._asr_tasks.add(task)  # stopped together with pending speech
+                task.add_done_callback(self._asr_tasks.discard)
+            else:
+                await take()
             return
 
         if etype == "input.audio.end":

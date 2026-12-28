@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from test_keep_requests import _frame
 from test_quick_open import _Executor
 from test_saved_notes import _runtime
 from test_task_crew import MINE, OMOK, TRAVEL, _playing, _World
@@ -19,7 +20,7 @@ from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.parser import known_app, match_instant_partial_prep, match_quick_open, parse_action_line
 from skydive_agent.actions.quick_actions import Wish, act, aim, match_quick_action, taught_action
 from skydive_agent.agent_screen.worker import Window
-from skydive_agent.api.skydive_session import translate_command_to_skydive
+from skydive_agent.api.skydive_session import SkydiveAppSession, translate_command_to_skydive
 from skydive_agent.context import saved_notes
 from skydive_agent.types import ActionCommand, ActionResult
 
@@ -342,6 +343,7 @@ def test_the_volume_changes_while_the_ai_goes_on_working(tmp_path, desk):
         await typed("뉴스 정리해 줘")
         await _until(lambda: llm.prompts)
         await typed("소리 좀 줄여 줘")
+        await _until(lambda: not session._asr_tasks)
         await _say(session, "소리 좀 줄여 줘")
         assert lines == [SOFTER] * 2 and session._active_task_id == "1" and len(llm.prompts) == 1 and not session.runtime._heard_speech
         llm.gate.set()
@@ -350,6 +352,78 @@ def test_the_volume_changes_while_the_ai_goes_on_working(tmp_path, desk):
         await typed("아까보다 조금만 더")
         await _until(lambda: len(llm.prompts) == 2 and session._active_task_id is None)
         assert f'"소리 좀 줄여 줘". That was done at once, with `{SOFTER}`' in str(session.runtime.memory.messages())
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def _connected(session, answer):
+    """The session with a client at the other end of `run`. `answer` gets each command, and `client` sends an event."""
+    inbox = asyncio.Queue()
+
+    def client(kind, **data):
+        inbox.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": kind, "data": data})})
+
+    async def send_text(raw):
+        session.ws.sent.append(event := json.loads(raw))
+        if event["type"] == "computer.commands":
+            answer(event["data"]["cmds"][0])
+
+    async def accept():
+        pass
+
+    session.ws.send_text, session.ws.accept, session.ws.receive = send_text, accept, inbox.get
+    session.latest_app_frame = _frame()  # so commands go to the client
+    return client, inbox
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_wish_typed_beside_a_task_does_not_hold_up_the_connection_it_is_acknowledged_over(tmp_path, desk, monkeypatch, stop):
+    monkeypatch.setattr(SkydiveAppSession, "_capture_local_target", lambda *_, **__: _frame())  # never the real screen
+
+    async def run():
+        session, llm = _scripted_session(tmp_path, '<gate>\ndone "ok"', wake=False)
+        lines = []
+
+        def answer(cmd):
+            lines.append(cmd["line"])
+            if not stop:
+                client("computer.command.results", results=[{"cmd_id": cmd["cmd_id"], "ok": True}])
+
+        client, inbox = _connected(session, answer)
+        connection = asyncio.create_task(session.run())
+        client("session.create", mode="drive")
+        client("input.text.append", text="뉴스 정리해 줘")
+        await _until(lambda: llm.prompts)
+        client("input.text.append", text="소리 좀 줄여 줘")
+        await _until(lambda: lines)
+        if stop:
+            client("computer.input.nack", scope="user")
+            await _until(lambda: session.ws.of("computer.commands.cancel") and session._active_task_id is None)
+        else:
+            await _until(lambda: not session._pending and not session._asr_tasks)
+            assert session._active_task_id == "1"
+            llm.gate.set()
+            await _until(lambda: session._active_task_id is None)
+        assert lines == [SOFTER, 'done "ok"'][:1 if stop else 2] and len(llm.prompts) == 1
+        assert [u["state"] for u in session.ws.of("task.updated")] == ["active", "stopped" if stop else "done"]
+        inbox.put_nowait({"type": "websocket.disconnect"})
+        await asyncio.wait_for(connection, 5)
+
+    asyncio.run(run())
+
+
+def test_what_is_typed_while_an_early_step_acts_does_not_wait_for_its_acknowledgement(tmp_path, desk):
+    async def run():
+        session, _ = _scripted_session(tmp_path, "scroll 5 5 0 300", 'done "ok"', wake=False)
+        session.runtime.cfg.agent.early_action_on_partial = True
+        lines = []
+        _connected(session, lambda cmd: lines.append(cmd["line"]))
+        await session.runtime.submit_partial_speech("거기서 스크롤을 좀")
+        await _until(lambda: lines)
+        async with asyncio.timeout(0.4):
+            await session.handle_json(json.dumps({"type": "input.text.append", "data": {"text": "뉴스 정리해 줘"}}))
+        assert session._active_task_id and session.ws.of("computer.commands.cancel")
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -374,6 +448,7 @@ def test_beside_several_tasks_it_is_done_in_the_users_window_and_never_in_that_o
         await world.say("새로고침")  # its program is the browser of this desktop
         await world.say("맨 아래로")
         await world.say("소리 키워")
+        await world.until(lambda: not world._asr_tasks)
         done = [at for line, at in lines if line == "press ctrl+end"]
         assert done == [MINE] and LOUDER in [line for line, _ in lines] and world.cards() == cards
         await world.until(lambda: len(world.managers) > asked)  # "browser.exe" is none of the known ones, so that is for the manager

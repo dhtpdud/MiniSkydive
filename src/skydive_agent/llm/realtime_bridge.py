@@ -17,6 +17,7 @@ import base64
 import importlib.util
 import inspect
 import json
+import math
 import time
 import urllib.request
 from typing import Any, Awaitable, Callable
@@ -327,6 +328,7 @@ class RealtimeSessionBridge:
         self._turn_any_cmd: bool = False
         self._step_count: int = 0
         self._turn_cancelled: bool = False
+        self._heard_at = -math.inf  # when the user began to say what has no answer yet
         self._turn_refused: str = ""
         self._active_turn_opened_task: bool = False
         self._gemini_transcript_buf: str = ""
@@ -432,6 +434,7 @@ class RealtimeSessionBridge:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
+        self._heard_at = -math.inf
         self._line_buf = ""
         if self._asking is not None and self._asking is not asyncio.current_task():
             self._asking.cancel()
@@ -446,6 +449,10 @@ class RealtimeSessionBridge:
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
             await self._close_task("cancelled", reason)
+
+    @property
+    def hears_user(self) -> bool:
+        return time.monotonic() - self._heard_at < 30  # if no answer comes, scheduled runs must not wait for ever
 
     async def push_audio_24k(self, pcm24k: bytes) -> None:
         if not pcm24k or not await self.ensure_connected():
@@ -522,13 +529,15 @@ class RealtimeSessionBridge:
 
     async def _may_go_on(self) -> bool:
         """Whether today's limit allows one more answer. If not, the user is told.
-        shortcut: what is spoken to the provider itself is only counted; hold back the audio too if that is not enough."""
+        shortcut: the first answer to what is spoken to the provider itself is only counted; hold back the audio too if that is not enough."""
+        cancelled = self._turn_cancelled
         try:
             if self._budget is not None:
                 await self._budget.check(self._get_cfg())
             return True
         except spending.LimitReached as exc:
-            await self._emit("error", code="realtime", message=str(exc))
+            if self._turn_cancelled == cancelled:  # else the user has pressed Stop instead of answering
+                await self._emit("error", code="realtime", message=str(exc))
             return False
 
     async def submit_text(self, text: str, title: str | None = None, *, allowed: bool = False) -> bool:
@@ -796,6 +805,7 @@ class RealtimeSessionBridge:
             if etype == "input_audio_buffer.speech_started":
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
+                self._heard_at = time.monotonic()
                 await self._emit("live.activity", who="user", active=True)
                 await self._set_label("Listening", None)
                 await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
@@ -813,7 +823,10 @@ class RealtimeSessionBridge:
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
-                spending.count(self._get_cfg(), (ev.get("response") or {}).get("usage"))
+                response = ev.get("response") or {}
+                spending.count(self._get_cfg(), response.get("usage"))
+                if response.get("status") != "cancelled":  # that is the answer the user has just interrupted
+                    self._heard_at = -math.inf
                 self._enqueue_turn_complete()
             elif etype == "error":
                 err_obj = ev.get("error") or {}
@@ -859,10 +872,12 @@ class RealtimeSessionBridge:
             if sc.get("interrupted") is True:
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
+                self._heard_at = time.monotonic()
                 continue
 
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
+                self._heard_at = time.monotonic()
                 piece = str(in_tr["text"])
                 self._gemini_transcript_buf += piece
                 clean_tr = self._gemini_transcript_buf.strip()
@@ -881,6 +896,7 @@ class RealtimeSessionBridge:
                         self._enqueue_text_delta(part["text"])
 
             if sc.get("turnComplete") is True:
+                self._heard_at = -math.inf
                 if self._gemini_transcript_buf.strip():
                     tr_done = self._gemini_transcript_buf.strip()
                     self._gemini_transcript_buf = ""

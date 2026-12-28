@@ -435,6 +435,9 @@ def test_every_lead_has_helpers_of_its_own_and_may_remember(tmp_path, monkeypatc
 
         await world.until(lambda: at_work() == (1, 2))  # 3 at once, for both tasks together
         food = next(t for t in world.crew._tasks if t.title == "맛집")
+        await world.notify_config_updated()
+        assert food.lead.runtime.cfg.agent.read_controls  # but the user's windows are no business of the helpers
+        assert not any(helper.cfg.agent.read_controls for helper in world.runtime.agents.helpers)
         at_once = {"read_controls": False, "hide_secrets": False, "confirm_actions": False, "daily_limit_usd": 1.0}
         for key, value in at_once.items():
             setattr(world.runtime.cfg.agent, key, value)

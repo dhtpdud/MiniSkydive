@@ -129,16 +129,28 @@ class SessionManager:
         if ready:
             if schedules.take(ready[0]):  # written down first: a crash must not make it run twice
                 self._notes_changed()
-                await app.run_scheduled(ready[0].what)
+                try:
+                    await app.run_scheduled(ready[0].what)
+                except Exception:  # the app has just left
+                    self._undone.append(schedules.missed(ready[0]))
+                    raise
             return
         # Not while nobody is there to read it: the user has moved the mouse since all was quiet
         self._quiet_since = min(self._quiet_since, time.monotonic())
         if time.monotonic() - self._quiet_since > seconds_since_input():
-            undone = self._undone + app.undone + [schedules.missed(run) for run in missed if run.once and schedules.take(run)]
-            self._undone, app.undone = [], []
-            if undone:
+            self._undone += app.undone
+            app.undone = []
+            for run in missed:
+                if run.once and schedules.take(run):
+                    self._undone.append(schedules.missed(run))
+            if undone := self._undone:
+                self._undone = []
                 self._notes_changed()
-                await app.tell_undone(undone)
+                try:
+                    await app.tell_undone(undone)
+                except Exception:
+                    self._undone += undone
+                    raise
 
     def _notes_changed(self) -> None:
         for session in self._app_sessions.values():
