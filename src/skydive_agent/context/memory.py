@@ -28,6 +28,10 @@ from ..config import ContextConfig
 from ..types import ScreenFrame, format_ts
 
 
+# What `agent/controls.py` has told of the controls in a window. The first two kinds hold instead of all that came before
+_CONTROLS_RE = re.compile(r"^\[controls \d+\] (?:(Controls of|None are known)|New|Gone).*\n(?:(?:#\d+|Gone:) .*\n)*", re.MULTILINE)
+
+
 def estimate_text_tokens(text: str) -> int:
     if not text:
         return 0
@@ -333,7 +337,7 @@ class SharedKVCacheMemory32K:
         return total >= int(self.input_budget * self.cfg.rollover_idle_ratio)
 
     def prune_old_images(self, *, keep_recent_frames: int = 3) -> int:
-        """Strip older inline image bytes on non-dedup public WAN APIs after task completion.
+        """Strip older inline image bytes on non-dedup public WAN APIs after task completion, and with them outdated lists of controls.
         Preserves all text & archived seq references (full images stay on disk for `recall_history`)."""
         frames_seen = 0
         pruned = 0
@@ -351,6 +355,10 @@ class SharedKVCacheMemory32K:
                 turn.text = f"{turn.text}\n[archived img seq={seqs}]"
             pruned += len(turn_frames)
         if pruned:
+            # Their cached start is lost anyway. The last whole list and the changes since then still hold
+            whole = [n for n, t in enumerate(self._turns) if any(m[1] for m in _CONTROLS_RE.finditer(t.text))]
+            for turn in self._turns[:whole[-1] if whole else 0]:
+                turn.text = _CONTROLS_RE.sub("", turn.text)
             self._prefix_epoch += 1
         return pruned
 
