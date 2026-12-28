@@ -745,6 +745,10 @@ class TaskLoopTest {
         brain.onUserUtterance("음")
         advanceTimeBy(2500)
         assertTrue("what is surely meant for the assistant is never lost", "- 음" in actionCalls.last().second)
+        manages = { decided("""{"op": "start", "text": "없는 명령"}""", """{"op": "next"}""") }
+        brain.onUserUtterance("파란 거도")
+        advanceTimeBy(2500)
+        assertTrue("nor if the answer is of no use", "- 파란 거도" in actionCalls.last().second && waiting.isEmpty())
         brain.interrupt()
     }
 

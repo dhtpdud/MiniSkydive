@@ -39,7 +39,7 @@ sealed interface Heard {
     /** The wake word on its own: the command is still to come. */
     object Called : Heard
 
-    /** Said while a task runs. It goes on and judges for itself whether this was meant for it. */
+    /** Said while a task runs, perhaps not to the assistant: the task manager judges. */
     data class Overheard(val text: String) : Heard
 
     /** `continued`: `text` is the previous command plus what the user said next, not a separate command. */
@@ -127,7 +127,7 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
             return Heard.Ignored
         }
         if (called) stayAwake()
-        // A running task judges for itself, unless it is certain that this was meant for us: called by the wake word,
+        // While a task runs an AI judges, unless it is certain that this was meant for us: called by the wake word,
         // a stop phrase, or the rest of the command.
         if (running && !addressed && !continued && startedAt - calledAt > CALL_S && !endsCommand(text)) return Heard.Overheard(text)
         calledAt = Double.NEGATIVE_INFINITY

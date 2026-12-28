@@ -177,7 +177,7 @@ class SkydiveMobileBrain(
     private var lookedAt = Double.NEGATIVE_INFINITY
     private var lookJob: Job? = null
 
-    /** What the user has typed for the running task since it last looked. Null = it does not take anything in. */
+    /** What the user has added to the running task since it last looked. Null = it does not take anything in. */
     private var added: MutableList<String>? = null
 
     private var activeJob: Job? = null
@@ -205,7 +205,7 @@ class SkydiveMobileBrain(
     /** (request, answer) that the conversation does not have yet, because a task was running. */
     private val toldAside = mutableListOf<Pair<String, String>>()
 
-    /** What was said since the running task last looked. Null = no task that could still take it in. */
+    /** The same for what was said and that the task manager has not judged, so the task has to. Null = no task that could still take it in. */
     private var overheard: MutableList<String>? = null
     private val speechSignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -382,7 +382,6 @@ class SkydiveMobileBrain(
                     it()
                     shown += bridge.getString(R.string.brain_task_dropped)
                 }
-                text.isEmpty() -> Unit
                 op == "say" -> shown += text
                 op == "tell" -> passOn(text, last.text, last.at, sure = true)
                 op == "now" -> {
@@ -390,7 +389,7 @@ class SkydiveMobileBrain(
                     launchTask(text, voice = false, continued = false)
                 }
                 op == "background" && team?.ready == true -> jobs += text
-                op == "next" || op == "background" -> {
+                else -> { // `next`, also for a `background` that there is no helper for
                     queue { add(Waiting(text, last.text, last.at)) }
                     shown += bridge.getString(R.string.brain_does_next, text)
                 }
