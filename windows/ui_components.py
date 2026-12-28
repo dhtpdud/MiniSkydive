@@ -183,11 +183,11 @@ _FILE_FORM = {
 _FILE_GENERAL = {
     "theme": "auto|light|dark|glass", "ui_language": r"[\w-]+", "virtual_cursor": bool, "keep_requests": bool,
     "route_replies_to_captions": bool, "show_in_recordings": bool, "show_thoughts": bool,
-    "route_min_actions": int, "route_max_mb": int,
+    "route_min_actions": int, "route_max_mb": int, "history_days": int,
 }
 _GENERAL_ATTR = {"theme": "theme_pref", "ui_language": "ui_language_pref", "virtual_cursor": "virtual_cursor_enabled",
                  "keep_requests": "keep_requests_enabled"}  # the others are named alike
-_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_actions", "route_max_mb")
+_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_actions", "route_max_mb", "history_days")
 
 
 def read_settings_file(text):
@@ -1911,7 +1911,10 @@ class RichWindowsUIMixin:
         except (OSError, ValueError):
             messagebox.showerror(t("lbl_import"), t("import_failed"), parent=win)
             return
-        if messagebox.askokcancel(t("lbl_import"), t("import_confirm"), parent=win) and self._form is f and not self._saving:
+        question, days = t("import_confirm"), settings.get("history_days", 0)
+        if self._deletes_more(days):
+            question += "\n\n" + t("confirm_history_days", n=days)
+        if messagebox.askokcancel(t("lbl_import"), question, parent=win) and self._form is f and not self._saving:
             self._use_settings_file(settings, profiles, modes)
 
     # What `skydive-agent app` asks for, passed on by the brain (`SkydiveAppSession.app_command`)
@@ -2703,7 +2706,7 @@ class RichWindowsUIMixin:
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
-                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb)
+                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days)
         return ()
 
     def _is_stale(self, tab):
@@ -2817,7 +2820,6 @@ class RichWindowsUIMixin:
         self._switch(self._row(group, "sw_thoughts", 42), "show_thoughts")
         self._switch(self._row(group, "sw_recordings", 42), "show_in_recordings")
         self._switch(self._row(group, "sw_keep_requests", 42, t("desc_keep_requests")), "keep_requests_enabled")
-        group = self._group(body, "grp_routes", t("desc_routes"))
 
         def choose(key):
             def apply(value):
@@ -2827,6 +2829,18 @@ class RichWindowsUIMixin:
                 self._draw_settings()
             return apply
 
+        def keep_for(value):
+            from tkinter import messagebox
+            if not self._deletes_more(int(value)) or messagebox.askokcancel(
+                    t("grp_history"), t("confirm_history_days", n=value), parent=self._settings_win):
+                choose("history_days")(value)
+
+        group = self._group(body, "grp_history", t("desc_history"))
+        # From the longest to the shortest, so that the arrow keys pass no shorter time on the way to the wanted one
+        days = sorted({90, 30, 7, self.history_days} - {0}, reverse=True)
+        self._segmented(self._row(group, "lbl_history_days", 43),
+                        [("0", t("opt_forever")), *((str(n), t("opt_days", n=n)) for n in days)], str(self.history_days), keep_for)
+        group = self._group(body, "grp_routes", t("desc_routes"))
         for key, opt, choices in (("route_min_actions", "opt_times", (1, 2, 3, 5)), ("route_max_mb", "opt_mb", (1, 5, 10, 20))):
             current = getattr(self, key)
             self._segmented(self._row(group, "lbl_" + key, 43),
@@ -2846,6 +2860,10 @@ class RichWindowsUIMixin:
         self._checkbox(row, t("chk_export_keys"), self._export_keys, include).pack(side="right", padx=sp(12))
         self._button(self._row(group, "lbl_import", 46), t("btn_import"), self._import_settings).pack(side="right")
         include(self._export_keys)
+
+    def _deletes_more(self, days):
+        """Whether history that is kept so far would be deleted for good."""
+        return days > 0 and not 0 < self.history_days <= days
 
     def _permissions(self, body):
         sp, t = self._sp, self._t

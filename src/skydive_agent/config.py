@@ -138,6 +138,7 @@ class ContextConfig:
     keep_requests: bool = False  # True = carry on with ongoing requests ("subtitle every line") after a restart
     route_min_actions: int = 3  # Learn how a task is done if doing it once took at least this many screen actions
     route_max_mb: int = 10  # Size of task_routes.jsonl; the model sees only what may help with the request
+    history_days: int = 0  # Delete conversations, actions and screenshots in runs_dir after this many days; 0 = never
 
 
 @dataclass

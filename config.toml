@@ -40,6 +40,7 @@ runs_dir = "runs"
 keep_requests = false  # true = carry on with ongoing requests ("subtitle every English line") after a restart
 route_min_actions = 3  # learn how a task is done if doing it once took at least this many screen actions
 route_max_mb = 10      # size limit of what it has learned (task_routes.jsonl)
+history_days = 0       # delete conversations, actions and screenshots in runs_dir after this many days; 0 = never
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR

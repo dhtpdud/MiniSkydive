@@ -436,6 +436,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.keep_requests_enabled = bool(saved_init.get("keep_requests", False))
         self.route_min_actions = saved_init.get("route_min_actions", 3)
         self.route_max_mb = saved_init.get("route_max_mb", 10)
+        self.history_days = saved_init.get("history_days", 0)
         self.echo_outputs = str(saved_init.get("echo_outputs", DEFAULT_OUTPUT))  # comma-separated ids
         self.tasks_history: list[dict[str, Any]] = []
         self._reply_expiry: float = 0.0
@@ -1469,7 +1470,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         if "keep_requests" in saved:
             cfg_payload["keep_requests"] = bool(saved["keep_requests"])
-        cfg_payload.update({key: saved[key] for key in ("route_min_actions", "route_max_mb") if key in saved})
+        cfg_payload.update({key: saved[key] for key in ("route_min_actions", "route_max_mb", "history_days") if key in saved})
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
@@ -1524,7 +1525,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
         if isinstance(cfg.get("keep_requests"), bool):
             self.keep_requests_enabled = cfg["keep_requests"]
-        for key in ("route_min_actions", "route_max_mb"):
+        for key in ("route_min_actions", "route_max_mb", "history_days"):
             if isinstance(cfg.get(key), int):
                 setattr(self, key, cfg[key])
         voice = cfg.get("voice")
