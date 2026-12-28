@@ -65,6 +65,9 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
     /** False = only the wake word starts anything. */
     val isAwake get() = called || !settings().wakeEnabled
 
+    /** It would be asleep by now, if helpers were not at work. */
+    val isOverdue get() = settings().wakeEnabled && now() >= awakeUntil
+
     fun wake() {
         called = true
         awaitsSound = false
@@ -92,12 +95,12 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         stayAwake()
     }
 
-    /** Call this regularly. True = it has just fallen asleep. */
-    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false): Boolean {
+    /** Call this regularly. True = it has just fallen asleep. `helped`: only helpers are at work. */
+    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false, helped: Boolean = false): Boolean {
         if (!called || !settings().wakeEnabled) return false
         if (running) stayAwake()
         val soundCame = awaitsSound && sounds // then `speaking` may be that sound
-        if (running || (!soundCame && (speaking || now() < awakeUntil))) return false
+        if (running || (!soundCame && (helped || speaking || !isOverdue))) return false
         standby()
         return true
     }
@@ -126,10 +129,10 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
             if (continued) commandEndedAt = endedAt // "음..." between two parts of a sentence
             return Heard.Ignored
         }
-        if (called) stayAwake()
         // While a task runs an AI judges, unless it is certain that this was meant for us: called by the wake word,
         // a stop phrase, or the rest of the command.
         if (running && !addressed && !continued && startedAt - calledAt > CALL_S && !endsCommand(text)) return Heard.Overheard(text)
+        if (called) stayAwake()
         calledAt = Double.NEGATIVE_INFINITY
         if (!continued) commandBeganAt = startedAt
         command = if (endsCommand(whole)) "" else whole // what follows "stop" is a new command

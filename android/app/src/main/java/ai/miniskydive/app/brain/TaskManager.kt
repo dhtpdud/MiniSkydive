@@ -45,7 +45,7 @@ object TaskManager {
     private const val BACKGROUND = """
 - {"op": "background", "text": "..."}: a helper looks it up on public web pages that nobody sees, at the same time as the running task, and the user is told the result. For whatever the user only wants to know: prices, facts, news, comparing. One action for each shop, site or topic. The helper knows NOTHING but `text`, so write it complete: what to find, where, under which conditions, and what to report. It has no apps and is not signed in anywhere, so what needs one, or is to be written or sent somewhere afterwards, is `next` as a whole. Begin `text` with `[AGENT]` only if one of these agents is for just that:"""
 
-    private const val RULES = """You are the task manager of MiniSkydive, an AI assistant on the user's phone. An agent is at work on the phone's screen. What the user says or types meanwhile comes to you. You do none of it yourself: you decide at once where it belongs.
+    private const val RULES = """You are the task manager of MiniSkydive, an AI assistant on the user's phone. An agent is at work on the phone's screen, or only helpers in the background. What the user says or types meanwhile comes to you. You do none of it yourself: you decide at once where it belongs.
 
 Answer with strict JSON only: {"do": [ACTION, ...]}. The actions are carried out in this order:
 - {"op": "tell", "text": "..."}: passes it on to the agent of the running task, which acts on it in a moment. For a correction, an addition or a question about that task or the screen, and for a small thing done in passing (the volume, going back, remembering something).
@@ -56,6 +56,7 @@ Answer with strict JSON only: {"do": [ACTION, ...]}. The actions are carried out
 
 How to decide:
 - Is it about the running task? Then `tell`, in the user's own words. Never a second task for the same thing.
+- If no task is `running`, nobody uses the screen: what needs it is `next`, and starts at once.
 - Else it is something new. One request can hold several things: give one action for each.
 - Write `text` in the user's language and close to their words, but so that it can be understood later, without what was said around it.
 - The microphone mishears, and cuts a sentence into pieces: take what makes sense together with what came earlier and with the tasks. Never `stop` anything but what was clearly named.

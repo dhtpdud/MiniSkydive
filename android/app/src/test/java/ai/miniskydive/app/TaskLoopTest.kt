@@ -729,6 +729,40 @@ class TaskLoopTest {
     }
 
     @Test
+    fun itGoesOnListeningWhileOnlyHelpersWork() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        helps = { "open_url \"https://a.example/${helperCalls.size}\"" }
+        plans = { verdict(done = !working.any { it > 0 }, next = working.any { it > 0 }, plan = "go on") }
+        acts = { n -> if (n == 1) "background \"가격 찾기\"\nsay \"찾아볼게요\"\ndone \"started\"" else "say \"열었어요\"\ndone \"ok\"" }
+        manages = { prompt -> if ("유튜브" in prompt.substringAfter("New:")) decided("""{"op": "next", "text": "유튜브 열기"}""") else decided() }
+        val brain = brain()
+        suspend fun say(text: String) = (testScheduler.currentTime / 1000.0).let { brain.onPartialSpeech(text, it); brain.onSpeech(text, it, it + 1) }
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceTimeBy(500)
+        assertFalse(brain.isRunning())
+        while (testScheduler.currentTime < 1000 * (settings.idleTimeoutS + 5)) {
+            brain.sleepIfIdle(false)
+            advanceTimeBy(1000)
+        }
+        assertEquals("the helper is still at it", 1, working.last())
+        say("저녁 뭐 먹지")
+        pass(brain, 3)
+        assertEquals(listOf("저녁 뭐 먹지"), hearing)
+        assertEquals("not everything said for so long is a command", 1 to 1, managerCalls.size to actionCalls.size)
+        say("유튜브 열어 줘")
+        assertTrue("nor opened before that is clear", executed.isEmpty())
+        pass(brain, 5)
+        assertTrue("in the background: 가격 알아봐 줘" in managerCalls[1])
+        assertEquals("nothing has to end before it", listOf("찾아볼게요", "열었어요"), spoken)
+        brain.interrupt()
+        advanceUntilIdle()
+        advanceTimeBy(1000 * settings.idleTimeoutS.toLong() + 1000)
+        brain.sleepIfIdle(false)
+        say("저녁 뭐 먹지")
+        assertEquals("asleep once nothing is left to do", 2, managerCalls.size)
+    }
+
+    @Test
     fun whatIsSaidIsPassedOnOrLeftAlone() = runTest {
         taps()
         manages = { prompt -> if ("빨간" in prompt.substringAfter("New:")) decided("""{"op": "tell", "text": "빨간 버튼만"}""") else decided() }

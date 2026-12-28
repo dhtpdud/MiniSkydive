@@ -241,7 +241,7 @@ class SkydiveMobileBrain(
 
     /** Call this regularly. What the helpers have found out waits until nobody is speaking: that may be a request, and it comes first. */
     fun sleepIfIdle(speaking: Boolean) {
-        if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays)) refreshState()
+        if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays, helped = team?.busy == true)) refreshState()
         if (!speaking) {
             tellReports()
             startWaiting()
@@ -392,7 +392,7 @@ class SkydiveMobileBrain(
                 op == "background" && team?.ready == true -> jobs += text
                 else -> { // `next`, also for a `background` that there is no helper for
                     queue { add(Waiting(text, last.text, last.at)) }
-                    shown += bridge.getString(R.string.brain_does_next, text)
+                    if (isRunning()) shown += bridge.getString(R.string.brain_does_next, text) // else it starts right away
                 }
             }
         }
@@ -517,10 +517,13 @@ class SkydiveMobileBrain(
         refreshState()
     }
 
+    /** It still listens only because helpers are at work, which can take long: not everything said meanwhile is a command. */
+    private val listensForHelpers get() = team?.busy == true && gate.isOverdue
+
     /** Something heard by the open microphone. Times are in seconds, by the clock of this class. */
     fun onSpeech(text: String, startedAt: Double, endedAt: Double): Heard {
         if (isShutdown.get()) return Heard.Ignored
-        val heard = gate.judge(text, startedAt, endedAt, running = overheard != null)
+        val heard = gate.judge(text, startedAt, endedAt, running = overheard != null || listensForHelpers)
         if (heard !is Heard.Command || abs(startedAt - earlyAt) > SAME_SPEECH_S) early = null
         when (heard) {
             is Heard.Command -> if (calculator.concerns(heard.text, ended = true) && (!isRunning() || heard.continued) && !bridge.isLocked) {
@@ -535,7 +538,7 @@ class SkydiveMobileBrain(
             } else {
                 start(heard.text, voice = true, continued = heard.continued)
             }
-            is Heard.Overheard -> if (added != null && !bridge.isLocked) handOver(heard.text, sure = false) else {
+            is Heard.Overheard -> if ((added != null || team?.busy == true) && !bridge.isLocked) handOver(heard.text, sure = false) else {
                 overheard?.add(heard.text)
                 speechSignal.trySend(Unit)
             }
@@ -552,7 +555,7 @@ class SkydiveMobileBrain(
     suspend fun onPartialSpeech(text: String, startedAt: Double): Boolean {
         if (isShutdown.get() || !liveListening || bridge.isLocked) return false
         bridge.onHearing(gate.meant(text)?.first ?: return text.count { it.isLetterOrDigit() } < CALL_LETTERS)
-        val heard = gate.peek(text, startedAt, isRunning()) ?: return true
+        val heard = gate.peek(text, startedAt, isRunning() || listensForHelpers) ?: return true
         if (calculator.follow(heard.text, startedAt, heard.continued, ended = false) || isRunning()) return true
         val cmd = opening(heard.text, ActionParser::matchOpening) ?: return true
         if (early?.target == cmd.target) return true
