@@ -273,6 +273,8 @@ class Undo:
             did = self._shells[lead] = _Did(f"run_bash {d['command']}")
             self._add(did, lead, "", "")
         elif ev.type == "bash.result" and (did := self._shells.pop(lead, None)) is not None:
+            if d["exit_code"] == -1 and not d["blocked"] and not d["timed_out"]:  # the user did not want it, so `did` is one that was cut off
+                return
             did.done = True
             if d["blocked"]:
                 for request in self._requests:
@@ -286,7 +288,8 @@ class Undo:
         if self._session.stops(title):
             return
         request = self._undoing.pop(task_id, None)  # not None: it goes on, with what its helpers have found
-        # shortcut: a task that is at work already when the manager tells it to take something back is not among them
+        # shortcut: a task that is at work already when the manager tells it to take something back is not among them,
+        # nor one that it gives another title, if it has more to do in this round. Let it mark them if that happens often
         if request or match_undo(title, target="windows") or manager is not None and manager.busy and manager._request == self._told:
             self._undoing[task_id] = request or (self._given.pop(0) if self._given else None)
             return

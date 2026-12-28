@@ -436,6 +436,10 @@ def test_what_is_drawn_is_cleared_and_what_was_sent_or_run_is_named(tmp_path, de
         did = session.undo
         did.heard(event("bash.started", command="move a b"))
         did.heard(event("bash.result", command="move a b", exit_code=0, blocked=False, timed_out=False))
+        did.heard(event("bash.started", command="move c d"))  # and then they press Stop
+        did.heard(event("bash.result", command="del e", exit_code=-1, blocked=False, timed_out=False))  # refused by the user
+        did.heard(event("bash.started", command="format c:"))
+        did.heard(event("bash.result", command="format c:", exit_code=-1, blocked=True, timed_out=False))
         cmd = undo.ActionCommand("press", {"keys": ["enter"]}, "press enter")
         did.began(cmd, None, None, "")
         did.ended(cmd, True)
@@ -443,7 +447,7 @@ def test_what_is_drawn_is_cleared_and_what_was_sent_or_run_is_named(tmp_path, de
         session._active_task_id = None
         await ask("되돌려")
         asked = str(llm.prompts[-1])
-        assert "run_bash move a b" in asked and "press enter (this did send something)" in asked
+        assert "- run_bash move a b\\n- run_bash move c d (it was cut off" in asked and "del e" not in asked and "format" not in asked and "press enter (this did send something)" in asked
         assert "If the page itself offers to cancel what was paid, tell them, and do it only if they say so." in asked
         await session.runtime.aclose()
 
