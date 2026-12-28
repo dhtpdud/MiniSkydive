@@ -98,6 +98,8 @@
     <string name="btn_open_settings">설정 열기</string>
     <string name="btn_open_page">페이지 열기</string>
     <string name="btn_see_termux">Termux 보기</string>
+    <string name="claude_code_cannot_start">Claude Code를 내려받았지만 이 기기에서는 실행되지 않습니다.</string>
+    <string name="btn_ask_again">설치 창 열기</string>
     <string name="claude_code_closed">Termux의 Claude Code에 연결할 수 없습니다. Termux를 한 번 연 뒤 다시 시도해 주세요</string>
     <string name="lbl_effort">추론 강도</string>
     <string name="effort_none">끔</string>

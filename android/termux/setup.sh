@@ -50,9 +50,10 @@ install_claude() {
         curl -f --progress-bar -C - -o "$zst" "$url" || sleep 2
     done
     whole || return 1
-    { zstd -dqf --rm "$zst" -o "$bin.new" && echo "$sum  $bin.new" | sha256sum -c -; } || { rm -f "$zst"; return 1; }
-    (unset LD_PRELOAD; "$PREFIX/glibc/lib/$loader" "$bin.new" --version) || return 1
+    { zstd -dqf "$zst" -o "$bin.new" && echo "$sum  $bin.new" | sha256sum -c -; } || { rm -f "$zst"; return 1; }
+    (unset LD_PRELOAD; "$PREFIX/glibc/lib/$loader" "$bin.new" --version) || { why=cannot-start; rm "$bin.new"; return 1; }
     mv "$bin.new" "$bin"
+    rm "$zst"
     cat > "$PREFIX/bin/claude" <<END
 #!$PREFIX/bin/sh
 # Made by MiniSkydive. An update would bring a program that cannot start by itself, so the app replaces $bin instead.
@@ -71,7 +72,7 @@ if ! python -c 'import httpx' 2>/dev/null; then
 fi
 # Its own copy is replaced after a month. One that the user installed is left alone.
 if ! command -v claude >/dev/null || { grep -qs '/\.miniskydive/' "$PREFIX/bin/claude" && [ -z "$(find "$bin" -mtime -30 2>/dev/null)" ]; }; then
-    install_claude || claude --version || { end offline; exit 1; }
+    install_claude || claude --version || { end "${why:-offline}"; exit 1; }
 fi
 
 # Only the app may open a page while it is in front.

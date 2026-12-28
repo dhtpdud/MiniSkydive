@@ -99,6 +99,8 @@
     <string name="btn_open_settings">Open settings</string>
     <string name="btn_open_page">Open the page</string>
     <string name="btn_see_termux">Show Termux</string>
+    <string name="claude_code_cannot_start">Claude Code was downloaded, but this device cannot run it.</string>
+    <string name="btn_ask_again">Ask again</string>
     <string name="claude_code_closed">Cannot reach Claude Code in Termux. Open Termux once and try again</string>
     <string name="lbl_effort">Effort</string>
     <string name="effort_none">Off</string>

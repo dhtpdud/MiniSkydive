@@ -103,7 +103,7 @@ class TermuxConnection(private val ui: MainActivity) {
         if (!ui.isTelevision()) allow(R.string.toast_need_overlay, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, ownPackage)) { Settings.canDrawOverlays(ui) }
         // It comes a little later than the app when both have just been started.
         if (ui.isAccessibilityEnabled()) withTimeoutOrNull(5_000L) { while (MiniSkydiveAccessibilityService.activeInstance == null) delay(LOOK_MS) }
-        allow(R.string.toast_need_accessibility, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) { MiniSkydiveAccessibilityService.activeInstance != null }
+        allow(R.string.toast_need_accessibility, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), ui.getString(R.string.perm_restricted_tip)) { MiniSkydiveAccessibilityService.activeInstance != null }
         val installed = try {
             signers(ui.packageManager.getPackageInfo(TERMUX, PackageManager.GET_SIGNING_CERTIFICATES))
         } catch (_: PackageManager.NameNotFoundException) {
@@ -149,10 +149,10 @@ class TermuxConnection(private val ui: MainActivity) {
     }
 
     /** Opens the page of the settings where the user can switch on what is missing, and comes back by itself after that. */
-    private suspend fun allow(what: Int, page: Intent, allowed: () -> Boolean) {
+    private suspend fun allow(what: Int, page: Intent, tip: String = "", allowed: () -> Boolean) {
         if (allowed()) return
         fun ask() = open(page).also { if (it) Toast.makeText(ui, what, Toast.LENGTH_LONG).show() }
-        step(ui.getString(what), R.string.btn_open_settings) { ask() }
+        step("${ui.getString(what)}\n\n$tip".trim(), R.string.btn_open_settings) { ask() }
         if (!ask()) return
         while (!allowed()) delay(LOOK_MS)
         toFront()
@@ -224,7 +224,10 @@ class TermuxConnection(private val ui: MainActivity) {
             }
             for (answer in answers) {
                 when (answer.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
-                    PackageInstaller.STATUS_PENDING_USER_ACTION -> IntentCompat.getParcelableExtra(answer, Intent.EXTRA_INTENT, Intent::class.java)?.let(::open)
+                    PackageInstaller.STATUS_PENDING_USER_ACTION -> IntentCompat.getParcelableExtra(answer, Intent.EXTRA_INTENT, Intent::class.java)?.let { question ->
+                        step(ui.getString(R.string.termux_install), R.string.btn_ask_again) { open(question) } // for one who has left it
+                        open(question)
+                    }
                     PackageInstaller.STATUS_SUCCESS -> return null
                     PackageInstaller.STATUS_FAILURE_ABORTED -> return ui.getString(R.string.termux_not_confirmed)
                     else -> return ui.getString(R.string.termux_not_installed, answer.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty())
@@ -275,12 +278,13 @@ class TermuxConnection(private val ui: MainActivity) {
                 }
                 "alive" -> {
                     val have = value.toLongOrNull()
-                    if (size > 0L && have != null) progress((have * 100 / size).toInt()) else bar.isIndeterminate = true
+                    if (have != null && have < size) progress((have * 100 / size).toInt()) else bar.isIndeterminate = true
                 }
                 "open" -> signIn(value)
                 "end" -> return when (value) {
                     "OK" -> null
                     "offline" -> ui.getString(R.string.termux_download_failed)
+                    "cannot-start" -> ui.getString(R.string.claude_code_cannot_start)
                     "signed-out" -> ui.getString(R.string.claude_code_signed_out)
                     else -> ui.getString(R.string.termux_failed, value)
                 }
