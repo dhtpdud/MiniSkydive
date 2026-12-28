@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
@@ -32,6 +33,12 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.android.awaitFrame
@@ -39,12 +46,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.resume
-import kotlin.math.max
-import kotlin.math.roundToInt
 
 class MiniSkydiveAccessibilityService : AccessibilityService() {
 
@@ -99,7 +100,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** By [SystemClock.uptimeMillis]. Android refuses the next screenshot for a while. */
+    private var lastShotAt = 0L
+
     suspend fun captureScreenSnapshot(maxEdge: Int, jpegQuality: Int): ScreenSnapshot? {
+        delay(lastShotAt + SHOT_INTERVAL_MS - SystemClock.uptimeMillis())
         val rawBitmap = try {
             // Frames and not a fixed time, because a slow device needs longer until the capsule is off the screen.
             withTimeoutOrNull(1000L) {
@@ -110,6 +115,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             }
             withTimeoutOrNull(2500L) {
                 val deferred = CompletableDeferred<Bitmap?>()
+                lastShotAt = SystemClock.uptimeMillis()
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
                     screenshotExecutor,
@@ -213,6 +219,11 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 onTouchFeedback?.invoke(px, py)
                 dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = 650L)
             }
+            "hold" -> {
+                val (px, py) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
+                onTouchFeedback?.invoke(px, py)
+                dispatchSinglePath(Path().apply { moveTo(px, py) }, durationMs = cmd.ms.toLong())
+            }
             "drag" -> {
                 val (x1, y1) = CoordinateMapper.toPhysical(cmd.x, cmd.y, frameW, frameH, physW, physH)
                 val (x2, y2) = CoordinateMapper.toPhysical(cmd.x2, cmd.y2, frameW, frameH, physW, physH)
@@ -264,7 +275,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun awaitGesture(gesture: GestureDescription): Boolean =
-        withTimeoutOrNull(2500L) {
+        withTimeoutOrNull(2500L + (0 until gesture.strokeCount).maxOf { gesture.getStroke(it).run { startTime + duration } }) {
             suspendCancellableCoroutine { cont ->
                 val accepted = dispatchGesture(
                     gesture,
@@ -525,6 +536,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
 
         /** Termux's own "~/some/folder $" at the end. */
         private val LOCAL_PROMPT = Regex("(^|\\n)[~/.][^\\n]* \\$$")
+
+        /** What the system demands, and a little more. */
+        private val SHOT_INTERVAL_MS = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 350L else 1_020L
 
         private const val BACK_HELD_MS = 600L
         private const val HIDDEN_AFTER_FRAMES = 3 // the app draws, then the screen follows

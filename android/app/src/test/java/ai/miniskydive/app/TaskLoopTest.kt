@@ -57,6 +57,8 @@ class TaskLoopTest {
     private var locked = false
     private val progress = mutableListOf<String>()
     private var look = ByteArray(0)
+    private var thoughts = emptyList<String>()
+    private var onAction: (ActionCommand) -> Unit = {}
     private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
     private val opened = mutableListOf<String>() // what each `open_app` led to
 
@@ -77,6 +79,7 @@ class TaskLoopTest {
         }
         override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
             executed += cmd.raw
+            onAction(cmd)
             if (cmd.verb == "open_app") opened += cmd.target
             return succeeds
         }
@@ -97,7 +100,8 @@ class TaskLoopTest {
             return if (content is JSONArray) content.getJSONObject(0).getString("text") else content.toString()
         }
 
-        override fun streamAction(llm: LlmConfig, messages: JSONArray, onTokenChunk: (String) -> Unit): String {
+        override fun streamAction(llm: LlmConfig, messages: JSONArray, onThought: ((String) -> Unit)?, onTokenChunk: (String) -> Unit): String {
+            thoughts.forEach { onThought?.invoke(it) }
             actionCalls += llm to last(messages)
             systemPrompts += messages.getJSONObject(0).getString("content")
             return acts(actionCalls.size).also(onTokenChunk)
@@ -218,6 +222,51 @@ class TaskLoopTest {
         actionCalls.clear()
         settings = settings.copy(showThoughts = false)
         brain().onUserUtterance("로그인해 줘")
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), progress)
+    }
+
+    @Test
+    fun whatTheScreenAlreadySettlesIsDoneInOneReply() = runTest {
+        look = ByteArray(1000)
+        acts = { n -> if (n == 1) (1..9).joinToString("\n") { "click $it 5" } else "done \"끝\"" }
+        brain().onUserUtterance("계산기에 1부터 9까지 눌러 줘")
+        advanceUntilIdle()
+        assertEquals("no more than six without a look", (1..6).map { "click $it 5" }, executed)
+        assertTrue(actionCalls[1].second, "`click 6 5` were NOT carried out, because they were more than 6" in actionCalls[1].second)
+    }
+
+    @Test
+    fun theRestOfAReplyIsLeftOutOnceTheScreenIsAnother() = runTest {
+        look = ByteArray(1000)
+        onAction = { if (it.verb == "click") look = ByteArray(1000) { i -> if (i < 20) 99 else 0 } } // 2 % of it
+        acts = { n -> if (n == 1) "click 1 5\nclick 2 5" else "done \"끝\"" }
+        brain().onUserUtterance("둘 다 눌러 줘")
+        advanceUntilIdle()
+        assertEquals(listOf("click 1 5"), executed)
+        assertTrue(actionCalls[1].second, "because the screen has changed" in actionCalls[1].second)
+    }
+
+    @Test
+    fun aGameIsPlayedWithoutLookingInBetween() = runTest {
+        look = ByteArray(1000)
+        onAction = { look = ByteArray(1000) { executed.size.toByte().times(40).toByte() } }
+        acts = { n -> if (n <= 4) "play\nclick 1 5\nhold 2 5 300\nclick 1 5" else "done \"끝\"" }
+        brain().onUserUtterance("게임 해 줘")
+        advanceUntilIdle()
+        assertEquals("the same touches again are no loop", 12, executed.size)
+        assertFalse(actionCalls[1].second, "NOT carried out" in actionCalls[1].second)
+    }
+
+    @Test
+    fun thoughtsAreShownOnlyWhenWanted() = runTest {
+        thoughts = listOf("Looking for the button")
+        brain().onUserUtterance("눌러 줘")
+        advanceUntilIdle()
+        assertTrue(progress.toString(), "💭 Looking for the button" in progress)
+        progress.clear()
+        settings = settings.copy(showThoughts = false)
+        brain().onUserUtterance("눌러 줘")
         advanceUntilIdle()
         assertEquals(emptyList<String>(), progress)
     }

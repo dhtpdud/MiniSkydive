@@ -285,7 +285,7 @@ object ActionParser {
 
         return try {
             when (verbRaw) {
-                "noop", "standby" -> ActionCommand(verb = verbRaw, raw = line)
+                "noop", "standby", "play" -> ActionCommand(verb = verbRaw, raw = line)
                 "remember" -> { // `remember "text"`, `remember skill "text"`, or `remember M3 "text"` to replace M3
                     val rest = line.drop(tokens[0].length).trim()
                     val id = NOTE_ID.find(rest)?.value.orEmpty()
@@ -301,6 +301,10 @@ object ActionParser {
                 }
                 "escalate", "find_old" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
+                "hold" -> { // a finger that stays down, mostly in games
+                    val ms = (pos.getOrNull(2)?.removeSuffix("ms")?.toFloatOrNull()?.roundToInt() ?: 650).coerceIn(60, 5000)
+                    ActionCommand(verb = "hold", raw = line, x = pos[0].trim(',').toFloat(), y = pos[1].trim(',').toFloat(), ms = ms)
+                }
                 "wait", "sleep" -> {
                     // `wait rest`: until the user has finished their sentence, which ends any wait
                     val ms = if (pos.firstOrNull().equals("rest", ignoreCase = true)) 4000 else (pos.firstOrNull()?.toFloatOrNull()?.roundToInt() ?: 350).coerceIn(0, 5000)

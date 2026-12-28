@@ -327,6 +327,7 @@ class SkydiveMobileBrainTest {
             override fun streamAction(
                 llm: LlmConfig,
                 messages: JSONArray,
+                onThought: ((String) -> Unit)?,
                 onTokenChunk: (String) -> Unit,
             ): String {
                 fastTurn++
@@ -411,6 +412,7 @@ class SkydiveMobileBrainTest {
             override fun streamAction(
                 llm: LlmConfig,
                 messages: JSONArray,
+                onThought: ((String) -> Unit)?,
                 onTokenChunk: (String) -> Unit,
             ): String {
                 val out = "say \"我看到你正在查看微信主页，顶部有搜索栏。\"\ndone \"已描述内容\"\n"
@@ -519,6 +521,7 @@ class SkydiveMobileBrainTest {
             override fun streamAction(
                 llm: LlmConfig,
                 messages: JSONArray,
+                onThought: ((String) -> Unit)?,
                 onTokenChunk: (String) -> Unit,
             ): String {
                 val out = "open_app \"微信\"\n"

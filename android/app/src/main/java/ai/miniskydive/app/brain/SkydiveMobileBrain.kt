@@ -304,6 +304,7 @@ class SkydiveMobileBrain(
         var plan = ""
         var previous = ""
         var lastAction: ActionCommand? = null
+        var leftOut = ""
         val signatures = mutableListOf<String>()
         val screens = mutableListOf<ScreenSnapshot?>() // on which each of them was chosen, null = doing it again gets nowhere anyway
         val sinceCheck = mutableListOf<Pair<ActionCommand, Boolean>>() // command, worked
@@ -374,13 +375,14 @@ class SkydiveMobileBrain(
             val misnamed = renamed.any { !it.second }
             val repeatsLaunch = renamed.isEmpty() && commands.firstOrNull { it.verb == "open_app" || it.verb == "open_url" }
                 ?.let { it.raw == signatures.lastOrNull() } == true
+            leftOut = ""
             val results = when {
                 misnamed -> emptyList()
                 repeatsLaunch -> {
                     delay(900L) // it has just been opened: give it time instead of opening it again
                     emptyList()
                 }
-                else -> execute(commands, screen, settings)
+                else -> execute(commands, screen, settings) { leftOut = it }
             }
             val noted = renamed + commands.filter { it.verb in NOTE_VERBS && it !in renaming }
                 .map { changeNotes(it, shownRoutes, instructions, seenOld, changed) }
@@ -394,7 +396,8 @@ class SkydiveMobileBrain(
             if (actions.isNotEmpty()) {
                 lastAction = actions.last()
                 signatures += actions.joinToString("|") { it.raw }
-                screens += screen.takeIf { results.all { (cmd, ok) -> ok && (cmd.verb in REPEATED_VERBS || cmd.verb == "wait") } }
+                val playing = commands.any { it.verb == "play" }
+                screens += screen.takeIf { results.all { (cmd, ok) -> ok && (playing || cmd.verb in REPEATED_VERBS || cmd.verb == "wait") } }
                 waits = 0
             } else if (results.isNotEmpty()) {
                 waits++
@@ -411,7 +414,7 @@ class SkydiveMobileBrain(
             val planning = repeated || escalated || done != null || (results.isEmpty() && !(onlyUnseen && burst < MAX_FAST_BURST)) ||
                 (!deep && (burst >= MAX_FAST_BURST || step - plannedAt >= 3 * MAX_FAST_BURST / 2))
             if (!planning) {
-                previous = describe(noted + results)
+                previous = describe(noted + results) + leftOut
                 continue
             }
 
@@ -447,7 +450,7 @@ class SkydiveMobileBrain(
                 else -> ""
             }
             memory.appendUser(
-                "[MODE: SLOW_REFLECT]\nUser goal: $goal\nExecuted since the last check: ${describe(sinceCheck.takeLast(40)).ifEmpty { "nothing" }}\n" +
+                "[MODE: SLOW_REFLECT]\nUser goal: $goal\nExecuted since the last check: ${describe(sinceCheck.takeLast(40)).ifEmpty { "nothing" }}$leftOut\n" +
                     (commands.firstOrNull { it.verb == "escalate" }?.let { "Handed over to you because: ${it.text}\n" }.orEmpty()) +
                     (if (warning.isEmpty()) "" else "WARNING: $warning\n") +
                     "Inspect the latest phone screenshot (${after.width}x${after.height} px) and return JSON ONLY: " +
@@ -547,14 +550,25 @@ class SkydiveMobileBrain(
             }
         }
         val parser = LineActionParser()
-        val reply = withContext(ioDispatcher) { transport.streamAction(llm, messages) { chunk -> take(parser.feed(chunk)) } }
+        val onThought: ((String) -> Unit)? = if (settingsProvider().showThoughts) ::showThought else null
+        val reply = withContext(ioDispatcher) { transport.streamAction(llm, messages, onThought) { chunk -> take(parser.feed(chunk)) } }
         take(parser.flush())
         return commands to reply.trim()
     }
 
-    /** Runs the commands that touch the phone, up to the first one whose result has to be seen. True = it worked. */
-    private suspend fun execute(commands: List<ActionCommand>, screen: ScreenSnapshot, settings: AgentSettings): List<Pair<ActionCommand, Boolean>> {
+    /**
+     * Runs the commands that touch the phone, up to the first one whose result has to be seen. True = it worked.
+     * `leftOut` gets what the model has to know when others came after that one.
+     */
+    private suspend fun execute(
+        commands: List<ActionCommand>,
+        screen: ScreenSnapshot,
+        settings: AgentSettings,
+        leftOut: (String) -> Unit,
+    ): List<Pair<ActionCommand, Boolean>> {
         val results = mutableListOf<Pair<ActionCommand, Boolean>>()
+        val playing = commands.any { it.verb == "play" }
+        fun touches(cmd: ActionCommand) = !cmd.isOverlay && cmd.verb !in TALK_VERBS && cmd.verb != "wait"
         for ((i, cmd) in commands.withIndex()) {
             currentCoroutineContext().ensureActive()
             // `standby` may only be about sound; `done "resting"` is what the prompt asks for when the user wants rest.
@@ -570,15 +584,34 @@ class SkydiveMobileBrain(
                 STEP_NAMES[cmd.verb]?.let { bridge.onProgress("▶ ${bridge.getString(it)} ${cmd.keys.joinToString(" ")}".trim()) }
             }
             val target = if (cmd.verb == "open_app") withContext(ioDispatcher) { notes?.quickOpen(cmd.text) } else null
-            results += cmd to bridge.executeAction(if (target == null) cmd else cmd.copy(target = target), screen)
+            val ok = bridge.executeAction(if (target == null) cmd else cmd.copy(target = target), screen)
+            results += cmd to ok
             val next = commands.getOrNull(i + 1)
+            if (next?.verb == "wait") continue
+            val follower = commands.drop(i + 1).firstOrNull(::touches)
+            // Focus an input field, type into it and send: these three belong together.
+            val focused = ok && cmd.verb == "click" && next?.verb == "type"
+            val sent = ok && cmd.verb == "type" && next?.verb == "press" && next.keys.any { it in ENTER_KEYS }
+            val again = ok && cmd.verb in REPEATED_VERBS && follower?.raw == cmd.raw || follower != null && setOf(cmd.verb, follower.verb).all { it in STROKES }
+            val done = results.count { (it, _) -> touches(it) }
             when {
-                next?.verb == "wait" -> Unit
-                // Focus an input field, type into it and send: these three belong together.
-                cmd.verb == "click" && next?.verb == "type" -> delay(300L)
-                cmd.verb == "type" && next?.verb == "press" && next.keys.any { it in ENTER_KEYS } -> delay(160L)
+                playing && ok && follower != null && done < MAX_PLAYED -> continue // a game does not stand still meanwhile
+                playing -> break
+                focused -> delay(300L)
+                sent -> delay(160L)
                 else -> {
                     delay(SETTLE_MS[cmd.verb] ?: 420L)
+                    val why = when {
+                        follower == null -> break
+                        !ok -> "it failed"
+                        done >= MAX_PER_REPLY -> "they were more than $MAX_PER_REPLY"
+                        again -> continue
+                        cmd.verb in OPENING_VERBS -> "what it opens has not been seen yet"
+                        // The model chose them without seeing what this one did.
+                        bridge.captureScreen()?.looksDifferent(screen, SCREEN_CHANGED) == false -> continue
+                        else -> "the screen has changed"
+                    }
+                    leftOut("; the lines after `${cmd.raw}` were NOT carried out, because $why")
                     break
                 }
             }
@@ -724,12 +757,17 @@ class SkydiveMobileBrain(
         const val SHOWN_ROUTES_BYTES = 4096
         val LOOKUP_VERBS = setOf("open_skill", "find_old") // the model needs their result before it can go on
         val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old", "quick_open")
+        const val MAX_PER_REPLY = 6
+        const val MAX_PLAYED = 5
+        const val SCREEN_CHANGED = 0.02 // less may be only a key's highlight, or the digits it has typed
+        val OPENING_VERBS = setOf("open_app", "open_url")
+        val STROKES = setOf("stroke", "circle", "ellipse")
         val REPEATED_VERBS = setOf("press", "scroll") // doing one again gets further, as long as the screen changes
 
         /** The other actions show by themselves what they do. */
         val STEP_NAMES = mapOf(
             "click" to R.string.step_click, "double_click" to R.string.step_double_click, "right_click" to R.string.step_right_click,
-            "drag" to R.string.step_drag, "scroll" to R.string.step_scroll, "type" to R.string.step_type, "press" to R.string.step_press,
+            "hold" to R.string.step_right_click, "drag" to R.string.step_drag, "scroll" to R.string.step_scroll, "type" to R.string.step_type, "press" to R.string.step_press,
         )
         val POINT = Regex("[\\d.]+[\\s,]+[\\d.]+") // the Windows app points at a window instead of `here`
         val WEB_ADDRESS = Regex("https?://[^\\s/\"]+\\S*", RegexOption.IGNORE_CASE)
@@ -741,7 +779,7 @@ class SkydiveMobileBrain(
          * shortcut: a thought that names it without quotation marks shows it, mask by the typed commands once that is seen to happen.
          */
         fun withoutTyped(thought: String) = if (TYPING.containsMatchIn(thought)) QUOTED.replace(thought, "…") else thought
-        val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate")
+        val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate", "play")
         val ENTER_KEYS = setOf("enter", "return", "search")
         val SETTLE_MS = mapOf(
             "click" to 320L, "double_click" to 320L, "right_click" to 320L, "type" to 240L, "open_app" to 1300L, "open_url" to 1300L,
@@ -758,12 +796,17 @@ class SkydiveMobileBrain(
             "or reply with `say \"...\"` (or `label X Y \"...\"` when the text belongs at a place on the screen) + `done`, " +
             "or `standby` + `done \"resting\"` when the user wants you to stop or rest, " +
             "or `remember`/`forget` lines + `done \"saved\"` when that is all the user asks for"
-        const val FAST_OUTPUT = "If the goal is visibly achieved, emit `done \"brief summary\"`. Otherwise emit exactly one action " +
-            "(with `standby` on the line before it if sound will play), $NO_ACTION_OUTPUT, " +
+        const val GAME_TOUCHES = "in a real-time game `play` and up to $MAX_PLAYED touches after it"
+        const val FAST_OUTPUT = "If the goal is visibly achieved, emit `done \"brief summary\"`. Otherwise emit the next action " +
+            "(with `standby` on the line before it if sound will play; $GAME_TOUCHES) and, on the lines after it, those that this screenshot " +
+            "already settles, up to $MAX_PER_REPLY in all: `type` into the field you tap, the other keys, fields and boxes in view, the same " +
+            "`scroll` again to go far. Stop before one whose target is not in view yet or depends on what comes up, and give one that sends, " +
+            "submits, pays or deletes a reply of its own; $NO_ACTION_OUTPUT, " +
             "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you. No thinking or prose."
         const val SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
         const val DEEP_OUTPUT = "Think first. If the goal is visibly achieved, emit `done \"brief summary\"`. Otherwise emit exactly one action " +
-            "(with `standby` on the line before it if sound will play, and `wait MS` on the line after it if its result takes time), " +
+            "(with `standby` on the line before it if sound will play, and `wait MS` on the line after it if its result takes time; $GAME_TOUCHES; " +
+            "the keys of a keypad or calculator, up to $MAX_PER_REPLY in one reply), " +
             "$NO_ACTION_OUTPUT. No prose."
 
         const val SCREEN_STILL = 0.005 // less is a caret, clock or spinner

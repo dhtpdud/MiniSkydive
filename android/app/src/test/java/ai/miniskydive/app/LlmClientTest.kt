@@ -211,6 +211,29 @@ class LlmClientTest {
     }
 
     @Test
+    fun claudeTellsTheTitlesOfItsThoughtsUntilAModelRefusesThat() {
+        val events = listOf(
+            """{"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Finding the""" + " button\\nChecking it\"}}",
+            """{"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 5 6"}}""",
+        )
+        val client = client { body ->
+            if (body.getString("model") == "old" && body.has("thinking")) Triple(400, "application/json", """{"error": {"message": "thinking.display: unknown"}}""")
+            else Triple(200, "text/event-stream", events.joinToString("") { "data: $it\n\n" })
+        }
+        val thoughts = mutableListOf<String>()
+        val llm = LlmConfig("https://api.anthropic.com/v1", "claude-opus-5-6", "key", effort = "high")
+        assertEquals("click 5 6", client.streamAction(llm, messages, { thoughts += it }) {})
+        assertEquals(listOf("Finding the button", "Checking it"), thoughts)
+        assertEquals("titles", requests[0].second.getJSONObject("thinking").getString("display"))
+        assertEquals("thinking-display-titles-2026-12-01", requests[0].first.header("anthropic-beta"))
+        client.streamAction(llm, messages) {}
+        assertFalse("nobody wants to see them", requests[1].second.has("thinking"))
+        client.streamAction(llm.copy(model = "old"), messages, {}) {}
+        assertEquals(listOf(true, false), requests.drop(2).map { it.second.has("thinking") })
+        assertEquals("it keeps its effort", "high", requests.last().second.getJSONObject("output_config").getString("effort"))
+    }
+
+    @Test
     fun aRefusalIsAnErrorAndNotAShortAnswer() {
         val refusal = """data: {"type": "message_delta", "delta": {"stop_reason": "refusal"}}"""
         val client = client { Triple(200, "text/event-stream", "$refusal\n\n") }
