@@ -107,8 +107,8 @@ def test_what_nobody_presses_by_name_is_left_out():
     frame = [_c("최소화", 820, 1, 60, 40), _c("최대화", 880, 1, 60, 40), _c("닫기", 940, 1, 60, 40)]
     dialog = _c("닫기", 570, 201, 30, 30, window=2)  # alone in its corner
     link = _c("Donate", 100, 100, 70, 26, kind="link")
-    kept = [dialog, link, _c("", kind="field"), _c("row 1", 0, 300, 900, 30, kind="row"), _c("star", 5, 305, 20, 20)]
-    left_out = [*frame, _c("Donate", 100, 100, 71, 27, kind="listitem"), _c("Pay", enabled=False), _c(""), _c("Skip", w=2, h=2)]
+    kept = [dialog, link, _c("News", 0, 50, 200, 30, kind="tab"), _c("", kind="field"), _c("row 1", 0, 300, 900, 30, kind="row"), _c("star", 5, 305, 20, 20)]
+    left_out = [*frame, _c("Donate", 100, 100, 71, 27, kind="listitem"), _c("Pay", enabled=False), _c(""), _c("Skip", w=2, h=2), _c("닫기", 170, 55, 20, 20)]
     found = [dialog, *frame, left_out[3], link, *kept[2:], *left_out[4:]]
     assert useful(found, {1: PLACE, 2: (200, 200, 400, 300)}) == kept
 
@@ -272,6 +272,12 @@ def test_a_window_that_does_not_answer_is_not_asked_all_the_time(tmp_path, windo
     screen = windows(slow=(1,))
     done, _llm = _run(tmp_path, [f"click {n}0 10\n" for n in range(1, 7)])
     assert len(done) == 6 and screen.asked == [1, 1]
+    # One slow page now and then is no reason to give up on a browser, which has one window for all its pages
+    screen, asked = windows(_c("보내기", 600)), []
+    tell = screen.read
+    screen.read = lambda window, **more: asked.append(window) or (None if len(asked) % 2 else tell(window))
+    _run(tmp_path / "now and then", [f"click {n}0 10\n" for n in range(1, 9)])
+    assert len(asked) >= 8
 
 
 def test_half_a_sentence_presses_nothing_that_cannot_be_undone(tmp_path, windows):

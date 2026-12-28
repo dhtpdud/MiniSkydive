@@ -55,8 +55,11 @@ def _title_buttons(controls: list[Control], windows: dict[int, _Rect]) -> set[in
 
 
 def useful(controls: list[Control], windows: dict[int, _Rect]) -> list[Control]:
-    """Without what nobody presses by its name: greyed out, too small to be seen, nameless, of the window frame, or only around a link."""
+    """Without what nobody presses by its name: greyed out, too small to be seen, nameless, of the window frame or a tab, or only around a link."""
     frame = _title_buttons(controls, windows)
+    tabs = [c for c in controls if c.kind == "tab"]
+    # Else the X of a tab is the only "Close" there is, and it closes the page
+    frame |= {id(c) for c in controls if c.kind == "button" and any(c.window == tab.window and _is_in(c, tab.bounds) for tab in tabs)}
 
     def wraps(n: int) -> bool:
         for m in range(n + 1, min(n + 50, len(controls))):  # what is in it follows it

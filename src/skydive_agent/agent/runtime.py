@@ -222,7 +222,7 @@ class SkyDiveRuntime:
         self._reading: asyncio.Task[list[uia.Control] | None] | None = None  # of them, since the last screenshot
         self._read: list[uia.Control] | None = None  # by the last one
         self._read_at = -math.inf
-        self._unread: Counter[int] = Counter()  # how often a window has not told them in time
+        self._unread: Counter[int] = Counter()  # how often in a row a window has not told them in time
         self._initial_frame_recorded: bool = False
         self._frame_seq: int = getattr(self.history, "last_frame_seq", 0)
         if self.cfg.context.restore_recent_memory and hasattr(self.history, "build_startup_digest"):
@@ -659,10 +659,12 @@ class SkyDiveRuntime:
         """Read what can be pressed, while the screenshot is taken."""
         def read() -> list[uia.Control] | None:
             window = self.own_window()
-            if not window or self._unread[window] > 1:  # not again in this task, or every step waits for it in vain
+            missed = self._unread[window]
+            if not window or (missed > 1 and missed % 8):  # only now and then, or every step waits for it in vain
+                self._unread[window] += 1
                 return None
             found = read_controls(window, self.is_own)
-            self._unread[window] += found is None
+            self._unread[window] = missed + 1 if found is None else 0
             return found
 
         if self._reads_controls:
