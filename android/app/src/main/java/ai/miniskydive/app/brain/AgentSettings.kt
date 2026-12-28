@@ -73,7 +73,7 @@ data class AgentProfile(
     val deep: Boolean = false, // the acting model alone
     val actingId: String = "", // unknown = the first one
     val planningId: String = "", // unknown = the same as the acting one
-    val useFor: String = "", // only kept for the desktop app, whose default agent gives jobs to the others by it
+    val useFor: String = "", // the default agent gives jobs to the others by it
     val instructions: String = "",
 )
 
@@ -94,6 +94,7 @@ data class AgentSettings(
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,
     val showThoughts: Boolean = true,
+    val maxAgents: Int = 3, // sub-agents at work at once, 0 = none
     val captions: Boolean = true, // what was heard, and short answers
     val touchMarks: Boolean = true,
     val ignoreSpeaker: Boolean = false,
@@ -221,7 +222,7 @@ object SettingsFile {
         "common_instructions" to ANY, "asr_mode" to WORD_OR_BLANK, "asr_endpoint" to ANY, "asr_model" to ANY,
         "asr_api_key" to ANY, "wake_enabled" to SWITCH, "wake_words" to ANY,
         "wake_idle" to Regex("\\d{1,4}(\\.\\d+)?"), "wake_standby" to SWITCH, "capture_max_edge" to ANY, "capture_jpeg_quality" to ANY,
-        "theme" to Regex("auto|light|dark|glass"), "ui_language" to Regex("[\\w-]+"),
+        "max_agents" to Regex("[0-9]{0,2}"), "theme" to Regex("auto|light|dark|glass"), "ui_language" to Regex("[\\w-]+"),
     )
     private val SWITCHES = listOf("keep_requests", "show_thoughts", "route_replies_to_captions", "virtual_cursor", "ignore_speaker")
     val CAPTURE_EDGES = 640..3840
@@ -247,6 +248,7 @@ object SettingsFile {
             .put("route_min_actions", s.routeMinActions)
             .put("route_max_mb", s.routeMaxMb)
             .put("show_thoughts", s.showThoughts)
+            .put("max_agents", s.maxAgents.toString())
             .put("route_replies_to_captions", s.captions)
             .put("virtual_cursor", s.touchMarks)
             .put("ignore_speaker", s.ignoreSpeaker) // the desktop app chooses an output device instead, and knows no such key
@@ -336,6 +338,7 @@ object SettingsFile {
             routeMinActions = f.optInt("route_min_actions", current.routeMinActions).coerceAtLeast(1),
             routeMaxMb = f.optInt("route_max_mb", current.routeMaxMb).coerceIn(1, 100),
             showThoughts = f.optBoolean("show_thoughts", current.showThoughts),
+            maxAgents = text("max_agents", "").toIntOrNull()?.coerceAtMost(AgentTeam.MOST_AGENTS) ?: current.maxAgents,
             captions = f.optBoolean("route_replies_to_captions", current.captions),
             touchMarks = f.optBoolean("virtual_cursor", current.touchMarks),
             ignoreSpeaker = f.optBoolean("ignore_speaker", current.ignoreSpeaker),

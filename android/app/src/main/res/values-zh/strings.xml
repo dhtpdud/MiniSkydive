@@ -102,6 +102,16 @@
     <string name="lbl_agent">智能体</string>
     <string name="desc_default_agent">您直接对话的智能体。</string>
     <string name="section_agents">智能体配置</string>
+    <string name="section_helpers">子智能体</string>
+    <string name="desc_helpers">默认智能体把网上的查找工作交给它们。它们在看不见的网页里工作，不占用屏幕，完成后告诉您结果。网页里没有您的登录信息。</string>
+    <string name="lbl_max_agents">允许的最大子智能体数</string>
+    <string name="desc_max_agents">可以同时工作的子智能体数量。设为 0 则不调用。</string>
+    <string name="opt_agents">%1$d 个</string>
+    <string name="lbl_made_agent">AI 创建的智能体：%1$s</string>
+    <string name="lbl_use_for">适用场景</string>
+    <string name="ph_use_for">例如：简单查询和比价</string>
+    <string name="desc_use_for">默认智能体为任务选择智能体时会参考这句话。</string>
+    <string name="state_helpers">后台有 %1$d 个智能体在工作</string>
     <string name="lbl_edited_agent">正在编辑的智能体</string>
     <string name="mark_default">（默认）</string>
     <string name="btn_add_agent">添加智能体</string>

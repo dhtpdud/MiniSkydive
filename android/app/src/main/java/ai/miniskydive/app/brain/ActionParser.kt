@@ -181,7 +181,7 @@ object ActionParser {
             parseLine(line)?.takeIf { NOTHING_ELSE.matches(LEADING_BULLET_RE.replace(line.trim(), "").trim()) } ?: return emptyList()
         }
 
-    private val TEXT_VERBS = setOf("say", "speak", "type", "input", "open_app", "launch", "open_url", "browse", "done", "finish", "escalate")
+    private val TEXT_VERBS = setOf("say", "speak", "type", "input", "open_app", "launch", "open_url", "browse", "done", "finish", "escalate", "background")
     private val QUOTING_VERBS = setOf("remember", "caption", "label") // those may have something before or after the text
     private val QUOTE = Regex("(?<!\\\\)\"")
     private val TEXT_BEGINS = Regex("^(?:(?:skill|[MS]\\d+|[-\\d.,()]+|\\w+=\\S+)\\s+)*\"", RegexOption.IGNORE_CASE)
@@ -299,7 +299,7 @@ object ActionParser {
                     val what = pos.drop(1).joinToString(" ").trim()
                     if (names.isEmpty() || what.isEmpty()) null else ActionCommand(verb = verbRaw, raw = line, keys = names, text = what)
                 }
-                "escalate", "find_old" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
+                "escalate", "find_old", "background" -> ActionCommand(verb = verbRaw, raw = line, text = pos.joinToString(" "))
                 "clear" -> ActionCommand(verb = "clear", raw = line, isOverlay = true)
                 "hold" -> { // a finger that stays down, mostly in games
                     val ms = (pos.getOrNull(2)?.removeSuffix("ms")?.toFloatOrNull()?.roundToInt() ?: 650).coerceIn(60, 5000)

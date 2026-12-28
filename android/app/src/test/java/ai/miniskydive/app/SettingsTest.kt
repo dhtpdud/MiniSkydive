@@ -2,6 +2,7 @@ package ai.miniskydive.app
 
 import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AgentTeam
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.CLAUDE_CODE
 import ai.miniskydive.app.brain.LlmProfile
@@ -291,6 +292,6 @@ class SettingsTest {
         val here = AgentSettings(profiles = listOf(LlmProfile(id = "here", name = "H", url = "https://h.example/v1", model = "m")))
         val (live, skipped) = SettingsFile.read(file("live", "", profile("live", "wss://x.example", "gemini_live")), here)
         assertEquals(1, skipped)
-        assertEquals("a file with nothing but realtime profiles takes no agent away", here.copy(language = "ko"), live)
+        assertEquals("a file with nothing but realtime profiles takes no agent away", here.copy(language = "ko", maxAgents = AgentTeam.MOST_AGENTS), live)
     }
 }

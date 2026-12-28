@@ -102,6 +102,16 @@
     <string name="lbl_agent">에이전트</string>
     <string name="desc_default_agent">내가 말을 걸면 이 에이전트가 듣고 일합니다.</string>
     <string name="section_agents">에이전트 프로필</string>
+    <string name="section_helpers">하위 에이전트</string>
+    <string name="desc_helpers">기본 에이전트가 웹에서 찾아볼 일을 맡깁니다. 보이지 않는 웹 페이지에서 일하므로 화면을 차지하지 않고, 끝나면 결과를 알려 줍니다. 그 페이지에는 로그인되어 있지 않습니다.</string>
+    <string name="lbl_max_agents">허용할 최대 하위 에이전트 수</string>
+    <string name="desc_max_agents">동시에 일할 수 있는 수입니다. 0이면 부르지 않습니다.</string>
+    <string name="opt_agents">%1$d개</string>
+    <string name="lbl_made_agent">AI가 만든 에이전트: %1$s</string>
+    <string name="lbl_use_for">이럴 때 사용</string>
+    <string name="ph_use_for">예: 간단한 검색과 가격 확인</string>
+    <string name="desc_use_for">기본 에이전트가 일을 맡길 하위 에이전트를 고를 때 읽습니다.</string>
+    <string name="state_helpers">백그라운드 작업 %1$d개</string>
     <string name="lbl_edited_agent">편집할 에이전트</string>
     <string name="mark_default">(기본)</string>
     <string name="btn_add_agent">에이전트 추가</string>

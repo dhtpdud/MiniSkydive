@@ -176,15 +176,6 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Of a much smaller copy, which is enough to notice changes. */
-    private fun brightness(picture: Bitmap): ByteArray {
-        val small = Bitmap.createScaledBitmap(picture, (picture.width / 8).coerceAtLeast(1), (picture.height / 8).coerceAtLeast(1), true)
-        val pixels = IntArray(small.width * small.height)
-        small.getPixels(pixels, 0, small.width, 0, 0, small.width, small.height)
-        if (small !== picture) small.recycle()
-        return ByteArray(pixels.size) { i -> ((Color.red(pixels[i]) * 77 + Color.green(pixels[i]) * 150 + Color.blue(pixels[i]) * 29) shr 8).toByte() }
-    }
-
     suspend fun performCommand(
         cmd: ActionCommand,
         snap: ScreenSnapshot?,
@@ -610,6 +601,15 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
             "相机" to listOf("com.android.camera", "com.huawei.camera"),
             "相册" to listOf("com.google.android.apps.photos", "com.android.gallery3d"),
         )
+
+        /** Of a much smaller copy, which is enough to notice changes. */
+        fun brightness(picture: Bitmap): ByteArray {
+            val small = Bitmap.createScaledBitmap(picture, (picture.width / 8).coerceAtLeast(1), (picture.height / 8).coerceAtLeast(1), true)
+            val pixels = IntArray(small.width * small.height)
+            small.getPixels(pixels, 0, small.width, 0, 0, small.width, small.height)
+            if (small !== picture) small.recycle()
+            return ByteArray(pixels.size) { i -> ((Color.red(pixels[i]) * 77 + Color.green(pixels[i]) * 150 + Color.blue(pixels[i]) * 29) shr 8).toByte() }
+        }
 
         fun annotateCrosshairOnJpeg(snapshot: ScreenSnapshot, frameX: Float, frameY: Float, jpegQuality: Int): ScreenSnapshot {
             val src = BitmapFactory.decodeByteArray(snapshot.jpegBytes, 0, snapshot.jpegBytes.size) ?: return snapshot

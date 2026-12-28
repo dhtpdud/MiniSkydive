@@ -3,6 +3,7 @@ package ai.miniskydive.app.ui
 import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AgentTeam
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.EFFORTS
@@ -39,12 +40,12 @@ import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
-import java.io.IOException
 
 /** The cards with the settings. Everything changes only `draft` until the user saves. Create it in `onCreate`. */
 class SettingsForm(
@@ -75,7 +76,7 @@ class SettingsForm(
     private val importFrom = ui.registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::import) }
 
     fun addTo(root: LinearLayout) {
-        listOf(defaultAgentCard(), agentCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
+        listOf(defaultAgentCard(), agentCard(), helperCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
         show()
     }
 
@@ -217,6 +218,12 @@ class SettingsForm(
         }
         showers += { delete.visibility = if (draft.agents.size > 1) View.VISIBLE else View.GONE }
         addView(rowOf(add, duplicate, delete))
+        for (made in AgentTeam.made.values.toList()) if (draft.agents.none { it.name == made.name }) {
+            val keep = ui.actionChip(ui.getString(R.string.btn_add_agent)) { change { append(made) } }
+            addView(labeled(ui.getString(R.string.lbl_made_agent, made.name), keep, made.useFor).also { row ->
+                showers += { row.visibility = if (draft.agents.any { it.name == made.name }) View.GONE else View.VISIBLE }
+            })
+        }
         addView(text(R.string.lbl_profile_name, { "" }, { editedAgent.name }) {
             edit(editedAgent.copy(name = draft.freeAgentName(it.trim().ifEmpty { method(editedAgent) }, exceptId = editedAgent.id)))
         })
@@ -236,8 +243,17 @@ class SettingsForm(
                 info = ui.getString(R.string.desc_planning),
             ) { edit(editedAgent.copy(planningId = if (it == 0) "" else draft.profiles[it - 1].id)) })
         })
+        addView(text(R.string.lbl_use_for, { ui.getString(R.string.ph_use_for) }, { editedAgent.useFor }, info = ui.getString(R.string.desc_use_for)) {
+            edit(editedAgent.copy(useFor = it.trim()))
+        })
         addView(text(R.string.lbl_common_instructions, { ui.getString(R.string.ph_common_instructions) }, { editedAgent.instructions }, lines = 4) {
             edit(editedAgent.copy(instructions = it.trim()))
+        })
+    }
+
+    private fun helperCard() = ui.sectionCard(ui.getString(R.string.section_helpers), ui.getString(R.string.desc_helpers)).apply {
+        addView(number(R.string.lbl_max_agents, R.string.opt_agents, (0..AgentTeam.MOST_AGENTS).toList(), { draft.maxAgents }, ui.getString(R.string.desc_max_agents)) {
+            draft = draft.copy(maxAgents = it)
         })
     }
 
@@ -549,8 +565,8 @@ class SettingsForm(
         return labeled(label, value, info)
     }
 
-    private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, set: (Int) -> Unit) =
-        choice(label, { options.map { ui.getString(format, it) } }, { options.indexOf(get()) }, { ui.getString(format, get()) }) { set(options[it]) }
+    private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, info: String = "", set: (Int) -> Unit) =
+        choice(label, { options.map { ui.getString(format, it) } }, { options.indexOf(get()) }, { ui.getString(format, get()) }, info) { set(options[it]) }
 
     private fun switch(label: Int, get: () -> Boolean, info: Int? = null, set: (Boolean) -> Unit): View {
         val toggle = Switch(ui).apply { contentDescription = ui.getString(label) }
@@ -559,10 +575,13 @@ class SettingsForm(
         return labeled(label, toggle, info?.let(ui::getString).orEmpty())
     }
 
-    private fun name(label: Int, info: String): View =
-        ui.getString(label).let { if (info.isEmpty()) ui.fieldLabel(it) else ui.withInfo(ui.fieldLabel(it), info) }
+    private fun name(label: Int, info: String): View = name(ui.getString(label), info)
 
-    private fun labeled(label: Int, value: View, info: String = "") = LinearLayout(ui).apply {
+    private fun name(label: String, info: String): View = ui.fieldLabel(label).let { if (info.isEmpty()) it else ui.withInfo(it, info) }
+
+    private fun labeled(label: Int, value: View, info: String = "") = labeled(ui.getString(label), value, info)
+
+    private fun labeled(label: String, value: View, info: String = "") = LinearLayout(ui).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(0, ui.dp(6), 0, ui.dp(6))

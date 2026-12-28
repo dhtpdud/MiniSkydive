@@ -135,6 +135,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             settingsProvider = { settings },
             transport = transport,
             dataDir = noBackupFilesDir,
+            hands = if (HiddenPage.available) ({ HiddenPage(this, { settings.captureMaxEdge to settings.jpegQuality }, main = this) }) else null,
         )
         voiceController = VoiceInputController(
             context = this,
@@ -782,13 +783,22 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         packageName
     }
 
+    private var state = BrainState.IDLE
+    private var helpers = 0
+
+    override fun onHelpers(working: Int) {
+        helpers = working
+        onStateChanged(state)
+    }
+
     override fun onStateChanged(state: BrainState) {
+        this.state = state
         mainHandler.post {
             // Else the keys that the assistant presses would go to the capsule.
             if (isTv && unfolded && brain.isRunning()) closeInputDrawer()
             val busy = state == BrainState.WORKING || state == BrainState.PLANNING
             rootContainer?.keepScreenOn = busy
-            if (busy) cpuLock.acquire(CPU_LOCK_MS) else cpuLock.release()
+            if (helpers > 0) cpuLock.acquire(HELPERS_LOCK_MS) else if (busy) cpuLock.acquire(CPU_LOCK_MS) else cpuLock.release()
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
                 BrainState.LISTENING -> Triple(getString(R.string.state_listening), "#10B981", "#10B981")
@@ -798,10 +808,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 BrainState.PAUSED -> Triple(getString(R.string.state_paused), "#F59E0B", "#F59E0B")
                 BrainState.IDLE -> Triple(getString(R.string.state_idle), "#94A3B8", "#64748B")
             }
-            badge.text = title
+            badge.text = if (helpers > 0) "$title  ⚙ $helpers" else title
+            badge.contentDescription = if (helpers > 0) "$title, ${getString(R.string.state_helpers, helpers)}" else title
             badge.setTextColor(Look.color(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
-            stopButton?.visibility = if (busy) View.VISIBLE else View.GONE
+            stopButton?.visibility = if (busy || helpers > 0) View.VISIBLE else View.GONE
         }
     }
 
@@ -832,6 +843,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
         /** Longer than any answer of the AI takes, see `mostPatientClient`. */
         private const val CPU_LOCK_MS = 15 * 60_000L
+
+        /** Longer than a helper may work on one job. */
+        private const val HELPERS_LOCK_MS = 40 * 60_000L
 
         /** After more than this the user has something else in mind when they unlock the phone. */
         private const val GOES_ON_WITHIN_MS = 10 * 60_000L

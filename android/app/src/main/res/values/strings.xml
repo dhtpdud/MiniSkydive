@@ -103,6 +103,16 @@
     <string name="lbl_agent">Agent</string>
     <string name="desc_default_agent">The one you talk to.</string>
     <string name="section_agents">Agent profiles</string>
+    <string name="section_helpers">Sub-agents</string>
+    <string name="desc_helpers">The default agent has them look things up on the web. They work in web pages you do not see, leave your screen alone and report when they are done. You are not signed in there.</string>
+    <string name="lbl_max_agents">Maximum sub-agents</string>
+    <string name="desc_max_agents">How many may work at the same time. With 0, none is called.</string>
+    <string name="opt_agents">%1$d</string>
+    <string name="lbl_made_agent">Agent made by the AI: %1$s</string>
+    <string name="lbl_use_for">Use it for</string>
+    <string name="ph_use_for">e.g. quick lookups and price checks</string>
+    <string name="desc_use_for">The default agent reads this when it chooses an agent for a job.</string>
+    <string name="state_helpers">%1$d working in the background</string>
     <string name="lbl_edited_agent">Agent to edit</string>
     <string name="mark_default">(default)</string>
     <string name="btn_add_agent">Add agent</string>

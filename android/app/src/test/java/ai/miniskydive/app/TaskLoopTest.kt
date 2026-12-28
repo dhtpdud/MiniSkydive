@@ -4,9 +4,11 @@ import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.ActionParser
 import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AgentTeam
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.Heard
+import ai.miniskydive.app.brain.HelperBridge
 import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.LlmTransport
@@ -59,6 +61,10 @@ class TaskLoopTest {
     private var look = ByteArray(0)
     private var thoughts = emptyList<String>()
     private var onAction: (ActionCommand) -> Unit = {}
+    private val helperCalls = mutableListOf<Pair<LlmConfig, String>>()
+    private var helps: (String) -> String = { "say \"답\"\ndone \"ok\"" }
+    private val working = mutableListOf<Int>()
+    private var pages = 0
     private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
     private val opened = mutableListOf<String>() // what each `open_app` led to
 
@@ -69,6 +75,10 @@ class TaskLoopTest {
         override val isTv get() = onTv
         override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
         override val isLocked get() = locked
+        override fun onHelpers(working: Int) {
+            this@TaskLoopTest.working += working
+        }
+
         override val screenWentOff get() = wentOff()
         override suspend fun awaitScreen() = screen()
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1, look = look)
@@ -104,6 +114,11 @@ class TaskLoopTest {
             thoughts.forEach { onThought?.invoke(it) }
             actionCalls += llm to last(messages)
             systemPrompts += messages.getJSONObject(0).getString("content")
+            if (AgentTeam.HELPER_RULES in systemPrompts.last()) {
+                actionCalls.removeLast()
+                helperCalls += llm to last(messages)
+                return helps(helperCalls.last().second).also(onTokenChunk)
+            }
             return acts(actionCalls.size).also(onTokenChunk)
         }
 
@@ -117,11 +132,35 @@ class TaskLoopTest {
         override fun cancelActiveCall() {}
     }
 
+    private fun page() = object : HelperBridge {
+        private var note = ""
+
+        init {
+            pages++
+        }
+
+        override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
+        override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(2), 576, 1280, 1080, 2400, seq = 1)
+        override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
+            note = "Address of the page: ${cmd.text}"
+            delay(1000L)
+            return cmd.verb == "open_url"
+        }
+
+        override fun takeNotes() = note.also { note = "" }
+        override fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?) {}
+        override fun onAssistantSay(text: String) = error("the team listens")
+        override fun onStateChanged(state: BrainState) {}
+        override fun close() {
+            pages--
+        }
+    }
+
     private fun TestScope.brain(): SkydiveMobileBrain {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return SkydiveMobileBrain(
             bridge, { settings }, transport, scope = TestScope(dispatcher), ioDispatcher = dispatcher,
-            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 },
+            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 }, hands = ::page, newTransport = { transport },
         ).also { it.setLiveListening(true) }
     }
 
@@ -269,6 +308,82 @@ class TaskLoopTest {
         brain().onUserUtterance("눌러 줘")
         advanceUntilIdle()
         assertEquals(emptyList<String>(), progress)
+    }
+
+    @Test
+    fun aJobInTheBackgroundIsReportedOnceTheUserIsNotWaitingForSomethingElse() = runTest {
+        helps = { if ("Step: 1\n" in it) "open_url \"https://shop.example\"" else "say \"3만원\"\ndone \"ok\"" }
+        acts = { n ->
+            when (n) {
+                1 -> "background \"shop.example에서 가격 찾기\"\nsay \"찾아볼게요\"\ndone \"started\""
+                in 2..9 -> "click $n 1"
+                10 -> "done \"끝\""
+                11 -> "background \"다시 찾기\""
+                else -> "say \"3만원이래요\"\ndone \"told\""
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceTimeBy(100)
+        assertEquals(1 to listOf("찾아볼게요"), pages to spoken)
+        assertFalse(brain.isRunning())
+        brain.onUserUtterance("다른 일 해 줘") // while the helper works
+        advanceUntilIdle()
+        assertTrue(helperCalls.any { "Not on the screenshot: Address of the page: https://shop.example" in it.second })
+        assertEquals(listOf("찾아볼게요", "끝", "3만원이래요"), spoken)
+        assertEquals("the other task was not disturbed", 8, executed.size)
+        val told = actionCalls[10].second
+        assertTrue(told, "[MODE: DEEP_ACTION]" in told && "for the request: 가격 알아봐 줘\n1. (completed) shop.example에서 가격 찾기 => 3만원" in told)
+        assertTrue("reports start no new jobs", "not started" in actionCalls[11].second)
+        assertEquals("its pages are closed", 0, pages)
+        assertEquals(0, working.last())
+    }
+
+    @Test
+    fun stopEndsTheHelpersToo() = runTest {
+        helps = { "open_url \"https://a.example\"" }
+        acts = { "background \"일\"\nsay \"해 볼게요\"\ndone \"started\"" }
+        val brain = brain()
+        brain.onUserUtterance("뒤에서 해 줘")
+        advanceTimeBy(500)
+        assertEquals(1, working.last())
+        brain.onUserUtterance("그만")
+        advanceUntilIdle()
+        assertEquals(0 to 0, pages to working.last())
+        assertEquals("nothing is reported", 1, actionCalls.size)
+    }
+
+    @Test
+    fun thePlannerSplitsAJobAmongAgentsAndMakesOne() = runTest {
+        AgentTeam.made.clear()
+        settings = settings.copy(maxAgents = 1, agents = settings.agents + AgentProfile("cheap", "싼 것", deep = true, actingId = "fast", useFor = "간단한 검색"))
+        acts = { n -> if (n == 1) "escalate \"do this in the background\"" else "say \"다 됐어요\"\ndone \"told\"" }
+        plans = { prompt ->
+            if ("[BACKGROUND WORK]" in prompt) verdict(done = true, plan = "say 'x'")
+            else verdict(next = true, plan = "run_agents\\n+ 비교 | Plan | - | 비교 | 표로 답해\\n- [싼 것] 가게 하나\\n- [비교] 가게 둘\\n- [없는 것] 가게 셋")
+        }
+        brain().onUserUtterance("가게 셋 비교해 줘")
+        advanceUntilIdle()
+        assertTrue(systemPrompts[0], "`싼 것`: `Fast` (fast) alone. For: 간단한 검색" in systemPrompts[0])
+        val note = plannerCalls[1].second
+        assertTrue(note, "3 job(s)" in note && "There is no agent of that name" in note)
+        assertEquals(listOf("fast", "plan", "fast"), helperCalls.map { it.first.model })
+        assertEquals("one at a time", 1, working.max())
+        val reports = actionCalls[1].second
+        assertTrue(reports, "3. (completed) [없는 것] 가게 셋 => 답" in reports && "you made the agent(s): 비교." in reports)
+        assertEquals("표로 답해", AgentTeam.made.getValue("비교").instructions)
+    }
+
+    @Test
+    fun whatIsTypedMeanwhileBelongsToTheRunningTask() = runTest {
+        acts = { n -> if (n <= 3) "click $n 1" else "done \"끝\"" }
+        val brain = brain()
+        brain.onUserUtterance("눌러 줘")
+        advanceTimeBy(500)
+        brain.onUserUtterance("빨간 것만")
+        advanceUntilIdle()
+        assertEquals(3, executed.size)
+        assertTrue(actionCalls.last().second, "눌러 줘" in actionCalls.last().second && "- 빨간 것만" in actionCalls.last().second)
     }
 
     @Test
