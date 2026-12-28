@@ -103,6 +103,9 @@ def test_settings_are_shown_and_changed_by_name(app):
     assert app("settings", "set", "keep_requests", "on") == {"keep_requests": True}
     assert app("settings", "set", "route_max_mb", "5") == {"route_max_mb": 5}
     assert app("settings", "set", "wake_words", "자비스, 헤이") == {"wake_words": "자비스, 헤이"}
+    assert app("settings", "set", "history_days", "30") == {"history_days": 30}
+    assert app.client._post_config.call_args.args[0]["history_days"] == 30
+    assert app("settings", "set", "history_days", "0") == {"history_days": 0} and app.saved["history_days"] == 0
     changed = {"theme": "dark", "wake_enabled": False, "keep_requests": True, "route_max_mb": 5, "wake_words": "자비스, 헤이"}
     assert app("settings") == {**before, **changed}
     assert before["task_manager"] == "auto" and before["max_tasks"] == "1"
@@ -118,7 +121,8 @@ def test_settings_are_shown_and_changed_by_name(app):
     ("settings set nothing 1", "no setting 'nothing'. There is: "), ("settings set fast_profile aa", "no setting"),
     ("settings set theme pink", "auto, light, dark, glass"), ("settings set wake_enabled maybe", "on or off"),
     ("settings set task_manager nobody", "There is: Normal, Deep"),
-    ("settings set route_max_mb 99", "1 to 20"), ("settings set wake_idle soon", "wake_idle"),
+    ("settings set route_max_mb 99", "1 to 20"), ("settings set route_max_mb 0", "1 to 20"),
+    ("settings set history_days 9999", "0 = never"), ("settings set history_days -1", "0 = never"), ("settings set wake_idle soon", "wake_idle"),
     ("settings set capture_max_edge 5", "640"), ("profile set nobody --model x", "There is: 오푸스, 빠름"),
     ("profile add 빠름 --url http://x", "taken"), ("profile add new", "--provider or --url"),
     ("profile add new --provider claude", "not one of"), ("profile delete 빠름", "used by: Normal"),

@@ -11,6 +11,8 @@ so the Slow Planner/Verifier can inspect earlier actions AND earlier screens on 
 
 On Windows all of it is encrypted for the signed-in account: each record of the two text files is one line of base64, and
 a screenshot is encrypted as a whole. `read_lines` gives the text. Elsewhere only the user can open the folder.
+
+`delete_older_than` deletes what is older than the user wants to keep.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -44,9 +47,12 @@ _REL_DUR_RE = re.compile(
     r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$",
     re.IGNORECASE,
 )
+# The time of an entry in `history.txt`, of the header there, or of a record in `events.jsonl`
+_ENTRY_TIME_RE = re.compile(rb'(?:\[|=== .* AT |\{[^{]*?"ts_str": ")(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)')
 _INT_RANGE_RE = re.compile(r"^(\d+)\s*(?:-|\.\.)\s*(\d+)$")
 _SEALED = base64.b64encode(MAGIC[:18])
 _MAX_RECORDS = 500  # in a file at the start, because decrypting one takes 0.3 ms however short it is
+_WRITING = threading.RLock()  # several stores write to the desktop's files, and old entries are deleted meanwhile
 
 
 def _seal_line(text: bytes) -> bytes:
@@ -74,13 +80,14 @@ def read_lines(path: Path) -> list[str]:
 
 def _replace(path: Path, before: bytes, after: bytes) -> None:
     """Swap the contents of a file at once, and only if nothing was added to it meanwhile."""
-    st = path.stat()
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(after)
-    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))  # sessions are sorted by it
-    if st.st_size != len(before) or path.stat().st_size != len(before):
-        raise OSError("the file is in use")
-    tmp.replace(path)
+    with _WRITING:
+        st = path.stat()
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(after)
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))  # sessions are sorted by it
+        if st.st_size != len(before) or path.stat().st_size != len(before):
+            raise OSError("the file is in use")
+        tmp.replace(path)
 
 
 def _seal_file(path: Path) -> None:
@@ -117,6 +124,38 @@ def _seal_old_frames(folders: list[Path]) -> None:
             _seal_file(path)
         except OSError as exc:  # it stays as it is, and the next start tries again
             print(f"[HISTORY] A screenshot is not encrypted yet: {type(exc).__name__}", flush=True)
+
+
+def _delete_entries_before(path: Path, since: datetime) -> None:
+    """They are in order of time, so nothing after the first newer one is read or encrypted again."""
+    raw, limit = path.read_bytes(), since.strftime("%Y-%m-%d %H:%M:%S").encode()
+    kept, done, dated = b"", 0, False
+    for line in raw.splitlines(keepends=True):
+        text = _unseal_line.__wrapped__(line) if line.startswith(_SEALED) else line  # not into the cache: it is to go
+        entries = (text or b"").splitlines(keepends=True)
+        times = [m[1] if (m := _ENTRY_TIME_RE.match(entry)) else b"" for entry in entries]
+        dated = dated or any(times)
+        if text is None or not dated:  # nobody can tell how old it is
+            kept, done = kept + line, done + len(line)
+            continue
+        newer = next((i for i, time_ in enumerate(times) if time_ >= limit), None)
+        if newer == 0:
+            break
+        done += len(line)
+        if newer is not None:  # many entries were joined into this record
+            rest = b"".join(entries[newer:])
+            sealed = _seal_line(rest)
+            if unseal(base64.b64decode(sealed)) != rest:
+                raise OSError("it cannot be read back")
+            kept += sealed + b"\n"
+            break
+    if kept == raw[:done]:
+        return
+    with _WRITING:
+        now = path.read_bytes()
+        if not now.startswith(raw):
+            raise OSError("the file is in use")
+        _replace(path, now, kept + now[done:])
 
 
 @dataclass
@@ -415,8 +454,34 @@ class HistoryStore:
                 print(f"[HISTORY] {path.name} is not encrypted yet: {type(exc).__name__}", flush=True)
         threading.Thread(target=_seal_old_frames, args=([folder / "frames" for folder in folders],), daemon=True).start()
 
+    def delete_older_than(self, days: int) -> None:
+        """Delete what was said, done and seen earlier, in every session. 0 = never.
+
+        Other files in the folders stay: helper agents put there what they made for the user.
+        """
+        if days <= 0:
+            return
+        since = datetime.now() - timedelta(days=days)
+        for folder in (*self.runs_root.glob("*"), *self.runs_root.glob("agents/*")):
+            for frame in folder.glob("frames/seq_*"):
+                with suppress(OSError):  # in use: the next time will do
+                    if frame.stat().st_mtime < since.timestamp():
+                        frame.unlink()
+            texts = [path for name in ("events.jsonl", "history.txt") if (path := folder / name).is_file()]
+            for path in texts:
+                try:
+                    _delete_entries_before(path, since)
+                except OSError as exc:
+                    print(f"[HISTORY] Old entries of {path.name} are not deleted yet: {type(exc).__name__}", flush=True)
+            with _WRITING, suppress(OSError):  # a folder with anything else in it stays
+                if texts and not any(path.stat().st_size for path in texts):
+                    for path in texts:
+                        path.unlink()
+                    (folder / "frames").rmdir()
+                    folder.rmdir()
+
     def _append_header(self, event: str) -> None:
-        with self.history_path.open("a", encoding="utf-8") as fh:  # says nothing private, and shows that a session is empty
+        with _WRITING, self.history_path.open("a", encoding="utf-8") as fh:  # says nothing private, and shows that a session is empty
             fh.write(f"=== SKYDIVE-AGENT SESSION {self.session_id} {event} AT {format_ts()} ===\n")
 
     def _ensure_folders(self) -> None:
@@ -428,9 +493,10 @@ class HistoryStore:
 
     def _append(self, path: Path, text: str) -> None:
         sealed = _seal_line(text.encode())
-        self._ensure_folders()
-        with path.open("ab") as fh:
-            fh.write(sealed + b"\n")
+        with _WRITING:
+            self._ensure_folders()
+            with path.open("ab") as fh:
+                fh.write(sealed + b"\n")
 
     def _append_line(self, line: str) -> None:
         self._append(self.history_path, line.rstrip("\n"))
@@ -454,8 +520,10 @@ class HistoryStore:
         ext = "png" if "png" in frame.mime_type.lower() else "jpg"
         fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
         fpath = self.frames_dir / fname
-        self._ensure_folders()
-        fpath.write_bytes(seal(frame.jpeg_bytes))
+        sealed = seal(frame.jpeg_bytes)
+        with _WRITING:
+            self._ensure_folders()
+            fpath.write_bytes(sealed)
         rel = f"frames/{fname}"
         self._append_line(
             f"[{frame.ts_str}] [SCREENSHOT:{label}] seq={frame.seq} size={frame.width}x{frame.height} file={rel}"

@@ -17,7 +17,7 @@ import json
 import os
 import re
 import signal
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import fields, replace
 from typing import Any
 
@@ -166,6 +166,9 @@ def _is_loopback_request(req: Request) -> bool:
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
+_SETTLE_S = 60.0  # before old history is deleted: the app sends the user's choice at its start, and they may think again
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -176,14 +179,31 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     agent_screen = AgentScreen(rt.cfg.server.port, agent_screen_changed)
     hidden_browser = HiddenBrowser()
+    history_days_sent = asyncio.Event()
+
+    async def _delete_old_history() -> None:
+        wait = _SETTLE_S
+        while True:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(history_days_sent.wait(), wait)
+                history_days_sent.clear()
+                wait = _SETTLE_S
+                continue
+            wait = 86400.0
+            try:
+                await asyncio.to_thread(rt.history.delete_older_than, rt.cfg.context.history_days)
+            except Exception as exc:  # tomorrow is another day
+                print(f"[HISTORY] Could not delete what is old: {type(exc).__name__}", flush=True)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        cleaner = asyncio.create_task(_delete_old_history())
         if hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         try:
             yield
         finally:
+            cleaner.cancel()
             agent_screen.stop()
             await sessions.aclose_all()
             await hidden_browser.aclose()
@@ -217,6 +237,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "keep_requests": bool(rt.cfg.context.keep_requests),
                 "route_min_actions": rt.cfg.context.route_min_actions,
                 "route_max_mb": rt.cfg.context.route_max_mb,
+                "history_days": rt.cfg.context.history_days,
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -342,6 +363,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                         setattr(r.cfg.context, key, max(1, min(most, int(body[key]))))
                     except (TypeError, ValueError):
                         pass
+            if type(body.get("history_days")) is int:
+                r.cfg.context.history_days = max(0, min(3650, body["history_days"]))
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
@@ -407,6 +430,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.asr.api_key_cleared = val == ""
         if body.get("keep_requests") is False:  # turned off means forgotten, even with no client connected
             rt.history.save_standing_requests([])
+        if "history_days" in body:
+            history_days_sent.set()
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):

@@ -501,7 +501,7 @@ def _backup_client(monkeypatch, path, saved, *, agreed=True, **form):
     client._clear_rich_caption = client._clear_virtual_cursor = Mock()
     for attr, value in {"theme_pref": "auto", "virtual_cursor_enabled": True, "keep_requests_enabled": False,
                         "route_replies_to_captions": True, "show_in_recordings": True, "show_thoughts": True,
-                        "route_min_actions": 3, "route_max_mb": 10}.items():
+                        "route_min_actions": 3, "route_max_mb": 10, "history_days": 0}.items():
         setattr(client, attr, value)
     dialogs = client.dialogs = SimpleNamespace(
         filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(path)), askopenfilename=Mock(return_value=str(path))),
@@ -858,7 +858,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
                                                "model": "small", "effort": "none", "web_search": "1", "instructions": "짧게"}],
                                  "instructions": "신중하게", "common_instructions": "물어봐",
                                  "fast_profile": "a", "api_keys": {"a@https://api.openai.com:443": "sk-a"},
-                                 "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50,
+                                 "voice": {"wake_enabled": False}, "keep_requests": True, "route_max_mb": 50, "history_days": 30,
                                  "own_screen": "0", "max_agents": "2", "task_manager": "deep"})
     client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
     client.ws_url = "ws://127.0.0.1:8790/v1/session"
@@ -881,6 +881,7 @@ def test_saved_effort_and_cleared_key_survive_a_restart(monkeypatch):
     assert posted[0][1]["keep_requests"] is True
     assert posted[0][1]["show_thoughts"] is True
     assert posted[0][1]["route_max_mb"] == 50 and "route_min_actions" not in posted[0][1]
+    assert posted[0][1]["history_days"] == 30
 
 
 def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config_file():
@@ -892,7 +893,7 @@ def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config
         setattr(client, name, MagicMock())
     client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
     client.ui_language_pref, client.theme_pref = "ko", "dark"
-    client.route_min_actions, client.route_max_mb = 2, 7
+    client.route_min_actions, client.route_max_mb, client.history_days = 2, 7, 0
     client._general_fields(MagicMock())
     (_, times, now, pick_times), (_, sizes, size, pick_size) = [c.args for c in client._segmented.call_args_list[-2:]]
     assert ([v for v, _ in times], now) == (["1", "2", "3", "5"], "2")
@@ -902,6 +903,49 @@ def test_task_memory_choices_are_saved_and_sent_and_keep_a_value_from_the_config
     assert (client.route_min_actions, client.route_max_mb) == (3, 20)
     sent = [({"route_min_actions": 3},), ({"route_max_mb": 20},)]
     assert [c.args for c in client._save_settings_fn.call_args_list] == [c.args for c in client._post_config.call_args_list] == sent
+
+
+def test_history_is_only_deleted_sooner_after_a_yes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    for name in ("_group", "_row", "_label", "_combo", "_button", "_switch", "_segmented", "_checkbox", "_save_settings_fn",
+                 "_post_config", "_draw_settings", "_settings_win"):
+        setattr(client, name, MagicMock())
+    client._sp, client._t, client.ws_url, client._form = int, lambda key, **kw: key, "ws://x", {"device_target": MagicMock()}
+    client.ui_language_pref, client.theme_pref, client.route_min_actions, client.route_max_mb = "ko", "dark", 3, 10
+    ask = MagicMock(return_value=False)
+    monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(messagebox=SimpleNamespace(askokcancel=ask)))
+
+    def pick(value, now):
+        client.history_days = now
+        client._general_fields(MagicMock())
+        _, options, current, choose = client._segmented.call_args_list[-3].args
+        ask.reset_mock()
+        client._post_config.reset_mock()
+        choose(value)
+        return [v for v, _ in options], current, ask.called, [c.args[0] for c in client._post_config.call_args_list]
+
+    assert pick("30", now=0) == (["0", "90", "30", "7"], "0", True, []) and client.history_days == 0  # No
+    assert pick("7", now=45) == (["0", "90", "45", "30", "7"], "45", True, []) and client.history_days == 45
+    ask.return_value = True
+    assert pick("30", now=0)[2:] == (True, [{"history_days": 30}]) and client.history_days == 30
+    client._save_settings_fn.assert_called_once_with({"history_days": 30})
+    assert pick("90", now=30)[2:] == (False, [{"history_days": 90}])  # longer, or for good: nothing is lost
+    assert pick("0", now=7)[2:] == (False, [{"history_days": 0}])
+
+
+@pytest.mark.parametrize(("here", "in_file", "warned"), [(0, 7, True), (30, 7, True), (7, 30, False), (7, 7, False), (7, 0, False)])
+def test_an_import_says_when_it_would_delete_history(monkeypatch, tmp_path, here, in_file, warned):
+    path = tmp_path / "out.json"
+    client = _backup_client(monkeypatch, path, _two_profiles(), agreed=False)
+    client.history_days = in_file
+    client._export_settings()
+    client.history_days = here
+    client._import_settings()
+    question = client.dialogs.messagebox.askokcancel.call_args.args[1]
+    assert (client._t("confirm_history_days", n=in_file) in question) is warned and client.history_days == here
 
 
 def test_switches_tell_the_brain_what_it_needs_to_know():
@@ -1014,7 +1058,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
     client.virtual_cursor_enabled = client.route_replies_to_captions = client.show_in_recordings = True
     client.show_thoughts = True
     client.keep_requests_enabled = True
-    client.route_min_actions, client.route_max_mb = 2, 10
+    client.route_min_actions, client.route_max_mb, client.history_days = 2, 10, 0
     drawn = []
     client._draw_detail = lambda _page, tab: drawn.append(tab)
 

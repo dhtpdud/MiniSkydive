@@ -137,3 +137,10 @@ In newly written JSONL, use **event_id** for identity, **writer_id** to group
 records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
+
+### How long the history is kept
+
+`runs/` holds what you said, what was done and the screenshots, encrypted for your Windows account. It is kept until you
+choose a time under **Settings → General → History** (or `app settings set history_days 30`, or `history_days` in
+`config.toml`; 0 = always). From then on older entries and screenshots are deleted for good, about a minute after the
+choice and once a day. Files that agents saved in their folders, ongoing requests and the task memory stay.
