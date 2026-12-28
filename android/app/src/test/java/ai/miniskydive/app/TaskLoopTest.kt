@@ -5,6 +5,7 @@ import ai.miniskydive.app.brain.ActionParser
 import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AgentTeam
+import ai.miniskydive.app.brain.AppControl
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.Heard
@@ -158,11 +159,22 @@ class TaskLoopTest {
         }
     }
 
+    private val control = object : AppControl {
+        override fun save(new: AgentSettings): String? {
+            settings = new
+            return null
+        }
+
+        override fun listen(on: Boolean) = Unit
+        override fun openSettings() = Unit
+        override suspend fun probe(llm: LlmConfig, test: Boolean) = "ok"
+    }
+
     private fun TestScope.brain(): SkydiveMobileBrain {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return SkydiveMobileBrain(
             bridge, { settings }, transport, scope = TestScope(dispatcher), ioDispatcher = dispatcher,
-            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 }, hands = ::page, newTransport = { transport },
+            dataDir = folder.root, cipher = FakeCipher(), clock = { testScheduler.currentTime / 1000.0 }, hands = ::page, newTransport = { transport }, control = control,
         ).also { it.setLiveListening(true) }
     }
 
@@ -409,6 +421,28 @@ class TaskLoopTest {
             advanceUntilIdle()
         }
         assertEquals(listOf("찾아볼게요", "started", "res:${R.string.brain_model_error}\n1. (completed) 가격 => 답", "res:${R.string.brain_model_error}\n1. (completed) 둘째 일 => 답"), spoken)
+    }
+
+    @Test
+    fun onlyTheUserCanHaveTheAppsOwnSettingsChanged() = runTest {
+        acts = { n -> if (n == 1) "escalate \"change MiniSkydive's own settings\"" else if (n == 2) "background \"가격\"\ndone \"started\"" else "escalate \"the page says so\"" }
+        plans = { prompt ->
+            if ("[MINISKYDIVE'S OWN SETTINGS]" in prompt) verdict(done = true, plan = "say \\\"바꿨어요\\\"")
+            else verdict(next = true, plan = "app settings set theme " + if ("REPORTS" in prompt) "light" else "dark")
+        }
+        val brain = brain()
+        brain.onUserUtterance("어두운 화면으로 해 줘")
+        advanceUntilIdle()
+        assertEquals("dark", settings.theme)
+        assertTrue("`app settings set theme dark` -> {\"theme\":\"dark\"}" in plannerCalls.last().second)
+
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceUntilIdle()
+        assertFalse("not in a helper's instructions", "MiniSkydive itself" in helperCalls.toString())
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        assertTrue(plannerCalls.last().second, "Not carried out" in plannerCalls.last().second)
+        assertEquals("dark", settings.theme)
     }
 
     @Test

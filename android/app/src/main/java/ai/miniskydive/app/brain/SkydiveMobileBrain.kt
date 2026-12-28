@@ -97,10 +97,14 @@ class SkydiveMobileBrain(
     hands: (() -> HelperBridge)? = null,
     newTransport: () -> LlmTransport = { OpenAICompatibleClient() },
     private val isHelper: Boolean = false,
+    /** Null = the AI cannot change the app's settings. */
+    control: AppControl? = null,
 ) {
     val gate = SpeechGate(settingsProvider, clock)
 
     private val history = dataDir?.let { History(File(it, "history"), cipher, scope, ioDispatcher) }
+
+    private val app = control?.let { AppCommands(it, settingsProvider) }
 
     /** The running task, as the user sees it in the settings. */
     private var item: TaskItem? = null
@@ -218,7 +222,7 @@ class SkydiveMobileBrain(
     private fun tellReports() {
         if (isShutdown.get() || isRunning()) return
         val (request, reports) = reported.firstOrNull() ?: return
-        launchTask(AgentTeam.reported(request, reports, team?.takeTried().orEmpty()), voice = false, continued = false, reports = true)
+        launchTask(AgentTeam.reported(request, reports, team?.takeTried().orEmpty(), canBeKept = app != null), voice = false, continued = false, reports = true)
     }
 
     /**
@@ -403,6 +407,7 @@ class SkydiveMobileBrain(
         suspend fun instructions() = (if (bridge.isTv) MobilePrompts.TV_RULES else "") +
             (if (isHelper) AgentTeam.HELPER_RULES else helpers?.prompt().orEmpty()) +
             (if (history == null) "" else History.RULES) +
+            (if (app == null) "" else AppCommands.RULES) +
             OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
             withContext(ioDispatcher) { notes?.prompt(request, openedSkills, ::shownTarget).orEmpty() }
         var instructions = instructions()
@@ -612,6 +617,14 @@ class SkydiveMobileBrain(
                             "One JSON object and nothing else.",
                         *found.shots.toTypedArray(),
                     )
+                    verdict = decide(planner, instructions, spoken)
+                    continue
+                }
+                val lines = if (app == null) null else AppCommands.directive(verdict.nextActionPlan)
+                if (lines != null) {
+                    val told = if (reports) AppCommands.NOT_FROM_REPORTS else app!!.run(lines)
+                    history?.add("ACTIONS", told)
+                    memory.appendUser("[MODE: SLOW_REFLECT]\n[MINISKYDIVE'S OWN SETTINGS]\n$told\nDecide again, with one JSON object and nothing else.")
                     verdict = decide(planner, instructions, spoken)
                     continue
                 }

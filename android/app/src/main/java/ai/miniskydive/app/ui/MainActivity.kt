@@ -73,6 +73,12 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionBadges()
         form.resume() // it may have been enrolled meanwhile
+        isOpen = true
+    }
+
+    override fun onPause() {
+        isOpen = false
+        super.onPause()
     }
 
     private fun buildRootLayout(): View {
@@ -410,4 +416,10 @@ class MainActivity : AppCompatActivity() {
 
     internal fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    companion object {
+        /** On the screen now, so the user may be changing something. */
+        var isOpen = false
+            private set
+    }
 }

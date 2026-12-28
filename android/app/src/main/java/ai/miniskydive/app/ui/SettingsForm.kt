@@ -59,6 +59,7 @@ class SettingsForm(
     private val onAgain: (request: String) -> Unit,
     private val onEnroll: () -> Unit,
 ) {
+    private var saves = AppPreferences.saves
     private var draft = prefs.load()
     private val shown = draft.language to draft.theme // what this screen was built with
     private var editedId = draft.actingProfile.id
@@ -100,6 +101,7 @@ class SettingsForm(
 
     private fun store() {
         if (!prefs.save(draft)) toast(ui.getString(R.string.keys_not_saved))
+        saves = AppPreferences.saves
         show()
         onSaved()
         if (shown != draft.language to draft.theme) ui.recreate()
@@ -108,6 +110,7 @@ class SettingsForm(
     fun show() = showers.forEach { it() }
 
     fun resume() {
+        if (saves != AppPreferences.saves) return ui.recreate() // the AI has changed them, and saving this draft would undo it
         change {} // a voice may have been enrolled meanwhile, an agent made by the AI, or a task finished
         val use = connectLater ?: return
         if (MiniSkydiveAccessibilityService.activeInstance != null && ui.packageManager.getLaunchIntentForPackage(TERMUX) != null) connectTermux(use)

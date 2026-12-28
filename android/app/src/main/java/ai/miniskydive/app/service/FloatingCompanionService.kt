@@ -3,10 +3,12 @@ package ai.miniskydive.app.service
 import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.ActionCommand
 import ai.miniskydive.app.brain.AgentSettings
+import ai.miniskydive.app.brain.AppControl
 import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.BrainState
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.Heard
+import ai.miniskydive.app.brain.LlmConfig
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
@@ -59,7 +61,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-class FloatingCompanionService : Service(), ExecutorBridge {
+class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
 
     private lateinit var prefs: AppPreferences
     private lateinit var windowManager: WindowManager
@@ -136,6 +138,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             transport = transport,
             dataDir = noBackupFilesDir,
             hands = if (HiddenPage.available) ({ HiddenPage(this, { settings.captureMaxEdge to settings.jpegQuality }, main = this) }) else null,
+            control = this,
         )
         voiceController = VoiceInputController(
             context = this,
@@ -186,7 +189,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.post(idleCheck)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    private fun reload() {
         val before = settings
         settings = prefs.load() // the settings screen starts the service again after every change
         if (before.language != settings.language || before.theme != settings.theme) {
@@ -200,6 +203,31 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         }
         brain.tidyHistory()
         brain.refreshState()
+    }
+
+    override fun save(new: AgentSettings): String? {
+        if (MainActivity.isOpen) return "the settings are open on the screen, and nothing can be changed meanwhile. Leave them first (`press home`)"
+        val saved = prefs.save(new)
+        reload()
+        return if (saved) null else getString(R.string.keys_not_saved)
+    }
+
+    override fun listen(on: Boolean) {
+        if (on != brain.isLiveListening()) setVoiceLive(on)
+    }
+
+    override fun openSettings() = startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+
+    override suspend fun probe(llm: LlmConfig, test: Boolean): String {
+        if (llm.isClaudeCode && llm.key.isNotEmpty()) wakeClaudeCode()
+        return withContext(Dispatchers.IO) {
+            if (test) transport.checkConnection(llm).run { "it works, ${ms} ms" + if (vision) "" else ", but it cannot see pictures, so it is of no use here" }
+            else transport.listModels(llm).joinToString().ifEmpty { "the server gives no list" }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        reload()
         when (intent?.action) {
             ACTION_OPEN_INPUT -> openForRemote()
             ACTION_AGAIN -> intent.getStringExtra(EXTRA_REQUEST)?.let(brain::again)

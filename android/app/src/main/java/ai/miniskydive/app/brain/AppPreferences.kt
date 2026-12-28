@@ -97,6 +97,7 @@ class AppPreferences(
             false
         }
         edit.apply()
+        saves++
         return saved
     }
 
@@ -138,6 +139,9 @@ class AppPreferences(
     }
 
     companion object {
+        /** So many times they have been saved, by the user or the AI. */
+        var saves = 0
+            private set
         private const val TAG = "AppPreferences"
         private const val FILE = "miniskydive_prefs"
         private const val SETTINGS = "settings"
