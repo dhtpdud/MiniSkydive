@@ -1729,7 +1729,7 @@ class SkydiveAppSession:
         # If an early-action preparatory step from THIS utterance is already acting, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            source == "voice"
+            source != "text"  # what is typed is no part of it, and holds up the connection the acknowledgement comes over
             and self.runtime._state == "early_acting"
             and self.runtime._early_on_screen
             and self.runtime._active_task is not None
