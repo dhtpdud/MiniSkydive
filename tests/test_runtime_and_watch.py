@@ -12,7 +12,7 @@ from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore, read_lines
-from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.llm.client import CUT_OFF, LLMCallResult
 from skydive_agent.types import ActionResult
 
 
@@ -1081,8 +1081,8 @@ def test_full_wait_when_a_change_cannot_tell(monkeypatch, tmp_path, timeline, ho
     assert 0.38 <= waited < 0.6
 
 
-def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05, **agent):
-    """What is done of `reply`, and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
+def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05, cut=False, **agent):
+    """What is done of `reply` (`cut`: which ran out of room), and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
     shown: list[tuple[float, int]] = [(0.0, 240)]
 
     def thumbnail(_monitor=None) -> Image.Image:
@@ -1098,6 +1098,8 @@ def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05
         async def stream_fast_action(self, messages):
             self.fast_messages.append(list(messages))
             yield reply if len(self.fast_messages) == 1 else 'done "ok"\n'
+            if cut and len(self.fast_messages) == 1:
+                yield CUT_OFF
 
         stream_deep_action = stream_fast_action
 
@@ -1154,6 +1156,13 @@ def test_a_reply_ends_where_the_screen_is_no_longer_the_one_it_was_made_for(monk
     real = [line for line in reply if not line.startswith("wait")]
     assert ran == real[:done]
     assert seen.startswith(reply[0]) and f"\n# `{real[done]}` and the lines after it were NOT carried out: " in seen
+
+
+def test_a_reply_that_broke_off_earlier_is_not_gone_on_with_where_it_was_cut_off(monkeypatch, tmp_path):
+    ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join([*_FORM, "click 9"]), changes=_FORM[:1], cut=True)
+    assert ran == _FORM[:1] and seen.startswith("\n".join(_FORM) + f"\n# `{_FORM[1]}` and the lines after it were NOT carried out: ")
+    ran, seen = _carry_out(monkeypatch, tmp_path / "b", "\n".join([*_FORM, "click 9"]), cut=True)
+    assert ran == _FORM and seen.startswith("\n".join(_FORM) + "\n# Your reply was too long") and "`click 9...` was NOT carried out" in seen
 
 
 def test_deep_mode_still_waits_for_the_result_of_its_move(monkeypatch, tmp_path):
@@ -2069,7 +2078,7 @@ def _run_with_a_limit(tmp_path, replies, *, screen_watch=False, **agent):
         sent.append(body := json.loads(request.content))
         text, end = replies[min(len(sent), len(replies)) - 1]
         if not body["stream"]:
-            return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": end}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": text, "reasoning_content": "Hm."}, "finish_reason": end}]})
         events = [{"choices": [{"delta": {"content": text[i:i + 9]}, "finish_reason": None}]} for i in range(0, len(text), 9)]
         events += [{"choices": [{"delta": {}, "finish_reason": end}]}, {"choices": [], "usage": {"prompt_tokens": 5}}]
         return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")

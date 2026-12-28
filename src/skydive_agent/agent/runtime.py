@@ -1893,6 +1893,8 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if cut and (refused or left_out):  # it has to go on from an earlier line than the one it was cut off in
+                    raw_action_text = raw_action_text.rpartition("\n")[0]
                 if refused:
                     raw_action_text += "\n# background was NOT started, and the lines after it were left out"
                 if left_out:

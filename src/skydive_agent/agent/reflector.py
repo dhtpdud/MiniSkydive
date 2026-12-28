@@ -380,7 +380,7 @@ class PostActionReflector:
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = kept or decision.model_dump_json()
         memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
-        if res.cut_off and not decision.should_continue:
+        if res.cut_off:
             raise RuntimeError(CUT_OFF_ERROR)
 
         return ReflectionReport(
