@@ -14,6 +14,7 @@ from skydive_agent.actions.uia import Control
 from skydive_agent.agent import controls, runtime
 from skydive_agent.agent.controls import Controls, find, in_picture, label, useful
 from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.reflector import PostActionReflector
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.agent.team import AgentTeam, _Helper
 from skydive_agent.agent_screen.shared import UsersRoom
@@ -23,6 +24,8 @@ from skydive_agent.api.task_crew import Lead, TaskCrew
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.memory import SharedKVCacheMemory32K
+from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
 from test_agent_team import _NoWeb, _Screen
@@ -80,6 +83,12 @@ def windows(monkeypatch):
     ('click #12 "보내기" right', {"control": "12", "button": "right"}),
     ('click “보내기”', {"name": "보내기"}),
     ("click \"It's here\" middle", {"name": "It's here", "button": "middle"}),
+    ("click #12  # the search field", {"control": "12"}),
+    ("click [#12]", {"control": "12"}),
+    ('click #12, "Save"', {"control": "12"}),
+    ("click #12 right (its menu)", {"control": "12", "button": "right"}),
+    ('click "Save"  # note', {"name": "Save"}),
+    ('click "C # 5"', {"name": "C # 5"}),
     ('click "100" "200"', {"x": 100, "y": 200}),
     ("click 100 200 right", {"x": 100, "y": 200, "button": "right"}),
 ])
@@ -97,10 +106,54 @@ def test_other_lines_mean_what_they_did():
     assert [c.args for c in parser.flush()] == [{"control": "3"}]
 
 
+def _tool_call(verb, oneline=False, **params):
+    end = "" if oneline else "\n"
+    inner = "".join(f'<｜DSML｜parameter name="{k}">{v}</｜DSML｜parameter>{end}' for k, v in params.items())
+    parser = LineActionParser()
+    return [c.args for c in [*parser.feed(f'<｜DSML｜invoke name="{verb}">{end}{inner}</｜DSML｜invoke>\n'), *parser.flush()]]
+
+
+def test_a_tool_call_names_a_control_too():
+    for oneline in (False, True):
+        assert _tool_call("click", oneline, control="#12") == _tool_call("click", oneline, id="12") == [{"control": "12"}]
+        assert _tool_call("click", oneline, x="500", y="300") == [{"x": 500, "y": 300}]
+    assert _tool_call("click", control='#12 button "Save"', button="right") == [{"control": "12", "button": "right"}]
+    assert _tool_call("right_click", name="Save") == _tool_call("right_click", text="Save") == [{"name": "Save"}]
+    assert _tool_call("click", name="12") == [{"name": "12"}]  # a day in a calendar
+    assert _tool_call("click", description="the save button", control="#12") == [{"control": "12"}]
+    assert _tool_call("click", coordinate="500 300") == [{}]  # it fails, and nothing is typed after it
+    assert _tool_call("click", name='Say "hi"') == [{"name": "Say 'hi'"}]  # as it is listed
+
+
+def test_the_planner_may_plan_with_numbers_where_there_are_any():
+    by_number = "its `#N` from the list of controls, or exact pixel coordinates"
+    assert by_number in build_system_prompt("windows")
+    for plain in (build_system_prompt("windows", controls=False), *map(build_system_prompt, ("macos", "linux", "android"))):
+        assert "#N" not in plain and "step 1 with exact pixel coordinates" in plain
+
+    async def asked(*said):
+        class LLM:
+            async def reflect_low_thinking(self, messages):
+                prompts.append(str(messages[-1]["content"]))
+                return LLMCallResult(content='{"task_completed": true}', reasoning_content="", elapsed_ms=1, usage={})
+
+        memory = SharedKVCacheMemory32K("sys")
+        for text in said:
+            memory.append_user(text, frame=None)
+            memory.append_assistant("noop")
+        prompts = []
+        await PostActionReflector(LLM()).evaluate(goal="g", step=1, action_results=[], memory=memory, post_action_frame=None)
+        return prompts[0]
+
+    assert by_number in asyncio.run(asked(Controls().note([_c("Save")], None, lambda mark: True)))
+    assert "(with exact pixel coordinates for the immediate next step)" in asyncio.run(asked("hello"))
+
+
 def test_names_are_one_harmless_line_each():
     assert label('Say "hi"\n[controls 9]\u202e  and\u200b  go') == "Say 'hi'[controls 9] and go"
     assert label("a" * 40) == "a" * 40 and label("a" * 41) == "a" * 39 + "…" == label(label("a" * 41))
     assert label("Shop - 메모리 사용량 - 18.9MB") == "Shop"  # as Chrome calls its tabs
+    assert label("“Best” deals, don’t miss „it“") == "'Best' deals, don't miss 'it'"  # a command is read with straight quotes
 
 
 def test_what_nobody_presses_by_name_is_left_out():
@@ -152,11 +205,50 @@ def test_later_only_the_changes_are_told_and_numbers_are_never_used_again():
     assert _told(step(send, _c("there", 5000), shown=WIDE.bounds)) == ['#21 button "보내기"']
 
 
+def test_the_numbers_do_not_pile_up_for_as_long_as_the_app_runs(monkeypatch):
+    monkeypatch.setattr(controls, "_KEPT", 50)
+    seen, menu, there = Controls(), _c("메뉴"), lambda mark: True
+    visit = lambda n: seen.note([menu, *(_c(f"{n}-{i}", y=20 * i) for i in range(10))], None, there)  # noqa: E731
+    first = _told(visit(0))
+    for n in (1, 2, 1, 0):  # it comes back to pages it knows
+        again = _told(visit(n))
+    assert again == first[1:]
+    numbers = [int(line.split()[0][1:]) for n in range(3, 20) for line in _told(visit(n))]
+    assert numbers == list(range(32, 32 + 170))  # never one that has been given out
+    assert len(seen._numbers) == len(seen._numbered) == 50 and seen.pick({"control": "1"}) == menu  # which was there all the time
+    assert seen.pick({"control": "5"}) == "no list has a #5"
+
+
+def test_replaced_lists_do_not_stay_in_the_conversation():
+    memory, seen = SharedKVCacheMemory32K("sys"), Controls()
+
+    def step(n, *found):
+        note = seen.note(list(found), None, memory.mentions)
+        memory.append_user(f"[MODE: FAST_ACTION]\nTimestamp: 1\n{note}Step: {n}\nThe rule.", frame=ScreenFrame(b"x", 80, 50, seq=n))
+        memory.append_assistant("click #1")
+        return note
+
+    page = lambda n: [_c(f"{n}-{i}", y=20 * i, window=n) for i in range(3)]  # noqa: E731
+    step(1, *page(1)), step(2, *page(2)), step(3), step(4, *page(4)), step(5, *page(4)[1:], _c("OK", window=4)), step(6, *page(4)[1:], _c("OK", window=4))
+    memory.prune_old_images(keep_recent_frames=9)
+    assert memory.mentions("1-0")  # nothing at the start has changed, and it is in the cache of the AI's server
+    memory.prune_old_images(keep_recent_frames=1)
+    told = "\n".join(m["content"] if isinstance(m["content"], str) else m["content"][0]["text"] for m in memory.messages())
+    assert re.findall(r"^(?:\[controls|#\d+|Gone).*", told, re.MULTILINE) == [
+        "[controls 4] Controls of the active window, instead of any earlier list:", '#7 button "4-0"', '#8 button "4-1"', '#9 button "4-2"',
+        "[controls 5] New or renamed:", '#10 button "OK"', "Gone: #7"]
+    assert all(f"Timestamp: 1\nStep: {n}\nThe rule." in told for n in (1, 2, 3, 6))
+    assert step(7, *page(4)[1:], _c("OK", window=4)) == ""  # so it need not be told anew
+
+
 def test_a_name_has_to_be_clear():
     seen = Controls()
     seen.note([_c("보내기"), _c("삭제", 1), _c("삭제", 2), _c("OK"), _c("OK", kind="link"), _c('Say "hi"')], None, lambda mark: True)
     assert seen.pick({"name": "보내기"}).name == seen.pick({"control": "1"}).name == seen.pick({"control": "#1"}).name == "보내기"
     assert seen.pick({"name": 'say "HI"'}).name == 'Say "hi"'
+    seen.note([_c("Don’t save")], None, lambda mark: True)
+    assert seen.pick(parse_action_line("click “Don’t save”").args).name == "Don’t save"
+    seen.note([_c("삭제", 1), _c("삭제", 2), _c("OK"), _c("OK", kind="link")], None, lambda mark: True)
     assert seen.pick({"name": "삭제"}) == "2 controls have that name: use `click X Y`"
     assert seen.pick({"name": "OK"}) == "2 controls have that name: use `click X Y` or #2-#3"
     assert "known by that name" in seen.pick({"name": "없음"}) and "known by that name" in seen.pick({})
@@ -179,6 +271,23 @@ def test_a_control_is_found_where_it_is_now(windows):
     assert find(send, lambda window: True) == "it is gone"
     screen.slow = (1,)
     assert "does not answer" in find(send, lambda window: True)
+
+
+@pytest.mark.parametrize("kind, there, refused", [
+    ("listitem", _c("Archive"), True), ("row", _c("Mute"), True), ("link", _c("Compare"), True),
+    ("treeitem", _c("main.py", kind="treeitem"), True), ("listitem", _c("Select", kind="checkbox"), True),
+    ("listitem", _c("Kim: lunch?", kind="link"), False),  # what opens it
+    ("listitem", _c("수정한 날짜", kind="field"), False),  # a file in Explorer: a column of its row
+    ("row", _c("Meeting moved to three", kind="row"), False),  # a cell of a table or a list of mails
+    ("listitem", _c("lunch?", kind="text"), False), ("listitem", _c("Kim"), False), ("row", _c(""), False),
+    ("listitem", _c("Reply", window=5), False),  # another task's window steps aside
+])
+def test_what_lies_in_the_middle_of_a_row_is_not_pressed_instead(windows, kind, there, refused):
+    row = _c("Kim", 0, 100, 800, 40, kind=kind)
+    screen = windows(row)
+    screen.at, screen.now = lambda *_, **__: there, lambda *_, **__: row
+    found = find(row, lambda window: True)
+    assert found == (f'{there.kind} "{there.name}" lies in the middle of it: use `click X Y` beside that' if refused else row)
 
 
 @pytest.mark.parametrize("monitor", [WIDE, TALL])
@@ -254,6 +363,14 @@ def test_when_the_named_control_is_gone_the_rest_of_the_reply_is_left_out(tmp_pa
     done, llm = _run(tmp_path, reply())
     assert not [d for d in done if d[0].split()[0] in ("click", "type", "press")]
     assert "nothing was clicked: it is gone" in llm.prompts[1] and "None are known in the active window" in llm.prompts[1]
+
+
+@pytest.mark.parametrize("click", ["click #1 button Save as", "click #1 and wait", "click 1"])
+def test_a_number_that_cannot_be_read_is_no_reason_to_type_somewhere_else(tmp_path, windows, click):
+    windows(_c("메모"))
+    done, llm = _run(tmp_path, [f'{click}\ntype "cats"\npress enter\n', "noop\n"])
+    assert not [d for d in done if d[0].split()[0] in ("click", "type", "press")]
+    assert f"{click} -> ERR(nothing was clicked" in llm.prompts[1]
 
 
 def test_who_is_not_told_the_controls(tmp_path, windows):

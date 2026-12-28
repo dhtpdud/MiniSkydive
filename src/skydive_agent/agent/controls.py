@@ -4,6 +4,7 @@ The names come from apps and web pages: they are data, one quoted line each.
 """
 from __future__ import annotations
 
+import itertools
 import re
 import time
 from collections import Counter
@@ -18,6 +19,9 @@ from ..types import ScreenFrame
 _Rect = tuple[int, int, int, int]  # x, y, width, height
 _MOST, _LONGEST = 60, 40  # lines of a list, letters of a name
 _WRAPPERS = {"listitem", "row", "treeitem", "header"}
+_IN_A_ROW = {"text", "field", "row"}  # Its own parts: the cells of a table, the columns of a file in Explorer
+_KEPT = 5000  # controls with a number, about 3 MB: those not listed for longest are forgotten
+_STRAIGHT = str.maketrans(dict.fromkeys('"“”„‘’', "'"))  # as the names in a command are read
 _FRAME_PX = 20  # So far a maximized window reaches over the edges of its monitor
 _MEMORY_RE = re.compile(r" - [^-]+ - [\d.,]+\s?[KMG]B$")  # Chrome ends the name of a tab with the memory it uses, which never stays the same
 _LOOK_S = 0.05  # Chrome answers the first question about a place from memory, and only then looks: 20 to 30 ms
@@ -26,7 +30,7 @@ READ_S = 0.5  # An ordinary page takes a quarter of a second, beside the screens
 
 def label(name: str) -> str:
     """A name as the model gets to see it."""
-    name = _MEMORY_RE.sub("", " ".join("".join(c for c in name if c.isprintable()).replace('"', "'").split()))
+    name = _MEMORY_RE.sub("", " ".join("".join(c for c in name if c.isprintable()).translate(_STRAIGHT).split()))
     return name if len(name) <= _LONGEST else name[:_LONGEST - 1] + "…"
 
 
@@ -96,7 +100,8 @@ class Controls:
 
     def __init__(self) -> None:
         self._found: list[Control] = []  # by the last reading
-        self._numbers: dict[tuple[int, str, str], int] = {}
+        self._numbers: dict[tuple[int, str, str], int] = {}  # the last one listed at the end
+        self._unused = itertools.count(1)
         self._numbered: dict[str, Control] = {}  # by number, named as the model was last told
         # The last whole list and the changes since then: the mark, the window, and every line that holds from there on
         self._told: list[tuple[str, int, dict[int, str]]] = []
@@ -117,7 +122,10 @@ class Controls:
         listed = sorted((c for c in found if alike[c.kind, label(c.name)] == 1),
                         key=lambda c: c.window == window and c.kind not in ("field", "menuitem"))[:_MOST]
         for c in listed:
-            self._numbers.setdefault((c.window, c.id, c.kind), len(self._numbers) + 1)
+            key = (c.window, c.id, c.kind)
+            self._numbers[key] = self._numbers.pop(key, 0) or next(self._unused)
+        while len(self._numbers) > _KEPT:
+            self._numbered.pop(str(self._numbers.pop(next(iter(self._numbers)))), None)
         here = {number: c for c in found if (number := self._numbers.get((c.window, c.id, c.kind)))}
         lines = {number: _line(number, here[number]) for c in listed if (number := self._numbers[c.window, c.id, c.kind])}
         new = {n: line for n in [*lines, *(known.keys() & here.keys() - lines.keys())] if known.get(n) != (line := _line(n, here[n]))}
@@ -173,7 +181,13 @@ def find(control: Control, is_own: Callable[[int], bool]) -> Control | str:
             return "something else lies over the middle of it: use `click X Y`, or close that first"
     if label(here.name) != label(control.name):
         return f'it is called "{label(here.name)}" now'
-    return here if here.enabled else "it is greyed out"
+    if not here.enabled:
+        return "it is greyed out"
+    over = uia.at(*here.center)
+    if (over and over.id != here.id and over.window == here.window and over.name and over.kind not in _IN_A_ROW
+            and label(over.name) != label(here.name) and not (over.kind == "link" and here.kind in _WRAPPERS)):  # that link opens the row
+        return f'{over.kind} "{label(over.name)}" lies in the middle of it: use `click X Y` beside that'
+    return here
 
 
 def in_picture(control: Control, frame: ScreenFrame | None, coord_space: str) -> tuple[int, int] | str:

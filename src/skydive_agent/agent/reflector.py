@@ -142,6 +142,7 @@ class PostActionReflector:
         else:
             bounds_note = ""
         loop_block = f"\nWARNING: {loop_note}\n" if loop_note else "\n"
+        by_number = "its `#N` from the list of controls, or " if memory.mentions("[controls ") else ""
         reflect_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -153,7 +154,7 @@ class PostActionReflector:
             f"{loop_block}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
-            "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step), "
+            f"Otherwise write a clear ordered milestone plan in next_action_plan (with {by_number}exact pixel coordinates for the immediate next step), "
             "or, in a turn-based game or puzzle, only the next move, or, in a real-time game, the rule to play by. "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
         )

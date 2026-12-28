@@ -72,6 +72,13 @@ def _next():
     ("schedule daily 09:00", {}),
     ("unschedule T3", {"id": "T3"}),
     ('unschedule "t3"', {"id": "T3"}),
+    ('schedule "daily 09:00" "읽어 줘 #1"  # every day', {"when": "daily 09:00", "text": "읽어 줘 #1"}),
+    ('schedule "daily 09:00" "What\'s new"  # it\'s for later', {"when": "daily 09:00", "text": "What's new"}),
+    ('schedule "daily 09:00" Slack #general 새 글 읽어 줘', {"when": "daily 09:00", "text": "Slack #general 새 글 읽어 줘"}),  # never cut short
+    ('schedule "in 10m" "\\"회의\\" #3 알려 줘"', {"when": "in 10m", "text": '"회의" #3 알려 줘'}),
+    ("schedule 'in 10m' 'don't forget #3 today'", {"when": "in 10m", "text": "don't forget #3 today"}),
+    ("unschedule T3  # the old one", {"id": "T3"}),
+    ("unschedule #3", {"id": "#3"}),
 ])
 def test_the_commands_are_read(line, args):
     assert parse_action_line(line).args == args
@@ -210,10 +217,27 @@ def test_only_a_request_of_the_user_can_schedule(tmp_path, source, kept):
     ("in 10 minutes open youtube", False), ("open youtube tomorrow at 9", False), ("every morning open youtube", False),
     ("in half an hour launch chrome", False), ("10分钟后打开b站", False), ("明天九点打开浏览器", False), ("10분 뒤에 유튜브 열어 줘", False),
     ("open youtube now", True), ("打开b站", True), ("유튜브 열어 줘", True),
+    *((later, False) for later in (
+        "at nine open YouTube|at noon open the calculator|on Friday at nine open YouTube|next Monday open YouTube|this evening open YouTube"
+        "|later today open YouTube|after lunch open Chrome|when I say hi open Chrome|remind me to open YouTube|open YouTube at nine"
+        "|十分钟之后打开油管|后天打开浏览器|下周一打开浏览器|晚上打开油管|每个星期一打开浏览器|提醒我打开浏览器|一会儿打开油管|유튜브 열어 줘 10분 뒤에").split("|")),
+    *((now, True) for now in (
+        "I want to open YouTube|Let's open YouTube|let’s go to YouTube|Can you please open YouTube|Could you open Chrome for me|Hey Skydive! Open YouTube"
+        "|Okay so open YouTube|Go ahead and open YouTube|I'd like you to open the calculator|open YouTube and play jazz|帮我打开浏览器然后|打开B站看个视频"
+        "|把浏览器打开|请帮我把油管打开|我想打开油管|你能打开油管吗|麻烦你打开油管|用浏览器打开油管|打开 Safari 再打开微信|现在打开油管").split("|")),
 ])
 def test_what_is_for_later_does_not_open_while_it_is_said(said, opens):
     assert (match_instant_partial_prep(said, target="windows") is not None) is opens
-    assert match_instant_partial_prep(said, target="macos") is not None or "10분" in said  # which cannot schedule
+    assert match_instant_partial_prep(said, target="macos") is not None or said.startswith("10분")  # which cannot schedule
+
+
+def test_what_only_mentions_opening_opens_nothing():
+    for said in ("유튜브 켜는 거 내일 아침으로 예약해 줘", "유튜브 열어 주는 걸로 매일 아침 예약해 줘", "크롬 열어 달라고 9시에 알려 줘", "크롬 켜 두는 거 알림 맞춰 줘"):
+        assert match_instant_partial_prep(said, target="windows") is None, said
+    for said in ("유튜브 열어 줘", "유튜브 열어 달라", "크롬 켜", "크롬 켜 주실래요?", "크롬 열고 KTX 예약해 줘", "유튜브 켜 놔"):
+        assert match_instant_partial_prep(said, target="windows") is not None, said
+    saved_notes.save_quick_opens(["my chat"], "https://chat.example")  # the user's own names as well
+    assert match_instant_partial_prep("please open my chat", target="windows") and not match_instant_partial_prep("at nine open my chat", target="windows")
 
 
 def test_a_realtime_model_is_told_and_the_user_sees_only_what_is_done(tmp_path, monkeypatch):

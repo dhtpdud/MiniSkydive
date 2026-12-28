@@ -539,3 +539,21 @@ def test_the_settings_warn_of_an_unknown_price():
     client._form["model"].set("gpt-next")  # also while it is typed
     assert before is False and client._price_unknown() is True
     assert ui_components.knows_price is knows_price
+
+
+def test_the_settings_warn_of_an_unknown_price_of_whoever_may_be_called():
+    ai = lambda ident, model, dialect="openai", url=OPENAI: {"id": ident, "name": ident, "url": url, "model": model, "dialect": dialect}  # noqa: E731
+    mode = lambda ident, fast, planner="", kind="normal": {  # noqa: E731
+        "id": ident, "mode_name": ident, "agent_mode": kind, "fast_profile": fast, "planner_profile": planner, "use_for": "", "common_instructions": ""}
+
+    def warns(*others, mine="known", **form):
+        client = _form_client({
+            "profiles": [ai("known", "gpt-6-luna"), ai("new", "gpt-next"), ai("empty", ""), ai("live", "gpt-realtime", "openai_realtime", "wss://api.openai.com/v1/realtime")],
+            "modes": [mode("mine", mine), *others], "mode": "mine"}, **{"max_agents": "3", "max_tasks": "1"} | form)
+        return client._price_unknown()
+
+    assert not warns() and warns(mine="new", max_agents="0")
+    assert warns(mode("other", "new")) and warns(mode("other", "known", "new"))
+    assert not warns(mode("other", "new"), max_agents="0") and warns(mode("other", "new"), max_agents="", max_tasks="2")
+    assert not warns(mode("other", "known", "new", "deep")) and not warns(mode("other", "empty", "new"))  # not used, or cannot be called
+    assert not warns(mode("other", "new"), mine="live")  # it calls nobody

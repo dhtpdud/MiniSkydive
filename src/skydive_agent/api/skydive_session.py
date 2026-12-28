@@ -1712,7 +1712,9 @@ class SkydiveAppSession:
     def _done_already(self, goal: str, added: str) -> bool:
         """The first part of `goal` was a quick action, and what they `added` are only the last words of that: "뒤로", "가 줘"."""
         quick = self.runtime.quick_action
-        return goal != added and not _AGAIN_RE.search(added) and quick(self._voice_goal) is not None and quick(goal) is not None
+        if goal == added or _AGAIN_RE.search(added) or (first := quick(self._voice_goal)) is None or (wish := quick(goal)) is None:
+            return False
+        return wish == first or quick_actions.is_little(added)  # it has gone further than "조금만" already
 
     async def _act_beside(self, text: str, *, sure: bool = True) -> bool:
         """Do a quick action while tasks go on, without ending or asking any of them. False = it is not one for that."""
