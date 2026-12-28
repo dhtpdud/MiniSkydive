@@ -54,6 +54,10 @@ class TaskLoopTest {
     private var screen: suspend () -> Boolean = { true }
     private var wentOff: () -> Boolean = { false }
     private var locked = false
+    private val progress = mutableListOf<String>()
+    private var look = ByteArray(0)
+    private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
+    private val opened = mutableListOf<String>() // what each `open_app` led to
 
     private fun verdict(done: Boolean = false, next: Boolean = false, plan: String = "") =
         """{"task_completed": $done, "should_continue": $next, "next_action_plan": "$plan"}"""
@@ -64,9 +68,15 @@ class TaskLoopTest {
         override val isLocked get() = locked
         override val screenWentOff get() = wentOff()
         override suspend fun awaitScreen() = screen()
-        override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
+        override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1, look = look)
+        override suspend fun findApp(name: String) = requireNotNull(apps[name]) { "no app is called exactly \"$name\"" }
+        override fun appLabel(packageName: String) = apps.entries.first { it.key.isNotEmpty() && it.value == packageName }.key
+        override fun onProgress(text: String) {
+            progress += text
+        }
         override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
             executed += cmd.raw
+            if (cmd.verb == "open_app") opened += cmd.target
             return succeeds
         }
 
@@ -118,8 +128,142 @@ class TaskLoopTest {
         advanceUntilIdle()
         assertEquals(40, executed.size)
         assertEquals("끝", spoken.last())
-        assertEquals("every sixth action", 6, plannerCalls.count { "User goal" in it.second })
+        assertEquals("every twelfth action", 3, plannerCalls.count { "User goal" in it.second })
         assertTrue("the acting model answers at once, the planner thinks", actionCalls.all { it.first.model == "fast" } && plannerCalls.all { it.first.model == "plan" })
+    }
+
+    @Test
+    fun whatTheUserHasNamedOpensWithoutTheAi() = runTest {
+        acts = { "quick_open \"카톡, 톡톡\" here\ndone \"saved\"" }
+        brain().onUserUtterance("이건 카카오톡인데 카톡이라고 그래. 카톡 열어줘 하면 이거 열어")
+        advanceUntilIdle()
+        assertEquals("shown by the app itself, and only that", listOf("⚡ 카톡, 톡톡 → 카카오톡"), spoken)
+        assertEquals(emptyList<String>(), executed)
+        assertEquals(0, plannerCalls.size)
+        assertFalse("encrypted", "kakao" in folder.root.resolve("quick_opens.dat").readText())
+
+        actionCalls.clear()
+        acts = { "done \"ok\"" }
+        val brain = brain() // started again
+        for (said in listOf("카 톡 좀 열어 줘", "야, 톡톡 켜줘!", "계산기 열어 줘")) brain.onUserUtterance(said).also { advanceUntilIdle() }
+        assertEquals(listOf("com.kakao.talk", "com.kakao.talk", "com.calculator"), opened)
+        assertEquals(0, actionCalls.size)
+        assertFalse(brain.isRunning())
+
+        brain.onUserUtterance("카톡 열고 엄마한테 늦는다고 해 줘")
+        advanceUntilIdle()
+        assertTrue(systemPrompts.last().endsWith("\n* 카톡, 톡톡 -> 카카오톡"))
+        assertFalse("looks like a saved skill", "open_skill S<number>" in actionCalls.single().second)
+
+        locked = true
+        opened.clear()
+        brain.onSpeech("카톡 열어 줘", 100.0, 101.0)
+        advanceUntilIdle()
+        assertEquals("not for anybody who finds the phone", emptyList<String>(), opened)
+    }
+
+    @Test
+    fun theAiCorrectsAndDeletesAQuickOpen() = runTest {
+        val notes = SavedNotes(folder.root, FakeCipher())
+        notes.saveQuickOpens(listOf("카톡", "카카오"), "com.pot")
+        acts = { n -> if (n == 1) "open_app \"카톡\"" else if (n == 2) "quick_open \"카톡, 카카오\" \"카카오톡\"\nopen_app \"카톡\"" else "done \"ok\"" }
+        brain().onUserUtterance("카톡에서 메시지 봐 줘")
+        advanceUntilIdle()
+        assertEquals("the right one, although it is the same line again", listOf("com.pot", "com.kakao.talk"), opened)
+        assertEquals(mapOf("카톡" to "com.kakao.talk", "카카오" to "com.kakao.talk"), notes.quickOpens())
+
+        opened.clear()
+        actionCalls.clear()
+        acts = { n -> listOf("quick_open \"카톡\" \"없는 앱\"\nopen_app \"카톡\"", "forget \"카톡\"\ndone \"saved\"")[n - 1] }
+        brain().onUserUtterance("이건 카톡이 아닌데?")
+        advanceUntilIdle()
+        assertEquals("not the wrong one once more", emptyList<String>(), opened)
+        assertTrue("(no app is called exactly \"없는 앱\")` -> FAILED" in actionCalls[1].second)
+        assertEquals(setOf("카카오"), notes.quickOpens().keys)
+        assertEquals("🗑️ ⚡ 카톡", spoken.last())
+
+        for (bad in listOf("javascript://x", "intent://x")) {
+            acts = { "quick_open \"사이트\" \"$bad\"\ndone \"saved\"" }
+            brain().onUserUtterance("이걸 사이트라고 해")
+            advanceUntilIdle()
+        }
+        acts = { "quick_open \"네이버\" https://www.naver.com/?a=1&b=2\ndone \"saved\"" }
+        brain().onUserUtterance("네이버는 이 주소야")
+        advanceUntilIdle()
+        assertEquals(mapOf("카카오" to "com.kakao.talk", "네이버" to "https://www.naver.com/?a=1&b=2"), notes.quickOpens())
+    }
+
+    @Test
+    fun theAnswerDoesNotHideWhatWasSaved() = runTest {
+        acts = { n -> if (n == 1) "open_app \"카카오톡\"" else "quick_open \"카톡\" here\ndone \"새 메시지가 없어요\"" }
+        brain().onUserUtterance("카톡에 새 메시지 왔어?")
+        advanceUntilIdle()
+        assertEquals("⚡ 카톡 → 카카오톡\n새 메시지가 없어요", spoken.last())
+    }
+
+    @Test
+    fun whatTheAiDoesAndThinksIsShownButNeverWhatItTypes() = runTest {
+        acts = { n -> listOf("click 1 1\ntype \"비밀번호12\"", "escalate \"type \\\"비밀번호12\\\" again?\"", "done \"ok\"")[n - 1] }
+        plans = { verdict(next = true, plan = "Tap Login, then type \\\"비밀번호12\\\"") }
+        brain().onUserUtterance("로그인해 줘")
+        advanceUntilIdle()
+        val steps = listOf(R.string.step_click, R.string.step_type).map { "▶ res:$it" }
+        assertEquals(steps + listOf("💭 type … again?", "💭 Tap Login, then type …"), progress)
+        for (thought in listOf(
+            "Enter \"1234\"", "'1234'를 입력", "\"1234\" 입력", "输入“1234”", "Type 'a1234' in the box, don't wait", "비밀번호 ‘1234’를 적어야 해", "Fill in `1234`", "type \"1234",
+        )) assertFalse(thought, "1234" in SkydiveMobileBrain.withoutTyped(thought))
+        assertEquals("only what is typed", "Tap \"Log in\"", SkydiveMobileBrain.withoutTyped("Tap \"Log in\""))
+        progress.clear()
+        actionCalls.clear()
+        settings = settings.copy(showThoughts = false)
+        brain().onUserUtterance("로그인해 줘")
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), progress)
+    }
+
+    @Test
+    fun aPlannerThatDoesNotAnswerInJsonIsUnderstoodOrAskedOnceMore() = runTest {
+        acts = { n -> if (n == 1) "escalate \"help\"" else "done \"끝\"" }
+        plans = { "click 7 7\ntype \"안녕\"" }
+        brain().onUserUtterance("인사해 줘")
+        advanceUntilIdle()
+        assertTrue("Plan from the planner: click 7 7\ntype \"안녕\"" in actionCalls[1].second)
+        assertEquals(1, plannerCalls.size)
+
+        acts = { "escalate \"help\"" }
+        plans = { if ("not JSON" in it) verdict(done = true, plan = "say \\\"다 됐어요\\\"") else "I think it is done." }
+        brain().onUserUtterance("인사해 줘")
+        advanceUntilIdle()
+        assertEquals("다 됐어요", spoken.last())
+        assertEquals(3, plannerCalls.size)
+
+        plans = { "" }
+        brain().onUserUtterance("인사해 줘")
+        advanceUntilIdle()
+        assertEquals("the user is told", "res:${R.string.brain_request_failed}", spoken.last())
+        assertEquals(5, plannerCalls.size)
+    }
+
+    @Test
+    fun theSameKeyAgainIsNoLoopWhileItGetsSomewhere() = runTest {
+        acts = { n ->
+            look = ByteArray(1000) { i -> if (i == n) 100 else 0 } // the focus has moved
+            if (n <= 9) "press down" else "done \"끝\""
+        }
+        brain().onUserUtterance("맨 아래로 가 줘")
+        advanceUntilIdle()
+        assertEquals(9, executed.size)
+        assertEquals("only the way that worked is asked for", 0, plannerCalls.count { "User goal" in it.second })
+        plannerCalls.clear()
+
+        executed.clear()
+        actionCalls.clear()
+        acts = { n -> if (n <= 3) "press down" else "done \"끝\"" }
+        plans = { verdict(done = true) }
+        brain().onUserUtterance("맨 아래로 가 줘")
+        advanceUntilIdle()
+        assertTrue("nothing moves any more", "WARNING: The fast executor repeats itself" in plannerCalls.first().second)
+        assertEquals(3, executed.size)
     }
 
     @Test
@@ -495,7 +639,7 @@ class TaskLoopTest {
         brain().onUserUtterance("내 차 번호 잊어")
         advanceUntilIdle()
         assertTrue("may be a copy of it: M1 차 번호는 12가 3456. " in plannerCalls.single().second)
-        assertEquals(listOf("🗑️ 차 번호는 12가 3456", "🗑️ 차 번호는 34나 5678"), spoken)
+        assertEquals(listOf("🗑️ 차 번호는 12가 3456", "🗑️ 차 번호는 12가 3456\n🗑️ 차 번호는 34나 5678"), spoken)
         assertEquals(listOf("M2 여권은 서랍에 있음"), notes.findOld("차 번호"))
 
         notes.save("반말로 답하기")

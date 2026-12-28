@@ -12,11 +12,13 @@ import java.io.IOException
  * and the skills' names, but the steps only of the skills it seems to need: people may collect hundreds.
  * When the memories are full, the model moves the facts that matter least to a third file, word for word and with their
  * numbers. That file may grow without limit, because the model only gets what it searches for there (`find_old`).
+ * A fourth file has the names by which the user calls apps and sites, and what each opens: a package or a web address.
  */
 class SavedNotes(dir: File, private val cipher: SecretCipher) {
     private val memories = File(dir, "saved_notes.dat")
     private val skills = File(dir, "saved_skills.dat")
     private val older = File(dir, "saved_old_notes.dat")
+    private val opens = File(dir, "quick_opens.dat") // the name as the id
 
     private class Note(val id: String, val text: String) {
         val isSkill get() = id.startsWith("S")
@@ -115,6 +117,37 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         return if (ours.count { it in theirs } >= 0.3 * minOf(ours.size, theirs.size)) closest else ""
     }
 
+    /** What each of the user's names opens, in the order they were saved. */
+    @Synchronized
+    fun quickOpens(): Map<String, String> = readable(opens).associate { it.id to it.text }
+
+    /** What the user calls `name` is this. Null = nothing is. */
+    fun quickOpen(name: String): String? = quickOpens().entries.firstOrNull { letters(it.key) == letters(name) }?.value
+
+    /** From now on each of `names` opens `target`, whatever it opened before. Raises like [save]. */
+    @Synchronized
+    fun saveQuickOpens(names: List<String>, target: String) {
+        val called = names.map { it.trim().replace(Regex("\\s+"), " ") }.distinctBy(::letters)
+        require(called.isNotEmpty() && called.all { name -> name.length <= 40 && '"' !in name && name.any { it.isLetterOrDigit() } }) {
+            "a name is the few words the user calls it by"
+        }
+        val saved = read(opens)
+        val same = called.map(::letters)
+        saved.notes = saved.notes.filterNot { letters(it.id) in same } + called.map { Note(it, target) }
+        require(saved.notes.size <= MAX_OPENS) { "there are $MAX_OPENS names already: ask the user which to forget" }
+        write(opens, saved)
+    }
+
+    /** Deletes the name, and returns it as it was saved. Raises like [save]. */
+    @Synchronized
+    fun forgetQuickOpen(name: String): String {
+        val saved = read(opens)
+        val old = requireNotNull(saved.notes.firstOrNull { letters(it.id) == letters(name) }) { "there is no \"$name\"" }
+        saved.notes -= old
+        write(opens, saved)
+        return old.id
+    }
+
     private fun letters(text: String) = text.lowercase().filterNot { it.isWhitespace() }
     private fun pairs(text: String) = letters(text).let { it.windowed(2).ifEmpty { listOf(it) }.toSet() }
 
@@ -124,9 +157,10 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
      * The memories and the names of the skills, to go at the end of the system prompt, with the steps of the skills in
      * `opened` and of those that `request` seems to name: at least half of the letter pairs of the name are in it.
      * Works for Korean endings and languages without spaces. The model opens what this misses. A few are all shown.
+     * The quick opens come last, with what each opens as `shown` names it.
      */
     @Synchronized
-    fun prompt(request: String = "", opened: Set<String> = emptySet()): String {
+    fun prompt(request: String = "", opened: Set<String> = emptySet(), shown: (String) -> String = { it }): String {
         val said = letters(request)
         val all = readable(skills)
         val share = all.associateWith { skill ->
@@ -134,17 +168,20 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
             if (skill.id in opened) 2.0 else pairs.count { it in said }.toDouble() / pairs.size
         }
         var room = SHOWN_BYTES
-        val shown = all.sortedByDescending { share.getValue(it) }.filter { skill ->
+        val open = all.sortedByDescending { share.getValue(it) }.filter { skill ->
             val size = skill.text.toByteArray().size
             val wanted = skill.id in opened || (size <= room && (all.size <= FEW || share.getValue(skill) >= 0.5))
             if (wanted) room -= size
             wanted
         }
-        val lines = (readable(memories) + (all - shown.toSet())).map { "- ${it.id} ${it.carried}" } +
-            (if (shown.isEmpty()) emptyList() else listOf(OPEN)) + shown.map { "- ${it.id} ${it.text}" }
+        val lines = (readable(memories) + (all - open.toSet())).map { "- ${it.id} ${it.carried}" } +
+            (if (open.isEmpty()) emptyList() else listOf(OPEN)) + open.map { "- ${it.id} ${it.text}" }
         val moved = old().size
         val aside = if (moved == 0) "" else "\n\nBesides these, $moved $OLDER"
-        return if (lines.isEmpty() && moved == 0) "" else HEADER + lines.joinToString("\n") + aside
+        // With "*", because "- S" is how a skill begins.
+        val names = quickOpens().entries.groupBy({ it.value }, { it.key }).map { (target, same) -> "* ${same.joinToString(", ")} -> ${shown(target)}" }
+        return (if (lines.isEmpty() && moved == 0) "" else HEADER + lines.joinToString("\n") + aside) +
+            if (names.isEmpty()) "" else QUICK_OPENS + names.joinToString("\n")
     }
 
     /** Whether there is a skill with this id. */
@@ -192,6 +229,8 @@ class SavedNotes(dir: File, private val cipher: SecretCipher) {
         const val SHOWN_BYTES = 10 * 1024
         const val FOUND_BYTES = 4 * 1024 // of older facts for one search
         const val FEW = 5 // so many skills are cheaper to show than to open
+        const val MAX_OPENS = 200 // every request carries them all
+        const val QUICK_OPENS = "\n\n## Quick opens\nThe user's own names for apps and sites, as `names -> what they open on this device`:\n"
         val NAME_END = Regex("\\s*：\\s*|\\s*:\\s+")
         const val OPEN = "\nSkills that are open already, as `S<number> name: steps`:"
         const val OLDER = "older facts about the user are kept apart. Emit only `find_old \"WORDS\"`, and the closest ones come with your next turn: " +

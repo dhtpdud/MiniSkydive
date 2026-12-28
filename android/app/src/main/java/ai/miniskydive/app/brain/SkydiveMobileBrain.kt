@@ -50,6 +50,18 @@ interface ExecutorBridge {
     /** A new request starts: what was drawn for the previous one goes, except what the user wanted to stay. */
     fun clearTemporaryOverlay() {}
     fun onAssistantSay(text: String)
+
+    /** What the AI is doing ("▶ ...") or thinking ("💭 ..."). It is worth less than any answer. */
+    fun onProgress(text: String) {}
+
+    /**
+     * The package of the app that is called exactly `name`, or with "" of the one on the screen.
+     * Throws IllegalArgumentException with what the model can do about it.
+     */
+    suspend fun findApp(name: String): String = throw IllegalArgumentException("apps cannot be looked up here")
+
+    /** The name under which the user sees that app. */
+    fun appLabel(packageName: String): String = packageName
     fun onStateChanged(state: BrainState)
     fun annotateCrosshair(snapshot: ScreenSnapshot, frameX: Float, frameY: Float): ScreenSnapshot = snapshot
     fun onExitRequested() {}
@@ -216,7 +228,7 @@ class SkydiveMobileBrain(
         overheard = mutableListOf()
         val job = scope.launch {
             try {
-                runTask(text, voice, continued)
+                if (!openAtOnce(text)) runTask(text, voice, continued)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: ScreenWasOff) {
@@ -231,6 +243,24 @@ class SkydiveMobileBrain(
         activeJob = job
         job.invokeOnCompletion { cause -> if (cause == null && activeJob === job) refreshState() }
         return job
+    }
+
+    /** Opens what the request names, if it asks for nothing else, without the AI. False = the AI has to do it. */
+    private suspend fun openAtOnce(request: String): Boolean {
+        val named = withContext(ioDispatcher) { notes?.quickOpens().orEmpty() }.entries.sortedByDescending { it.key.length }
+            .firstOrNull { ActionParser.matchOpen(request, it.key) != null }
+        val name = named?.key ?: ActionParser.matchOpen(request) ?: return false
+        val target = named?.value ?: try {
+            bridge.findApp(name)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val cmd = ActionCommand("open_app", "open_app \"$name\"", text = name, target = target)
+        if (!bridge.executeAction(cmd, null)) return false
+        // for the AI, in case the user goes on speaking or says that it was the wrong one
+        memory.appendUser("[MODE: FAST_ACTION]\nUser request: $request")
+        memory.appendAssistant(cmd.raw)
+        return true
     }
 
     private suspend fun runTask(request: String, voice: Boolean, continued: Boolean) {
@@ -251,7 +281,7 @@ class SkydiveMobileBrain(
         // In the system prompt and not in the conversation, because a long task drops its first turns.
         suspend fun instructions() = (if (bridge.isTv) MobilePrompts.TV_RULES else "") +
             OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
-            withContext(ioDispatcher) { notes?.prompt(request, openedSkills).orEmpty() }
+            withContext(ioDispatcher) { notes?.prompt(request, openedSkills, ::shownTarget).orEmpty() }
         var instructions = instructions()
         val modeTag = if (deep) "[MODE: DEEP_ACTION]" else "[MODE: FAST_ACTION]"
         val shownRoutes = withContext(ioDispatcher) { routes?.let { TaskRoutes.pick(it.all(), request, SHOWN_ROUTES_BYTES) { route -> route.line } }.orEmpty() }
@@ -269,6 +299,7 @@ class SkydiveMobileBrain(
         var previous = ""
         var lastAction: ActionCommand? = null
         val signatures = mutableListOf<String>()
+        val screens = mutableListOf<ScreenSnapshot?>() // on which each of them was chosen, null = doing it again gets nowhere anyway
         val sinceCheck = mutableListOf<Pair<ActionCommand, Boolean>>() // command, worked
         val worked = mutableListOf<ActionCommand>()
         var settled: Outcome? = null // how the request itself ended, while only what was heard since keeps the task going
@@ -329,15 +360,24 @@ class SkydiveMobileBrain(
                 continue
             }
 
-            val repeatsLaunch = commands.firstOrNull { it.verb == "open_app" || it.verb == "open_url" }
+            if (settings.showThoughts) commands.firstOrNull { it.verb == "escalate" && it.text.isNotBlank() }?.let { showThought(it.text) }
+            val changed = mutableListOf<String>() // what the user has just been shown about their notes
+            // First, or the `open_app "NAME"` after it would open the wrong app once more.
+            val renaming = commands.takeWhile { it.isOverlay || it.verb in TALK_VERBS }.filter { it.verb == "quick_open" }
+            val renamed = renaming.map { changeNotes(it, shownRoutes, instructions, seenOld, changed) }
+            val misnamed = renamed.any { !it.second }
+            val repeatsLaunch = renamed.isEmpty() && commands.firstOrNull { it.verb == "open_app" || it.verb == "open_url" }
                 ?.let { it.raw == signatures.lastOrNull() } == true
-            val results = if (repeatsLaunch) {
-                delay(900L) // it has just been opened: give it time instead of opening it again
-                emptyList()
-            } else {
-                execute(commands, screen, settings)
+            val results = when {
+                misnamed -> emptyList()
+                repeatsLaunch -> {
+                    delay(900L) // it has just been opened: give it time instead of opening it again
+                    emptyList()
+                }
+                else -> execute(commands, screen, settings)
             }
-            val noted = commands.filter { it.verb in NOTE_VERBS }.map { changeNotes(it, shownRoutes, instructions, seenOld) }
+            val noted = renamed + commands.filter { it.verb in NOTE_VERBS && it !in renaming }
+                .map { changeNotes(it, shownRoutes, instructions, seenOld, changed) }
             val lookedUp = noted.lastOrNull()?.takeIf { it.first.verb in LOOKUP_VERBS }
             if (lookedUp?.second == true && lookedUp.first.verb == "open_skill") openedSkills += lookedUp.first.noteId
             if (noted.isNotEmpty()) instructions = instructions()
@@ -348,21 +388,22 @@ class SkydiveMobileBrain(
             if (actions.isNotEmpty()) {
                 lastAction = actions.last()
                 signatures += actions.joinToString("|") { it.raw }
+                screens += screen.takeIf { results.all { (cmd, ok) -> ok && (cmd.verb in REPEATED_VERBS || cmd.verb == "wait") } }
                 waits = 0
             } else if (results.isNotEmpty()) {
                 waits++
                 burst--
             }
-            val repeated = repeatsLaunch || waits >= MAX_WAITS || goesInCircles(signatures)
+            val repeated = repeatsLaunch || waits >= MAX_WAITS || goesInCircles(signatures, screens)
             val done = commands.lastOrNull { it.verb == "done" }
             val escalated = commands.any { it.verb == "escalate" }
             val failed = sinceCheck.any { !it.second }
             // `standby` on its own announces the action that starts the sound, so go on and get that action.
             // After a note on its own, the rest of the request may still be to do.
-            val onlyUnseen = lookedUp != null || (commands.isNotEmpty() && commands.all { it.verb == "standby" || it.verb in NOTE_VERBS })
+            val onlyUnseen = lookedUp != null || misnamed || (commands.isNotEmpty() && commands.all { it.verb == "standby" || it.verb in NOTE_VERBS })
 
             val planning = repeated || escalated || done != null || (results.isEmpty() && !(onlyUnseen && burst < MAX_FAST_BURST)) ||
-                (!deep && (burst >= MAX_FAST_BURST || step - plannedAt >= 3 * MAX_FAST_BURST))
+                (!deep && (burst >= MAX_FAST_BURST || step - plannedAt >= 3 * MAX_FAST_BURST / 2))
             if (!planning) {
                 previous = describe(noted + results)
                 continue
@@ -379,10 +420,10 @@ class SkydiveMobileBrain(
                 else -> voice && step == 1 && commands.isNotEmpty() && results.isEmpty()
             }
             if (answered) {
-                val noteShown = worked.isEmpty() && sinceCheck.any { (cmd, ok) -> ok && cmd.verb in setOf("remember", "forget") }
+                val noteShown = worked.isEmpty() && sinceCheck.any { (cmd, ok) -> ok && cmd.verb in setOf("remember", "forget", "quick_open") }
                 val summary = done?.takeIf { !it.isResting && !noteShown }?.text?.trim().orEmpty()
                 // Never let an internal `done "..."` log summary overwrite a real `say "..."` reply!
-                if (spoken.isEmpty() && settled == null && summary.isNotEmpty()) bridge.onAssistantSay(summary)
+                if (spoken.isEmpty() && settled == null && summary.isNotEmpty()) bridge.onAssistantSay((changed + summary).joinToString("\n"))
                 outcome = settled ?: Outcome.COMPLETED
                 if (overheard.isNullOrEmpty()) break
                 settled = outcome
@@ -407,7 +448,7 @@ class SkydiveMobileBrain(
                     "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}",
                 withCrosshair(after, lastAction),
             )
-            val verdict = OpenAICompatibleClient.parseReflectionJson(reflect(planner, memory.buildOpenAIMessages(instructions)))
+            val verdict = askPlanner(planner, instructions, spoken) ?: ReflectionDecision(taskCompleted = false, shouldContinue = false, nextActionPlan = "")
             memory.appendAssistant(
                 JSONObject().put("task_completed", verdict.taskCompleted).put("should_continue", verdict.shouldContinue)
                     .put("next_action_plan", verdict.nextActionPlan).toString()
@@ -419,10 +460,13 @@ class SkydiveMobileBrain(
             plannedAt = step
             previous = ""
             signatures.clear()
+            screens.clear()
             sinceCheck.clear()
 
             if (verdict.shouldContinue && talkRounds < MAX_TALK_ROUNDS) {
                 plan = verdict.nextActionPlan
+                // Bare commands would tell the user nothing.
+                if (settings.showThoughts && plan.isNotBlank() && ActionParser.commandLines(plan).isEmpty()) showThought(plan)
                 continue
             }
             outcome = if (verdict.taskCompleted) Outcome.COMPLETED else Outcome.BLOCKED
@@ -430,9 +474,10 @@ class SkydiveMobileBrain(
                 ?.takeIf { it.verb == "say" }?.text
             when {
                 message != null -> bridge.onAssistantSay(message)
-                outcome == Outcome.BLOCKED -> if (verdict.nextActionPlan.isNotBlank()) bridge.onAssistantSay(verdict.nextActionPlan)
+                outcome == Outcome.BLOCKED -> bridge.onAssistantSay(verdict.nextActionPlan.ifBlank { bridge.getString(R.string.brain_request_failed) })
                 noted.any { !it.second } -> bridge.onAssistantSay(bridge.getString(R.string.brain_request_failed)) // never its `done "saved"`
-                spoken.isEmpty() -> bridge.onAssistantSay(done?.text?.trim().orEmpty().ifEmpty { bridge.getString(R.string.brain_done, request) })
+                spoken.isEmpty() && (changed.isEmpty() || worked.isNotEmpty()) ->
+                    bridge.onAssistantSay((changed + done?.text?.trim().orEmpty().ifEmpty { bridge.getString(R.string.brain_done, request) }).joinToString("\n"))
             }
             if (overheard.isNullOrEmpty()) break
             settled = outcome
@@ -457,6 +502,22 @@ class SkydiveMobileBrain(
     private class ScreenWasOff : Exception()
 
     private suspend fun reflect(llm: LlmConfig, messages: JSONArray): String = withContext(ioDispatcher) { transport.reflect(llm, messages) }
+
+    /** Null = it gave no answer that can be used, even when asked once more. */
+    private suspend fun askPlanner(llm: LlmConfig, instructions: String, spoken: Set<String>): ReflectionDecision? {
+        val messages = memory.buildOpenAIMessages(instructions)
+        fun read(reply: String) = OpenAICompatibleClient.parseReflectionJson(reply) ?: planIn(reply, spoken)
+        val reply = reflect(llm, messages)
+        return read(reply) ?: read(
+            reflect(llm, messages.put(JSONObject().put("role", "assistant").put("content", reply.ifBlank { "(nothing)" }))
+                .put(JSONObject().put("role", "user").put("content", NOT_JSON)))
+        )
+    }
+
+    private fun showThought(text: String) = bridge.onProgress("💭 " + withoutTyped(text))
+
+    /** What a quick open leads to, as the user and the model get to see it. */
+    private fun shownTarget(target: String) = if ("://" in target) target else bridge.appLabel(target)
 
     /** The commands of one reply and its text. What only shows something to the user is shown while it still streams. */
     private suspend fun ask(
@@ -499,7 +560,11 @@ class SkydiveMobileBrain(
                 if (results.size > 1) break
                 continue
             }
-            results += cmd to bridge.executeAction(cmd, screen)
+            if (settings.showThoughts) {
+                STEP_NAMES[cmd.verb]?.let { bridge.onProgress("▶ ${bridge.getString(it)} ${cmd.keys.joinToString(" ")}".trim()) }
+            }
+            val target = if (cmd.verb == "open_app") withContext(ioDispatcher) { notes?.quickOpen(cmd.text) } else null
+            results += cmd to bridge.executeAction(if (target == null) cmd else cmd.copy(target = target), screen)
             val next = commands.getOrNull(i + 1)
             when {
                 next?.verb == "wait" -> Unit
@@ -515,9 +580,24 @@ class SkydiveMobileBrain(
         return results
     }
 
-    /** Carries out one of the [NOTE_VERBS], and shows the user what was really saved or deleted. */
-    private suspend fun changeNotes(cmd: ActionCommand, shownRoutes: List<Route>, seen: String, seenOld: MutableSet<String>): Pair<ActionCommand, Boolean> = try {
+    /** What `quick_open` is to save. Throws IllegalArgumentException with what the model can do about it. */
+    private suspend fun quickOpenTarget(what: String): String = when {
+        what.equals("here", ignoreCase = true) || POINT.matches(what) -> bridge.findApp("")
+        WEB_ADDRESS.matches(what) -> what
+        "://" in what -> throw IllegalArgumentException("only `here`, an app's name or an http(s) address")
+        else -> bridge.findApp(what)
+    }
+
+    /** Carries out one of the [NOTE_VERBS], and shows the user what was really saved or deleted, which is also added to `changed`. */
+    private suspend fun changeNotes(
+        cmd: ActionCommand,
+        shownRoutes: List<Route>,
+        seen: String,
+        seenOld: MutableSet<String>,
+        changed: MutableList<String>,
+    ): Pair<ActionCommand, Boolean> = try {
         var found = ""
+        val target = if (cmd.verb == "quick_open") quickOpenTarget(cmd.text) else ""
         val shown = withContext(ioDispatcher) {
             val store = requireNotNull(notes) { "nothing can be remembered here" }
             val route = shownRoutes.firstOrNull { "#${it.id}" == cmd.noteId }
@@ -536,11 +616,16 @@ class SkydiveMobileBrain(
                     "" // nothing is lost, and there may be a password among them
                 }
                 cmd.verb == "remember" -> "💾 " + store.save(cmd.text, cmd.noteId, seen)
+                cmd.verb == "quick_open" -> {
+                    store.saveQuickOpens(cmd.keys, target)
+                    "⚡ ${cmd.keys.joinToString(", ")} → ${shownTarget(target)}".also { found = it } // it may have been the wrong app
+                }
                 route != null -> {
                     routes?.drop(route.id)
                     require(routes?.all().orEmpty().none { it.id == route.id }) { "${cmd.noteId} could not be deleted" }
                     "🗑️ " + route.line
                 }
+                store.quickOpen(cmd.noteId) != null -> "🗑️ ⚡ " + store.forgetQuickOpen(cmd.noteId)
                 else -> {
                     val copy = store.copyOf(cmd.noteId)
                     require(copy.isEmpty() || !seenOld.add(copy)) { "not deleted yet, because this older fact may be a copy of it: $copy. `forget` that one too if it is, and this one again" }
@@ -548,8 +633,11 @@ class SkydiveMobileBrain(
                 }
             }
         }
-        if (shown.isNotEmpty()) bridge.onAssistantSay(shown)
-        (if (found.isEmpty()) cmd else cmd.copy(raw = "${cmd.raw} (the closest first, a higher number is newer, some may have nothing to do with it: $found)")) to true
+        if (shown.isNotEmpty()) {
+            changed += shown
+            bridge.onAssistantSay(changed.joinToString("\n"))
+        }
+        (if (found.isEmpty()) cmd else if (found == shown) cmd.copy(raw = "${cmd.raw} ($shown)") else cmd.copy(raw = "${cmd.raw} (the closest first, a higher number is newer, some may have nothing to do with it: $found)")) to true
     } catch (e: IllegalArgumentException) {
         cmd.copy(raw = "${cmd.raw} (${e.message})") to false
     } catch (e: IOException) {
@@ -621,15 +709,32 @@ class SkydiveMobileBrain(
         emptyList()
     }
 
-    private companion object {
-        const val MAX_FAST_BURST = 6
+    internal companion object {
+        const val MAX_FAST_BURST = 12
         const val MAX_WAITS = 8
 
         /** Planner checks in a row without one action that worked. */
         const val MAX_TALK_ROUNDS = 3
         const val SHOWN_ROUTES_BYTES = 4096
         val LOOKUP_VERBS = setOf("open_skill", "find_old") // the model needs their result before it can go on
-        val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old")
+        val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old", "quick_open")
+        val REPEATED_VERBS = setOf("press", "scroll") // doing one again gets further, as long as the screen changes
+
+        /** The other actions show by themselves what they do. */
+        val STEP_NAMES = mapOf(
+            "click" to R.string.step_click, "double_click" to R.string.step_double_click, "right_click" to R.string.step_right_click,
+            "drag" to R.string.step_drag, "scroll" to R.string.step_scroll, "type" to R.string.step_type, "press" to R.string.step_press,
+        )
+        val POINT = Regex("[\\d.]+[\\s,]+[\\d.]+") // the Windows app points at a window instead of `here`
+        val WEB_ADDRESS = Regex("https?://[^\\s/\"]+\\S*", RegexOption.IGNORE_CASE)
+        val TYPING = Regex("\\b(?:typ|enter|input|insert|fill|writ|password|passcode|pin\\b)|입력|비밀번호|암호|인증|적[어으는고]|[쓰써]|输入|填|密码|验证码", RegexOption.IGNORE_CASE)
+        val QUOTED = Regex("\"[^\"\\n]*\"?|“[^”\\n]*”?|‘[^’\\n]*’?|「[^」\\n]*」?|『[^』\\n]*』?|`[^`\\n]*`?|(?<!\\w)'[^'\\n]*'")
+
+        /**
+         * What is to be typed may be a password.
+         * shortcut: a thought that names it without quotation marks shows it, mask by the typed commands once that is seen to happen.
+         */
+        fun withoutTyped(thought: String) = if (TYPING.containsMatchIn(thought)) QUOTED.replace(thought, "…") else thought
         val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate")
         val ENTER_KEYS = setOf("enter", "return", "search")
         val SETTLE_MS = mapOf(
@@ -655,10 +760,30 @@ class SkydiveMobileBrain(
             "(with `standby` on the line before it if sound will play, and `wait MS` on the line after it if its result takes time), " +
             "$NO_ACTION_OUTPUT. No prose."
 
-        /** The last one, two or three steps were the same as those before them. */
-        fun goesInCircles(steps: List<String>): Boolean =
-            (steps.size >= 3 && steps.takeLast(3).distinct().size == 1) ||
-                (2..3).any { k -> steps.size >= 2 * k && steps.takeLast(k) == steps.dropLast(k).takeLast(k) }
+        const val SCREEN_STILL = 0.005 // less is a caret, clock or spinner
+        const val FOCUS_MOVED = 0.0005 // what keys do can be small
+
+        /**
+         * The last one, two or three steps were the same as those before them. With keys and scrolling (`screens` not null)
+         * only if the screen was back to what it was then: in a list, doing the same again gets somewhere.
+         */
+        fun goesInCircles(steps: List<String>, screens: List<ScreenSnapshot?>): Boolean = (1..3).any { k ->
+            val again = steps.size >= maxOf(3, 2 * k) && steps.takeLast(k) == steps.dropLast(k).takeLast(k) && (k > 1 || steps[steps.size - 3] == steps.last())
+            val now = screens.lastOrNull()
+            val before = screens.getOrNull(screens.size - 1 - k)
+            again && (null in screens.takeLast(k + 1) || !now!!.looksDifferent(before!!, if (steps.takeLast(k).any { "scroll" in it }) SCREEN_STILL else FOCUS_MOVED))
+        }
+
+        const val NOT_JSON = "[MODE: SLOW_REFLECT] That was not JSON, so nothing came of it. You are the planner now: answer the message before it again, " +
+            "with one JSON object and nothing else: task_completed, should_continue, next_action_plan."
+
+        /** The commands of a planner that has answered like the one who acts, as its plan: it knew what is to be done next. */
+        fun planIn(reply: String, spoken: Set<String>): ReflectionDecision? {
+            val lines = ActionParser.commandLines(reply).ifEmpty { return null }
+            val news = lines.filter { it.verb == "say" && it.text !in spoken }
+            val over = lines.all { it.verb in setOf("done", "say", "noop") } && (lines.last().verb == "done" || news.isEmpty())
+            return ReflectionDecision(taskCompleted = over, shouldContinue = !over, nextActionPlan = (if (over) news else lines).joinToString("\n") { it.raw })
+        }
 
         fun describe(results: List<Pair<ActionCommand, Boolean>>) =
             results.joinToString("; ") { (cmd, ok) -> "`${cmd.raw}` -> ${if (ok) "ok" else "FAILED"}" }

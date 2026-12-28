@@ -12,6 +12,10 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.Log
 import android.view.View
 import androidx.core.graphics.ColorUtils
@@ -52,6 +56,11 @@ class InkOverlayView(context: Context) : View(context) {
     /** Where the floating bar is, so that no label lands under it. */
     var barBox: () -> Box? = { null }
 
+    /** The bar with the answer and the input field above it. */
+    var panelBox: () -> Box? = { null }
+    private var progress: StaticLayout? = null
+    private var progressExpiresMs = 0L
+
     private val density = resources.displayMetrics.density.coerceAtLeast(1f)
     private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -66,6 +75,22 @@ class InkOverlayView(context: Context) : View(context) {
         color = Color.WHITE
     }
     private val boxRect = RectF()
+    private val progressPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 13f * this@InkOverlayView.density // TextPaint has a density of its own
+        color = Color.WHITE
+    }
+
+    /** Beside the floating bar: what was heard, or what the AI thinks or does. "" removes it. */
+    fun showProgress(text: String) {
+        post { // after a `clearTemporary` that was asked for before it
+            val line = text.trim().replace(Regex("\\s+"), " ")
+            val room = (width * 0.9f - 24f * density).coerceIn(1f, 480f * density).toInt()
+            progress = if (line.isEmpty()) null else StaticLayout.Builder.obtain(line, 0, line.length, progressPaint, room)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER).setMaxLines(2).setEllipsize(TextUtils.TruncateAt.END).build()
+            progressExpiresMs = SystemClock.uptimeMillis() + 7000L
+            invalidate()
+        }
+    }
 
     fun showTouchRipple(physX: Float, physY: Float) {
         post {
@@ -105,6 +130,7 @@ class InkOverlayView(context: Context) : View(context) {
             drawings.removeAll { !it.pinned }
             labels.removeAll { it.expiresMs != Long.MAX_VALUE }
             captionText = ""
+            progress = null
             invalidate()
         }
     }
@@ -224,6 +250,9 @@ class InkOverlayView(context: Context) : View(context) {
             canvas.drawText(captionText, boxRect.left + 16f * density, by - 3f * density, textPaint)
         }
 
+        if (now >= progressExpiresMs + FADE_MS) progress = null
+        progress?.let { drawProgress(canvas, it, fade(progressExpiresMs)) }
+
         for (rp in ripples) {
             next = now
             val p = (now - rp.startMs) / RIPPLE_MS.toFloat()
@@ -233,6 +262,25 @@ class InkOverlayView(context: Context) : View(context) {
 
         // What stays on screen for good must not redraw it for good.
         if (next <= now) postInvalidateOnAnimation() else if (next < Long.MAX_VALUE) postInvalidateDelayed(next - now)
+    }
+
+    private fun drawProgress(canvas: Canvas, text: StaticLayout, visible: Float) {
+        val pad = 12f * density
+        val gap = 8f * density
+        val w = (0 until text.lineCount).maxOf(text::getLineWidth) + 2 * pad
+        val h = text.height + pad
+        val panel = panelBox() ?: Box(width / 2f, height * .85f, width / 2f, height * .85f)
+        val cx = ((panel.left + panel.right) / 2).coerceIn(w / 2, max(w / 2, width - w / 2))
+        val top = if (panel.top > height / 2f) panel.top - gap - h else panel.bottom + gap
+        boxRect.set(cx - w / 2, top, cx + w / 2, top + h)
+        fillPaint.color = DARK
+        fillPaint.alpha = (215 * visible).toInt()
+        canvas.drawRoundRect(boxRect, pad, pad, fillPaint)
+        progressPaint.alpha = (255 * visible).toInt()
+        canvas.save()
+        canvas.translate(cx - text.width / 2f, top + pad / 2)
+        text.draw(canvas)
+        canvas.restore()
     }
 
     private companion object {

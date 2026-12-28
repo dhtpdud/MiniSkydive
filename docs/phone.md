@@ -46,6 +46,8 @@ Of the standalone app:
 - **Hands-Free Without Mishaps**: Wake word, automatic standby before sound plays, and a running task that carries on while people talk nearby.
 - **Keeps the Screen On While It Works**: If you turn it off anyway, the AI finishes its answer and goes on once the phone is unlocked again within 10 minutes. It cannot touch apps while the screen is off or locked. Where Android hides floating windows, such as permission dialogs, the usual display timeout may still apply.
 - **Learns What Worked**: Keeps the steps of finished tasks as short notes on the phone, without typed text, and uses them for similar requests.
+- **Your Own Names for Apps and Sites**: Tell it once what you call an app ("this is KakaoTalk, open it when I say Katalk"). From then on "open Katalk" opens it at once, without asking the AI, and so does "open" with the exact name of any installed app. If the wrong one opens, just say so and the AI corrects it. The names are encrypted on the phone and sent to your AI with each request.
+- **Shows What It Is Doing**: A short caption beside the capsule tells what the AI does and thinks. Captions never quote what it types; only a thought that mentions such text without quotation marks can show it. You can turn the captions off in the settings.
 - **Shared Settings File**: Export the settings here and import them in the Windows app, or the other way around. API keys are included only if you ask for it.
 
 - **100% Bundled Offline Speech Engine**: Pre-packaged `SenseVoice-Small int8` + `Silero VAD` inside the `.apk` — works offline on all Android ROMs without Google Play Services or first-launch HuggingFace downloads.

@@ -43,6 +43,48 @@ class SkydiveMobileBrainTest {
     )
 
     @Test
+    fun textOfSeveralLinesStaysOneCommand() {
+        fun parse(text: String) = LineActionParser().let { p -> text.chunked(3).flatMap(p::feed) + p.flush() }.map { it.verb to it.text }
+        assertEquals(
+            listOf("type" to "장보기\n\n- 우유\nclick here", "press" to ""),
+            parse("type \"장보기\n\n- 우유\nclick here\"\npress enter\n"),
+        )
+        assertEquals("its quote was forgotten", listOf("type" to "안녕", "press" to ""), parse("type \"안녕\npress enter"))
+        assertEquals(listOf("say" to "첫 줄\n둘째 줄"), parse("say \"첫 줄\n둘째 줄"))
+        assertEquals(listOf("label" to "가\n나", "done" to "ok"), parse("label 10 20 \"가\n나\" size=40\ndone \"ok\""))
+        assertEquals("whole in one line", listOf("say" to "it's 5", "done" to "ok"), parse("say \"it's 5\"\ndone \"ok\""))
+        assertEquals(listOf("press", "type"), ActionParser.commandLines("1. press down down center\n2. type \"a\"").map { it.verb })
+        for (prose in listOf("Press Enter to submit", "Type your answer in the box", "click 5 5\nand then wait")) {
+            assertTrue(prose, ActionParser.commandLines(prose).isEmpty())
+        }
+        assertEquals(4000, ActionParser.parseLine("wait rest")!!.ms)
+    }
+
+    @Test
+    fun onlyARequestToOpenAnAppOpensIt() {
+        for (text in listOf("카톡 열어줘", "야, 카 톡 좀 열어 주실래요?", "카톡 앱을 실행해 줘", "카톡 열어줄 수 있어?", "please open 카톡", "카톡 켜줘", "打开카톡")) {
+            assertNotNull(text, ActionParser.matchOpen(text, "카톡"))
+        }
+        val others = listOf(
+            "카톡 열고 엄마한테 늦는다고 해줘", "카톡 열어줘 그리고 계산기도", "카톡 열어줘 하면 이거 열어주면 되는거야",
+            "카톡 열어줘 했는데 왜 팟플레이어를 열어?", "이건 카톡이 아닌데? 이걸 왜 연거야?", "카톡 설정 열어줘", "카톡 열지 마", "카톡 열려 있어?",
+        )
+        for (text in others) assertEquals(text, null, ActionParser.matchOpen(text, "카톡"))
+        assertEquals(null, ActionParser.matchOpen("open chatgpt", "chat"))
+        assertEquals("계산기", ActionParser.matchOpen("계산기 앱 좀 열어 줘."))
+        assertEquals("Play Store", ActionParser.matchOpen("Open the Play Store app, please"))
+        assertEquals("that may ask for more than the app", null, ActionParser.matchOpen("라디오 켜 줘"))
+    }
+
+    @Test
+    fun aPlanMayBeAListAndGoOnUnlessItIsDone() {
+        fun read(json: String) = OpenAICompatibleClient.parseReflectionJson(json)
+        assertEquals("a\nb", read("""{"task_completed": false, "next_action_plan": ["a", "b"]}""")!!.also { assertTrue(it.shouldContinue) }.nextActionPlan)
+        assertFalse(read("""{"task_completed": true}""")!!.shouldContinue)
+        for (none in listOf("", "sorry } { no", "{}", "{\"x\": 1}")) assertEquals(none, null, read(none))
+    }
+
+    @Test
     fun testStreamingLineActionParserAndInstantIntents() {
         assertTrue(ActionParser.matchInstantStop("停一下！"))
         assertTrue(ActionParser.matchInstantStop("Cancel"))
@@ -184,7 +226,7 @@ class SkydiveMobileBrainTest {
         val ref = OpenAICompatibleClient.parseReflectionJson(
             "```json\n{\"task_completed\": true, \"should_continue\": true, \"next_action_plan\": \"done\"}\n```"
         )
-        assertTrue(ref.taskCompleted)
+        assertTrue(ref!!.taskCompleted)
         assertFalse(ref.shouldContinue)
 
         // Real TCP SSE stream + mid-stream cancelActiveCall() abort verification

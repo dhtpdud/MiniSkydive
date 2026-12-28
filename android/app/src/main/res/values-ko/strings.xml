@@ -28,7 +28,6 @@
     <string name="toast_stopped">실행을 중지하고 캡슐을 닫았습니다</string>
     <string name="status_on">켜짐</string>
     <string name="status_off">꺼짐</string>
-    <string name="bubble_voice">음성: %1$s</string>
     <string name="notification_channel">MiniSkydive 실시간 음성 도우미</string>
     <string name="notification_text">캡슐 실행 중 · 언제든지 중지하거나 종료할 수 있습니다</string>
     <string name="notification_waiting">10분 안에 화면을 켜고 잠금을 풀면 작업을 이어서 합니다</string>
@@ -147,4 +146,14 @@
     <string name="settings_saved">변경 사항을 적용했습니다</string>
     <string name="keys_not_saved">이 기기에서 API 키를 암호화하지 못해 키는 저장하지 않았습니다.</string>
     <string name="state_standby">● “%1$s”라고 부르세요</string>
+    <string name="sw_thoughts">AI의 생각과 진행 과정을 자막으로 표시</string>
+    <string name="info_about">%1$s 설명</string>
+    <string name="step_click">누르기</string>
+    <string name="step_double_click">두 번 누르기</string>
+    <string name="step_right_click">길게 누르기</string>
+    <string name="step_drag">밀기</string>
+    <string name="step_scroll">스크롤</string>
+    <string name="step_type">글자 입력</string>
+    <string name="step_press">키 누르기</string>
+    <string name="name_with_info">%1$s  ⓘ</string>
 </resources>
