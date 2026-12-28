@@ -302,6 +302,10 @@ def test_a_moving_background_does_not_hide_the_page(screen):
         screen.now += 1
         before, im = screen.now, screen.look()
         assert not _count(im, PINK) and _count(im, BLACK) < 9000 and screen.now - before < 0.1  # nobody waits
+    # The same once the field has been scrolled out of sight
+    screen.shown = lambda t: Image.effect_noise(SCREEN[2:], 90).point(lambda v: 64 + v // 2).convert("RGB")
+    screen.told = lambda t: [_field(500, shown=False), PAGE]
+    assert not _count(screen.look(), BLACK)
 
 
 @pytest.mark.parametrize("title", ["", "Shop of everything, with a long name"])
