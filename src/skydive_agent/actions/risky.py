@@ -6,6 +6,7 @@ program and the text that was typed count. Names are matched as a whole: "내보
 from __future__ import annotations
 
 import ctypes
+import math
 import re
 import time
 from ctypes import wintypes
@@ -158,6 +159,26 @@ def of_window(window: int) -> tuple[str, str]:
 
 # Commands
 
+_looked: dict[int, float] = {}  # window -> when
+
+
+def _tells_later(window: int) -> bool:
+    name = ctypes.create_unicode_buffer(40)
+    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 40)  # type: ignore[attr-defined]
+    return name.value.startswith(("Chrome_WidgetWin_", "MozillaWindowClass"))
+
+
+def _at(point: tuple[int, int], window: int) -> uia.Control | None:
+    """A browser, or an app made of web pages, only begins to tell its controls when it is first asked, up to 0.5 s later."""
+    at, now = uia.at(*point), time.monotonic()
+    if now - _looked.get(window, -math.inf) > 60 and _tells_later(window):
+        while (at is None or not at.name and at.kind == "text") and time.monotonic() < now + 0.8:
+            time.sleep(0.05)
+            at = uia.at(*point)
+    _looked[window] = time.monotonic()
+    return at
+
+
 @dataclass(frozen=True)
 class Risk:
     """`what`: "send", "pay" or "delete", "" = only the model says that the user is to be asked. Two are equal if a yes to one is a yes to the other."""
@@ -235,9 +256,10 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
     `goal`: the user's request. `must`: the model has said itself that this needs a yes.
     """
     what = text = control = ""
+    harmless = cmd.verb == "type"
     if points:
         window = window_at(*points[0])
-        at = uia.at(*points[0])
+        at = _at(points[0], window)
         program, title = of_window(window)
         app, waits = _app(program, title), typed.get(window, "")
         if at is not None and len(points) > 1:
@@ -251,6 +273,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         if app == "chat" and waits and not name and (at is None or at.kind in _PRESSED):
             what = "send"  # it does not tell its buttons
         control = name if at is not None and at.kind in _PRESSED else ""
+        harmless = at is not None and at.kind in ("field", "combobox")
         if what == "send":
             focus = uia.focused()
             if focus is None or not focus.password:
@@ -278,8 +301,8 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
             what = "delete"
     if what == "send" and not must and asked_for_ai(app, control, goal):
         return None
-    if not (what or must):
-        return None
+    if not what and (harmless or not must):
+        return None  # `confirm` is meant for what comes after the typing
     return Risk(what, window, control, text.strip()[:4000] if what in ("send", "delete") else "", title)
 
 

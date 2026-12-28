@@ -506,15 +506,16 @@ class _SkydiveWireExecutor:
             now = risky.look(cmd, points, session.typed, goal=runtime._current_goal or "", must=bool(words or declined))
             if agreed:
                 return None if now == risk else risky.CHANGED
-            self._to_ask = 0.0, ""
-            if now is not None and not now.what and not words:  # not its first try: only the same is asked about without `confirm`
+            if now is None:
+                return None
+            if not now.what and not words:  # not its first try: only the same is asked about without `confirm`
                 if declined is None or now != declined[2]:
                     return None
                 words = declined[1]
-            if now is not None and runtime._state == "early_acting":
+            if runtime._state == "early_acting":
                 return risky.WHILE_SPEAKING
-            risk = now
-            return now and "not yet"
+            risk, self._to_ask = now, (0.0, "")
+            return "not yet"
 
         async def do(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
             done = await self._execute(cmd, frame, check)

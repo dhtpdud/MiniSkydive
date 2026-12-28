@@ -107,6 +107,8 @@ def pc(monkeypatch):
     monkeypatch.setattr(uia, "at", lambda x, y: pc.at)
     monkeypatch.setattr(uia, "focused", lambda: pc.focus)
     monkeypatch.setattr(uia, "read", lambda **_: pc.all)
+    monkeypatch.setattr(risky, "_tells_later", lambda window: window == SHOP)
+    risky._looked.clear()
     return pc
 
 
@@ -160,6 +162,18 @@ def test_other_programs_ask_nothing_for_enter_but_for_a_button(pc):
     pc.at = control("button", "결제하기")
     assert look("click 5 5") == look("double_click 5 5") == look("mouse_down 5 5") == look("drag 5 5 6 6") == ("pay", "")
     assert look("drag 5 5 300 300") is None and look("click 5 5 right") is None
+
+
+def test_a_browser_is_given_time_to_tell_its_buttons_once(pc, monkeypatch):
+    pc.front, told = SHOP, []
+
+    def at(*_):
+        told.append(1)
+        return control("button", "결제하기") if len(told) == 3 else control("text")
+
+    monkeypatch.setattr(uia, "at", at)
+    assert look("click 5 5") == ("pay", "") and len(told) == 3
+    assert look("click 5 5") is None and len(told) == 4  # a game in the browser has no names, and is not slowed down
 
 
 def test_files_are_deleted_by_key_but_not_the_letters_of_a_name(pc):
@@ -441,6 +455,9 @@ def test_the_model_can_ask_about_anything_by_itself(app, pc):
         assert (await do(app)).ok  # it did not ask, and this is no name to know
         assert (await do(app, 'confirm "민수를 차단할까요?"')).ok and app.question is None
         await do(app, "scroll 5 5 0 100")  # only for what acts
+        pc.at = control("field", "", "")
+        assert (await do(app)).ok and (await do(app, 'type "x"')).ok and app.question is None
+        pc.at = control("button", "차단")
         task, question = await asked(app)
         assert question["question"] == "민수를 차단할까요?" and question["detail"] == "엄마\n[차단]"
         await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
