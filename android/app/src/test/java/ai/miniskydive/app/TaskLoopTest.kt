@@ -471,10 +471,18 @@ class TaskLoopTest {
     @Test
     fun itRestsWhenToldTo() = runTest {
         settings = settings.copy(wakeEnabled = true)
-        acts = { "standby\ndone \"resting\"" }
-        brain().onSpeech("헤이 스카이, 이제 쉬어", 0.0, 1.0)
+        val brain = brain()
+        for (end in listOf("resting", "쉬고 있을게요")) {
+            acts = { "standby\ndone \"$end\"" }
+            brain.onSpeech("헤이 스카이, 이제 쉬어", 0.0, 1.0)
+            advanceUntilIdle()
+            assertEquals(end, BrainState.STANDBY, states.last())
+        }
+        actionCalls.clear()
+        acts = { n -> if (n == 1) "click 5 5" else "standby\ndone \"완료\"" }
+        brain.onSpeech("헤이 스카이, 설정 눌러 줘", 50.0, 51.0)
         advanceUntilIdle()
-        assertEquals(BrainState.STANDBY, states.last())
+        assertEquals("it did something, so this was no rest", BrainState.LISTENING, states.last())
     }
 
     @Test

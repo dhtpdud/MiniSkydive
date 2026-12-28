@@ -497,6 +497,7 @@ class SkydiveMobileBrain(
         }
 
         overheard = null
+        if (lastAction == null && !gate.isAwake) gate.standby() // it only went to rest, whatever words its `done` has
         settleRoutes(settings, request, outcome, plannerChecks, worked, instructions)
         if (settings.keepRequests) updateRequests(planner, standing, instructions)
     }
