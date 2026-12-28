@@ -6,7 +6,8 @@ import json
 import sys
 
 import pytest
-from test_quick_actions import LOUDER, SOFTER
+from test_keep_requests import _frame
+from test_quick_actions import LOUDER, SOFTER, _connected
 from test_task_crew import OMOK, SNAKE, _browser_is, _playing, _Users, _World
 from test_wake_word import _say, _scripted_session, _until
 
@@ -554,6 +555,34 @@ def test_what_is_asked_next_waits_for_it_but_a_stop_gets_through(tmp_path, desk)
         await asyncio.sleep(0.3)
         assert not session._asr_tasks and "저장할지" not in _said(session)[-1] and len(llm.prompts) == 4
         await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_what_is_asked_next_does_not_hold_up_the_connection_that_the_undo_is_acknowledged_over(tmp_path, desk, monkeypatch):
+    monkeypatch.setattr(SkydiveAppSession, "_capture_local_target", lambda *_, **__: _frame())  # never the real screen
+
+    async def run():
+        session, llm = _scripted_session(tmp_path, 'done "ok"', wake=False)
+        lines = []
+
+        def answer(cmd):
+            lines.append(cmd["line"])
+            if cmd["line"] == LOUDER:  # the user is faster than the acknowledgement of the undo
+                client("input.text.append", text="뉴스 정리해 줘")
+            client("computer.command.results", results=[{"cmd_id": cmd["cmd_id"], "ok": True}])
+
+        client, inbox = _connected(session, answer)
+        connection = asyncio.create_task(session.run())
+        client("session.create", mode="drive")
+        client("input.text.append", text="소리 좀 줄여 줘")
+        await _until(lambda: lines and session._active_task_id is None)
+        client("input.text.append", text="되돌려")
+        await _until(lambda: llm.prompts and session._active_task_id is None)
+        assert lines[:2] == [SOFTER, LOUDER] and _said(session) == ["소리를 되돌렸어요."]
+        inbox.put_nowait({"type": "websocket.disconnect"})
+        await asyncio.wait_for(connection, 5)
 
     asyncio.run(run())
 
