@@ -24,14 +24,16 @@ SOMETHING_ELSE = "asked about it, the user said something else, so it was not do
 CHANGED = "the user said yes, but the screen has changed since, so it was not done. Look at the new screenshot"
 WHILE_SPEAKING = "not before the user has finished speaking"
 OURS = "the user is being asked something in MiniSkydive's own window there, which only they can answer: `wait`"
+OWN = "MiniSkydive's own window is there, which only the user can use: go on in another place or window, or `say` what they would have to do in it"
+ASK_AGAIN = "; the user has NOT been asked: give `confirm` again on the line before it"
 NEEDS_YES = "this sends, pays or deletes something, which needs the user's yes: do not do it in another way, report it instead"
 NOT_ASKED = "nobody can be asked here: `say` what you would do, and `done`"
 REFUSALS = (NO, NOBODY, SOMETHING_ELSE, CHANGED)
 
-_ENTER, _SPACE, _DELETE, _SHIFT, _CTRL, _ALT = 0x0D, 0x20, 0x2E, 0x10, 0x11, 0x12
+_ENTER, _SPACE, _DELETE, _SHIFT, _CTRL, _ALT, _WIN = 0x0D, 0x20, 0x2E, 0x10, 0x11, 0x12, 0x5B
 _CLICKS = ("click", "double_click", "mouse_down", "drag", "stroke")
 _KEYS = ("press", "hotkey", "type")
-ACTING = frozenset({*_CLICKS, *_KEYS, "right_click"})
+ACTING = frozenset({*_CLICKS, *_KEYS, "right_click", "open_url"})
 _PRESSED = ("button", "menuitem", "link", "item", "text")  # "text": a button that a page or an app has only drawn
 
 
@@ -40,6 +42,7 @@ _PRESSED = ("button", "menuitem", "link", "item", "text")  # "text": a button th
 _UNSEEN_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff&]")
 _HINT_RE = re.compile(r"[(（\[【][^)）\]】]{0,24}[)）\]】]|\s(?:del|f\d+|(?:ctrl|alt|shift)\s*[+-]\s*\S+(?:\s*\+\s*\S+)*)$", re.IGNORECASE)  # "(N)", "(3)", "(Ctrl-Enter)"
 _AMOUNT_RE = re.compile(r"\S*\d\S*|[^\w\s]")
+_ROLE_RE = re.compile(r"(?<=\S)(?: (?:버튼|button)| ?按[钮鈕])$")
 
 _EN_VERBS = {"send": "send", "pay": "pay", "buy": "pay", "purchase": "pay", "order": "pay", "delete": "delete"}
 _EN_ABOUT = {"settings", "setting", "options", "preferences", "by", "help", "policy", "feedback", "back", "backward", "receive"}  # "Send to back"
@@ -48,28 +51,30 @@ _EN_PLAIN = {"now", "it", "again", "anyway", "all", "for", "everyone", "permanen
              "email", "mail", "post", "comment", "chat", "file", "files", "item", "items", "and"}  # "Buy tickets" as a link only leads there
 _EN_PHRASES = {
     "send": r"schedule send",
-    "pay": r"(?:place|submit|confirm|complete|make)(?: (?:your|the|a|and))?(?: (?:order|purchase|payment|transfer|bid|pay|buy))+"
-           r"|(?:review|agree|accept|continue)(?: and)? (?:pay|buy|order)|transfer (?:now|money|funds)",
+    "pay": r"(?:place|submit|confirm|complete|make)(?:(?: (?:your|the|my|a|and))* (?:order|purchase|payment|transfer|bid|pay|buy))+(?: now)?"
+           r"|(?:review|agree|accept|continue|submit|save|sign|book|reserve)(?: and)? pay(?: now)?"  # "&" is left out in `_plain`
+           r"|(?:(?:agree|accept|continue)(?: and)?|review and) (?:buy|order)(?: now)?|transfer (?:now|money|funds)",
     "delete": r"(?:move|send) to (?:the )?(?:trash|bin|recycle bin)|empty (?:the )?(?:trash|bin|recycle bin)",
 }
 _KO_ONCE = r"(?:바로|즉시|일괄|전체|선택|모두|영구|완전|메시지|메일|쪽지)?"
 _KO_VERBS = {"send": rf"{_KO_ONCE}(?:보내기|(?:전송|발송|송신)하기)",
              "pay": rf"{_KO_ONCE}(?:결제|구매|구입|주문|송금|이체)하기",
              "delete": rf"{_KO_ONCE}삭제(?:하기)?"}
-_KO_NOUNS = {"send": r"(?:(?:지금|바로|즉시|일괄|메시지|메일|쪽지|문자) ?)?(?:전송|발송)", "pay": r"(?:(?:지금|바로|즉시) ?)?(?:결제|구매|구입|주문|송금|이체)"}
+_KO_NOUNS = {"send": r"(?:(?:지금|바로|즉시|일괄|메시지|메일|쪽지|문자) ?)?(?:전송|발송)",
+             "pay": r"\S*(?:카드|페이|이체|휴대폰|핸드폰)(?:으?로)? ?결제|(?:(?:지금|바로|즉시) ?)?(?:결제(?: ?진행)?|구매|구입|주문|송금|이체)"}
 _KO_NOT = {"뒤로", "의견", "피드백", "자동"}  # "맨 뒤로 보내기", "자동 삭제"
 _KO_THROW_RE = re.compile(r"휴지통(?:으로 이동|으로 보내기|에 버리기| 비우기)")
-_ZH = r"(?:确认|確認|立即|马上|永久|彻底|全部|批量)?"
+_ZH = r"(?:确认并?|確認並?|同意并|立即|马上|永久|彻底|全部|批量)?"
 _ZH_NAMES = {"send": _ZH + r"(?:发送|發送|傳送|送出)(?:消息|訊息|信息|邮件|郵件|短信)?",
-             "pay": _ZH + r"(?:支付|付款|购买|購買|下单|下單|提交订单|提交訂單|转账|轉帳)",
+             "pay": _ZH + r"(?:支付|付款|购买|購買|下单|下單|提交订单(?:并支付|并付款)?|提交訂單|转账|轉帳)",
              "delete": _ZH + r"(?:删除|刪除)(?:消息|訊息|文件|邮件|郵件)?|移到废纸篓|移至垃圾桶|清空回收站"}
 # On so many pages these only open something that they count once something was typed there
-_POSTS = {"post", "tweet", "publish", "reply", "comment", "게시", "게시하기", "답글", "댓글", "发布", "發佈", "发表", "發表", "回复", "评论"}
+_POSTS = {"post", "tweet", "publish", "reply", "comment", "게시", "게시하기", "답글", "댓글", "답글 등록", "댓글 등록", "发布", "發佈", "发表", "發表", "回复", "评论"}
 
 
 def _plain(name: str) -> str:
     name = _HINT_RE.sub(" ", _UNSEEN_RE.sub("", name))
-    return " ".join(_AMOUNT_RE.sub(" ", name).casefold().split())
+    return _ROLE_RE.sub("", " ".join(_AMOUNT_RE.sub(" ", name).casefold().split()))
 
 
 def of_name(name: str, kind: str = "button", *, typed: bool = False) -> str:
@@ -79,7 +84,7 @@ def of_name(name: str, kind: str = "button", *, typed: bool = False) -> str:
     if typed and plain in _POSTS:
         return "send"
     words = plain.split()
-    if len(words) > 6:
+    if len(words) > 7:  # "Send end-to-end encrypted RCS message"
         return ""
     for what, pattern in _ZH_NAMES.items():
         if re.fullmatch(pattern, "".join(words)):
@@ -89,7 +94,7 @@ def of_name(name: str, kind: str = "button", *, typed: bool = False) -> str:
     for what in ("send", "pay", "delete"):
         if not _KO_NOT & set(words[:-1]) and re.fullmatch(_KO_VERBS[what], words[-1]):
             return what
-        if what in _KO_NOUNS and kind != "link" and re.fullmatch(rf"(?:.*(?:및|후|하고) )?{_KO_NOUNS[what]}", plain):
+        if what in _KO_NOUNS and kind != "link" and re.fullmatch(rf"(?:.*(?:및|후|하고) )?(?:{_KO_NOUNS[what]})", plain):
             return what
         if re.fullmatch(_EN_PHRASES[what], plain):
             return what
@@ -114,13 +119,28 @@ _CHAT_PAGES = {"whatsapp", "messenger", "discord", "slack", "instagram", "x", "t
 _MAILERS = {"outlook", "olk", "thunderbird", "hxoutlook"}
 _MAIL_PAGES = {"gmail", "outlook", "naver mail", "네이버 메일", "daum 메일", "proton mail"}
 _AIS = {"chatgpt": ("chatgpt", "챗gpt", "챗지피티", "지피티"), "claude": ("claude", "클로드"), "gemini": ("gemini", "제미나이", "제미니")}
-_TERMINALS = {"windowsterminal", "cmd", "powershell", "pwsh", "conhost", "openconsole"}
+_TERMINALS = {"windowsterminal", "cmd", "powershell", "pwsh", "conhost", "openconsole", "wsl", "mintty", "putty"}
 _KAKAO_MAIN = {"카카오톡", "kakaotalk"}  # its list of friends and chats: every chat has a window of its own, with another title
 _SIDE_RE = re.compile(r"\s+[-–—|•·:/]\s+")
 _MORE_RE = re.compile(r"\s+(?:외 \d+\s*페이지|and \d+ more pages?|和另外 \d+ 个页面)$")  # Edge
 # "Message #search" is no search field
 _LOOKS_UP_RE = re.compile(r"(?:search|find|jump to|검색|찾기|搜索|搜尋|查找)(?![a-z])(?!.*보내)|.*(?:검색|검색하기|搜索|주소창|地址栏)$|.*\baddress\b.*",
                           re.IGNORECASE)
+# Enter in these pays. "Enter the security code" is for signing in
+_CARD_RE = re.compile(r"\b(?:card number|cvc|cvv|csc|expir(?:y|ation))\b|^(?:card )?security code\b|카드 ?번호|유효 ?기간|결제 ?비밀번호"
+                      r"|卡号|卡號|有效期|安全码|支付密码", re.IGNORECASE)
+_COUNT_RE = re.compile(r"\([\d:+]+\)|\b\d+ new items?\b")
+
+
+def _field(focus: uia.Control | None) -> str:
+    """The name of what is typed into."""
+    return focus.name if focus is not None and focus.kind in ("field", "combobox") else ""
+
+
+def _page(title: str) -> str:
+    """The chat or page that a window shows, without what a new message in another one changes."""
+    parts = (_MORE_RE.sub("", part) for part in _SIDE_RE.split(_UNSEEN_RE.sub("", title)))
+    return " ".join(re.findall(r"\w+", _COUNT_RE.sub(" ", " ".join(parts))))
 
 
 def _app(program: str, title: str) -> str:
@@ -160,6 +180,7 @@ def of_window(window: int) -> tuple[str, str]:
 # Commands
 
 _looked: dict[int, float] = {}  # window -> when
+_PATIENCE_S = 1.5  # for an earlier question to Windows that hangs, before a click or key that may pay goes unchecked
 
 
 def _tells_later(window: int) -> bool:
@@ -170,7 +191,10 @@ def _tells_later(window: int) -> bool:
 
 def _at(point: tuple[int, int], window: int) -> uia.Control | None:
     """A browser, or an app made of web pages, only begins to tell its controls when it is first asked, up to 0.5 s later."""
-    at, now = uia.at(*point) or uia.at(*point, budget_s=1.0), time.monotonic()  # a busy PC may only be late
+    if (at := uia.at(*point)) is None:  # a busy PC may only be late
+        uia.settle(_PATIENCE_S)
+        at = uia.at(*point, budget_s=1.0)
+    now = time.monotonic()
     if now - _looked.get(window, -math.inf) > 60 and _tells_later(window):
         while (at is None or not at.name and at.kind == "text") and time.monotonic() < now + 0.8:
             time.sleep(0.05)
@@ -179,32 +203,64 @@ def _at(point: tuple[int, int], window: int) -> uia.Control | None:
     return at
 
 
+def _focused() -> uia.Control | None:
+    if (focus := uia.focused()) is None:
+        uia.settle(_PATIENCE_S)
+        focus = uia.focused()
+    return focus
+
+
 @dataclass(frozen=True)
 class Risk:
-    """`what`: "send", "pay" or "delete", "" = only the model says that the user is to be asked. Two are equal if a yes to one is a yes to the other."""
+    """`what`: "send", "pay" or "delete", "" = only the model says that the user is to be asked. Two are equal if they do the same in the same window."""
 
     what: str
     window: int
     control: str = ""  # its name, "" = not known
-    text: str = ""  # what is sent, or which files are deleted
+    text: str = ""  # what is sent, which files are deleted, or the address that is opened
     title: str = field(default="", compare=False)
+    into: str = field(default="", compare=False)  # the field with the keyboard: some pages name the chat only there
 
     @property
     def detail(self) -> str:
         return "\n".join(filter(None, (self.title, self.control and f"[{self.control}]", self.text)))
 
+    def still(self, now: Risk | None) -> bool:
+        """Whether a yes to this counts for what it would be `now`."""
+        return now == self and _page(now.title) == _page(self.title) and self.into in ("", now.into)
+
 
 def spots(cmd: ActionCommand) -> list[tuple[float, float]]:
     """Where `cmd` begins and ends with the mouse, in the coordinates of the model."""
     if cmd.verb == "stroke":
-        return [tuple(cmd.args["points"][n][:2]) for n in (0, -1)]
-    return [(cmd.args[x], cmd.args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2")) if x in cmd.args]
+        points = cmd.args.get("points") or []
+        return [tuple(point[:2]) for point in points[:1] + points[-1:]]
+    if {"cx", "cy"} <= cmd.args.keys():  # of a turned ellipse only about there
+        return [(float(cmd.args["cx"]) + float(cmd.args.get("r", cmd.args.get("rx", 0))), cmd.args["cy"])]
+    return [(cmd.args[x], cmd.args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2")) if {x, y} <= cmd.args.keys()]
 
 
 def hits_us(points: list[tuple[int, int]]) -> bool:
-    """Whether the mouse or the keys would go to MiniSkydive itself, where the user is being asked."""
+    """Whether the mouse or the keys would go to MiniSkydive itself."""
     windows = {window_at(*point) for point in points} or {win._get_uipi_dlls()[2].GetForegroundWindow() or 0}
     return bool({uia._pid(window) for window in windows} & uia._own_programs())
+
+
+def is_ours(cmd: ActionCommand, points: list[tuple[int, int]], *, asking: bool) -> bool:
+    """Whether `cmd` would operate MiniSkydive's own app, where the AI could answer for the user or switch these questions off."""
+    if points:
+        return cmd.verb not in ("move", "mouse_up") and hits_us(points)
+    if cmd.verb not in (*_KEYS, "rhythm"):
+        return False
+    keys = _vks(cmd)
+    if not asking and (_WIN in keys or keys and keys <= win.SOUND_COMMANDS.keys() or not _titled(win._get_uipi_dlls()[2].GetForegroundWindow() or 0)):
+        return False  # the bar may have the keyboard after a typed request, and nothing can be switched off there
+    return hits_us([])
+
+
+def _titled(window: int) -> bool:
+    """Whether it is an ordinary window with a title bar, as that of the settings."""
+    return ctypes.windll.user32.GetWindowLongW(wintypes.HWND(window), -16) & 0xC00000 == 0xC00000  # type: ignore[attr-defined]
 
 
 def come_back(desk: Any, window: int, points: list[tuple[int, int]]) -> None:
@@ -225,11 +281,11 @@ def _vks(cmd: ActionCommand) -> set[int | None]:
 def matters(cmd: ActionCommand) -> bool:
     """Whether `look` could find anything. Costs nothing, so that ordinary typing and games are not slowed down."""
     if cmd.verb in _CLICKS:
-        return cmd.args.get("button", "left") == "left"
+        return str(cmd.args.get("button")).lower() not in ("right", "middle")  # anything else becomes a left click
     if cmd.verb == "type":
         return "\n" in str(cmd.args.get("text", ""))
     keys = _vks(cmd)
-    return bool(keys & {_ENTER, _DELETE} or keys == {_SPACE} and not cmd.args.get("ms") or {_ALT, 0x53} <= keys or {_CTRL, 0x44} <= keys)
+    return bool(keys & {_ENTER, _DELETE} or keys == {_SPACE} or {_ALT, 0x53} <= keys or {_CTRL, 0x44} <= keys)
 
 
 def _value(focus: uia.Control | None) -> str:
@@ -259,8 +315,10 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
     `points`: where the mouse goes, in pixels of the desktop. `typed`: what has been typed in a window since the last sending.
     `goal`: the user's request. `must`: the model has said itself that this needs a yes.
     """
-    what = text = control = ""
-    harmless = cmd.verb == "type"
+    if cmd.verb == "open_url":
+        return Risk("", 0, text=str(cmd.args.get("text", ""))) if must else None
+    what = text = control = into = ""
+    harmless = cmd.verb == "type" and not str(cmd.args.get("text", "")).endswith("\n")
     if points:
         window = window_at(*points[0])
         at = _at(points[0], window)
@@ -270,7 +328,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
             x, y, w, h = at.bounds
             if not (x <= points[-1][0] < x + w and y <= points[-1][1] < y + h):
                 return Risk("", window, title=title) if must else None  # dragged away: that presses nothing
-        name = at.name if at is not None and at.name != title else ""
+        name = at.name if at is not None and (at.kind != "text" or at.name != title) else ""  # "text": the window itself
         what = of_name(name, at.kind, typed=bool(waits)) if at is not None and name else ""
         if app == "files" and what != "delete":
             what = ""  # its "보내기(N)" is "Send to"
@@ -279,7 +337,8 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         control = name if at is not None and at.kind in _PRESSED else ""
         harmless = at is not None and at.kind in ("field", "combobox")
         if what == "send":
-            focus = uia.focused() if uia.front_window() == window else None  # or it is what the user types in another window
+            focus = _focused() if uia.front_window() == window else None  # or it is what the user types in another window
+            into = _field(focus)
             if focus is None or not focus.password:
                 text = _value(focus) or (waits if app in ("chat", "mail") else "")
         elif what and app == "files":
@@ -287,19 +346,23 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
     else:
         window = uia.front_window() or 0
         program, title = of_window(window)
-        app, waits, focus = _app(program, title), typed.get(window, ""), uia.focused()
-        keys, line = _vks(cmd), str(cmd.args.get("text", "")) if cmd.verb == "type" else ""
+        app, waits, keys = _app(program, title), typed.get(window, ""), _vks(cmd)
+        focus = uia.focused() if keys == {_SPACE} else _focused()  # a game may press the space bar all the time
+        line = str(cmd.args.get("text", "")) if cmd.verb == "type" else ""
         enter = "\n" in line or _ENTER in keys and not keys & {_SHIFT, _ALT}
         in_field = focus is not None and focus.kind in ("field", "combobox")
+        into = _field(focus)
         secret = focus is not None and focus.password
         text = "" if secret else (_value(focus) or waits) + line
         if (enter and not line.strip() or keys == {_SPACE}) and focus is not None and focus.kind in _PRESSED and focus.kind != "text":
             control, text = focus.name, ""
             what = of_name(focus.name, focus.kind, typed=bool(waits))
-        elif app == "chat" and enter and text.strip() and not (in_field and _LOOKS_UP_RE.match(focus.name)):  # type: ignore[union-attr]
-            what = "send"
-        elif app == "mail" and ({_CTRL, _ENTER} <= keys or program in _MAILERS and {_ALT, 0x53} <= keys):
-            what = "send"  # Enter on its own is a new line there
+        elif enter and _CARD_RE.search(into):
+            what = "pay"
+        elif app == "chat" and enter and text.strip() and not (_LOOKS_UP_RE.match(into) or focus is not None and focus.kind in ("row", "listitem", "treeitem")):
+            what = "send"  # in a list, Enter opens a chat
+        elif app == "mail" and ({_CTRL, _ENTER} <= keys or "\t\n" in line or program in _MAILERS and {_ALT, 0x53} <= keys):
+            what = "send"  # Enter on its own is a new line there, but Tab leads to the button
         elif app == "files" and not in_field and (_DELETE in keys or {_CTRL, 0x44} <= keys):
             what, text = "delete", _selected(window) or (focus.name if focus is not None else "")
         elif app == "terminal" and enter and of_shell(text):
@@ -308,7 +371,7 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
         return None
     if not what and (harmless or not must):
         return None  # `confirm` is meant for what comes after the typing
-    return Risk(what, window, control, text.strip()[:4000] if what in ("send", "delete") else "", title)
+    return Risk(what, window, control, text.strip()[:4000] if what in ("send", "delete") else "", title, into)
 
 
 def note(cmd: ActionCommand, risk: Risk | None, typed: dict[int, str]) -> None:
@@ -324,25 +387,41 @@ def note(cmd: ActionCommand, risk: Risk | None, typed: dict[int, str]) -> None:
         return
     if sent:
         typed.pop(window, None)
-    if (left := text.rpartition("\n")[2] or ("(Ctrl+V)" if pasted else "")) and not ((focus := uia.focused()) and focus.password):
+    if (left := text.rpartition("\n")[2] or ("(Ctrl+V)" if pasted else "")) and not (
+            (focus := uia.focused()) and (focus.password or _LOOKS_UP_RE.match(_field(focus)))):
         typed[window] = (typed.get(window, "") + left)[-2000:]
 
 
 # Shell commands
 
-_SHELL_NAMES = r"(?:del|erase|rd|rmdir|rm|ri|remove-item|unlink)(?:\.exe)?"
+_SHELL_NAMES = r"(?:[^\s;&|()\"']*[\\/])?(?:del|erase|rd|rmdir|rm|ri|remove-item|unlink)(?:\.exe)?"
 _SHELL_DELETES_RE = re.compile(
-    rf"\|\s*{_SHELL_NAMES}(?![\w-])"
-    rf"|(?:^|[;&|({{\n]|\s(?:do|then|else|sudo|call|xargs|-exec|/c|/k|-c|-command)\s|\bexist\s+\S+\s)\s*(?:-\S+\s+)*{_SHELL_NAMES}\s+[^\s;&|]"
-    r"|\bclear-recyclebin\b|\bgit\s+(?:clean|rm)\b|\brimraf\b|\bsend2trash\b|\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b"
-    r"|\.unlink\(|::delete\w*\(|\.delete\(|\brobocopy\b.*\s/(?:mir|purge|mov|move)\b|\bfind\b.*\s-delete\b|\brsync\b.*\s--del",
+    rf"\|\s*(?:xargs\s+(?:-\S+\s+(?:\w+\s+)?){{0,9}})?{_SHELL_NAMES}(?![\w-])"
+    rf"|(?:^|[;&|({{\n@]|\$\w+\s*=|\s(?:do|then|else|sudo|call|xargs|-exec|/c|/k|-c|-command)\s|\bexist\s+\S+\s"
+    # Their options, some with a value: `powershell -ExecutionPolicy Bypass Remove-Item`, `wsl -d Ubuntu rm`
+    r"|\b(?:powershell|pwsh|wsl|start)(?:\.exe)?\s(?:\s*[/-]\w+\s(?:\s*\w+\s)?){0,9})"
+    rf"\s*(?:-\S+\s+)*{_SHELL_NAMES}\s+[^\s;&|]"
+    r"|\bclear-recyclebin\b|\bgit\s+(?:clean|rm)\b|\brimraf\b|\bsend2trash\b|::delete\w*\("
+    r"|\brobocopy\b.*\s/(?:mir|purge|mov|move)\b|\bfind\b.*\s-delete\b|\brsync\b.*\s--del"
+    r"|\"[^\"\n]*[\\/](?:rm|rmdir|unlink)\.exe\"\s",
     re.IGNORECASE,
 )
+_CODE_DELETES_RE = re.compile(r"\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.unlink(?:sync)?\(|\.delete\(|\brm(?:dir)?sync\(", re.IGNORECASE)
+_RUNS_CODE_RE = re.compile(r"(?<![\w.-])(?:python[\d.]*|pyw?|node|powershell|pwsh)(?:\.exe)?\"?\s", re.IGNORECASE)
+# Whose texts in quotes are only searched for, shown or kept, unless something in them is run first or they go to another shell.
+# For cmd.exe ' is an ordinary letter, so what follows a & after it is a command
+_ONLY_TEXT_RE = re.compile(r"""(?:^|(?<=[&|;(\n]))\s*(?:git\s+(?:commit|log|grep)|echo|rg|grep|findstr)\b(?:[^&|;\n"']|"[^"]*"|'[^'&|;\n]*')*""", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"""(?s:"(?:(?!\$\()[^"`])*"|'[^']*')""")
+_PIPED_RE = re.compile(r"\|\s*(?:\S*[\\/])?(?:\w*sh|cmd|wsl|python\S*|node|powershell|iex|invoke-expression|xargs|sudo)\b", re.IGNORECASE)
 
 
 def of_shell(command: str) -> str:
-    """What the user has to say yes to in a shell command: "delete", "settings" (it is about being asked at all), or "" = nothing."""
-    if "confirm_actions" in command:
+    """What the user has to say yes to in a shell command: "delete", "settings" (those that protect them), or "" = nothing."""
+    if "confirm_actions" in command or "hide_secrets" in command:
         return "settings"
+    if not _PIPED_RE.search(command):
+        command = _ONLY_TEXT_RE.sub(lambda m: _QUOTED_RE.sub("_", m[0]), command)
+    if _RUNS_CODE_RE.search(command) and _CODE_DELETES_RE.search(command):
+        return "delete"
     views = (command, re.sub(r"[\"'`]", ";", command))  # the second one shows what is nested, as in `powershell -Command "..."`
     return "delete" if any(map(_SHELL_DELETES_RE.search, views)) else ""
