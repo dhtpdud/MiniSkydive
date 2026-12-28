@@ -261,6 +261,19 @@ def test_requests_at_the_same_time_ask_once():
     asyncio.run(run())
 
 
+def test_the_limit_can_be_raised_instead_of_an_answer():
+    async def run():
+        async def raise_it(*_):
+            budget._runtime.cfg.agent.daily_limit_usd = 20.0
+
+        budget, _ = _budget()
+        budget._runtime.ask_user = raise_it
+        spending._book(6)
+        assert await budget.check(_ai(OPENAI)) is True and spending._book() == (6.0, 0.0)
+
+    asyncio.run(run())
+
+
 def test_what_is_under_way_counts_too():
     async def run():
         budget, ask = _budget(None)
@@ -318,6 +331,7 @@ def test_a_no_ends_the_task_and_says_why(tmp_path):
         api = _Api()
         rt = _runtime(tmp_path, api, False, None, True)
         assert (await rt.submit_text("hi"))["status"] == "completed" and len(api.bodies) == 1 and not rt.told
+        assert _spent() == 1.0  # though the task is over with `done`, before the end of the reply
         spending._book(5)
         await rt.submit_partial_speech("tell me about", wait=True)  # half a sentence is no reason to ask
         assert not rt.told and not rt.ask_user.await_count and len(api.bodies) == 1
@@ -355,6 +369,28 @@ def test_after_a_question_midway_the_ai_sees_the_screen_as_it_is_then(tmp_path):
         rt.ask_user = answer
         assert (await rt.submit_text("hi"))["status"] == "completed"
         assert [base64.b64encode(b"after").decode() in json.dumps(body) for body in api.bodies[:2]] == [False, True]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer", [None, True])
+def test_the_planner_asks_when_only_that_costs_something(tmp_path, answer):
+    async def run():
+        async def free_ones_click(body):
+            api.reply = "click 5 5" if body["model"] == "local" else 'done "ok"'
+
+        api = _Api(before=free_ones_click)
+        rt = _runtime(tmp_path, api, answer)
+        rt.cfg.llm.fast = _ai("http://127.0.0.1:1/v1", "local")
+        rt.update_frame(b"x", 10, 10)
+        spending._book(5)
+        result = await rt.submit_text("hi")
+        models = [body["model"] for body in api.bodies]
+        assert models[0] == "local" and models.count("gpt-4.1") == (1 if answer else 0) and rt.ask_user.await_count == 1
+        if answer:
+            assert result["status"] == "completed" and not rt.told
+        else:
+            assert result["status"] == "error" and len(rt.told) == 1 and "daily limit" in rt.told[0]
 
     asyncio.run(run())
 

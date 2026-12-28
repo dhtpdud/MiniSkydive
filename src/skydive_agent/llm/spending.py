@@ -360,7 +360,9 @@ class Budget:
                     asked = True
                     ask, limit = self._runtime.ask_user, self._runtime.cfg.agent.daily_limit_usd
                     if ask is not None and await ask(_say("question", spent, limit), _say("detail", spent, limit)):
-                        _book(allowed=spent + sum(list(_held.values())) + limit)
+                        _book(allowed=_book()[0] + sum(list(_held.values())) + limit)
+                        return True
+                    if not self.over(cfg):  # they have raised the limit instead
                         return True
                     self._declined = request
         raise LimitReached(_say("stopped", self._spent(cfg)[0], self._runtime.cfg.agent.daily_limit_usd), asked=asked)
