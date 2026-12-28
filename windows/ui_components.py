@@ -1015,6 +1015,8 @@ class RichWindowsUIMixin:
         self._position_cards()
         win.deiconify()
         win.lift()
+        if self._confirm_win:  # a question waits only a minute, and nothing may cover its buttons
+            self._confirm_win.lift()
 
     def _close_drawer(self):
         if self._drawer_win is not None:
@@ -1176,8 +1178,12 @@ class RichWindowsUIMixin:
         win.bind("<Map>", shown_first)
         card = self._panel(win, 22, surface="bar_bg", inset=19, top=13, edge=p["amber"], hidden=True)
         key = "confirm_" + question["question"]
-        title = self._t(key)
-        self._label(card, question["question"] if title == key else title, 15, bold=True, anchor="w", justify="left",
+        title, detail = self._t(key), question["detail"].strip()
+        if title == key:
+            title = question["question"]
+        if len(title) > 150:  # as the title it would push the buttons off a small screen, while the text below scrolls
+            title, detail = title[:150].rstrip() + "…", f"{title.strip()}\n\n{detail}"
+        self._label(card, title, 15, bold=True, anchor="w", justify="left",
                     wraplength=self._bar_w - 2 * sp(19)).pack(fill="x", pady=(0, sp(6)))
         box = self._frame(card)
         box.pack(fill="x")
@@ -1186,7 +1192,7 @@ class RichWindowsUIMixin:
         body = tk.Text(box, height=1, width=20, wrap="word", font=self._font(13), fg=p["fg"], bg=card["bg"], relief="flat",
                        bd=0, highlightthickness=0, spacing2=sp(1), spacing3=sp(2), padx=0, pady=0, cursor="arrow")
         body.pack(side="left", fill="x", expand=True)
-        body.insert("1.0", question["detail"].strip())
+        body.insert("1.0", detail)
         body.configure(state="disabled")
         body.bindtags((str(body), str(win), "all"))  # as an ordinary text it takes the keyboard when clicked
         body.bind("<MouseWheel>", lambda e: body.yview_scroll(-int(e.delta / 120), "units"))
@@ -2493,10 +2499,12 @@ class RichWindowsUIMixin:
             anchor="w", pady=(0, self._sp(7)))
 
     def _price_unknown(self):
-        """Whether the agent in use has an AI whose costs cannot be counted."""
-        mode = self._live(self._mode())
+        """Whether an AI may be used whose costs cannot be counted: by the agent in use, or by one that it or the task manager calls."""
+        modes = [self._live(self._mode())]
         profiles = [self._edited() if p["id"] == self._open else p for p in self._profiles]
-        used = [mode["fast_profile"], mode["planner_profile"] if mode["agent_mode"] == "normal" and not talks(mode, profiles) else ""]
+        if not talks(modes[0], profiles) and (int(self._form["max_agents"].get() or 0) or self._several_tasks()):
+            modes += able_modes([self._live(m) for m in self._modes], profiles)
+        used = {m["fast_profile"] for m in modes} | {m["planner_profile"] for m in modes if m["agent_mode"] == "normal" and not talks(m, profiles)}
         return any(p["id"] in used and p["url"] and not knows_price(LLMConfig(base_url=p["url"], model=p["model"])) for p in profiles)
 
     def _several_tasks(self):

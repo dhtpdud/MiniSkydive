@@ -6,6 +6,7 @@ import json
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock as Mock
 
 import pytest
 from test_agent_team import _owner, _Screen, _Web
@@ -727,6 +728,27 @@ def test_a_realtime_model_is_told_that_the_user_refused():
 
 async def _nothing(*_, **__):
     return None
+
+
+def test_yes_and_no_stay_on_the_screen_whatever_the_ai_asks():
+    def ask(question):
+        card = ui_components.RichWindowsUIMixin()
+        card.tk, card.p, card._bar_w, card.live_on = Mock(), Mock(), 500, False
+        card._sp, card._t = int, lambda key: tr("en", key)
+        for name in ("_floating_window", "_panel", "_frame", "_button", "_font", "_label", "_position_cards"):
+            setattr(card, name, Mock())
+        card._ask_question({"confirm_id": "a", "question": question, "detail": "Kim\n[Block]"})
+        return card, card._label.call_args_list[0].args[1], card.tk.Text().insert.call_args.args[1]
+
+    long = "Block Kim in this room for good? " * 30
+    _, title, body = ask(long)
+    assert title == long[:150].rstrip() + "…" and body == long.strip() + "\n\nKim\n[Block]"  # nothing of it is hidden: this part scrolls
+    card, title, body = ask("Block Kim?")
+    assert (title, body) == ("Block Kim?", "Kim\n[Block]") and ask("send")[1] == tr("en", "confirm_send")
+    question = card._confirm_win
+    question.lift.reset_mock()
+    card._show_card(Mock())  # another task answers
+    question.lift.assert_called_once()
 
 
 def test_the_card_is_closed_by_its_own_end_only():
