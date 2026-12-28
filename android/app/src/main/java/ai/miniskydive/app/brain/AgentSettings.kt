@@ -100,6 +100,7 @@ data class AgentSettings(
     val keepRequests: Boolean = false,
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,
+    val historyDays: Int = 0, // 0 = kept for good
     val showThoughts: Boolean = true,
     val maxAgents: Int = 3, // sub-agents at work at once, 0 = none; a PC may have more than AgentTeam allows here
     val captions: Boolean = true, // what was heard, and short answers
@@ -254,6 +255,7 @@ object SettingsFile {
             .put("keep_requests", s.keepRequests)
             .put("route_min_actions", s.routeMinActions)
             .put("route_max_mb", s.routeMaxMb)
+            .put("history_days", s.historyDays)
             .put("show_thoughts", s.showThoughts)
             .put("max_agents", s.maxAgents.toString())
             .put("route_replies_to_captions", s.captions)
@@ -293,7 +295,7 @@ object SettingsFile {
         val list = requireNotNull(data.optJSONArray("profiles")) { "no profiles" }
         for ((key, pattern) in FORM) if (f.has(key)) check(f, key, pattern)
         for (key in SWITCHES) require(!f.has(key) || f.get(key) is Boolean) { "bad $key" }
-        for (key in listOf("route_min_actions", "route_max_mb")) require(!f.has(key) || f.get(key) is Int) { "bad $key" }
+        for (key in listOf("route_min_actions", "route_max_mb", "history_days")) require(!f.has(key) || f.get(key) is Int) { "bad $key" }
 
         fun objects(array: JSONArray) = (0 until array.length()).map { requireNotNull(array.optJSONObject(it)) { "bad profile" } }
         val all = objects(list)
@@ -344,6 +346,7 @@ object SettingsFile {
             keepRequests = f.optBoolean("keep_requests", current.keepRequests),
             routeMinActions = f.optInt("route_min_actions", current.routeMinActions).coerceAtLeast(1),
             routeMaxMb = f.optInt("route_max_mb", current.routeMaxMb).coerceIn(1, 100),
+            historyDays = f.optInt("history_days", current.historyDays).coerceIn(0, 3650),
             showThoughts = f.optBoolean("show_thoughts", current.showThoughts),
             maxAgents = text("max_agents", "").toIntOrNull() ?: current.maxAgents,
             captions = f.optBoolean("route_replies_to_captions", current.captions),

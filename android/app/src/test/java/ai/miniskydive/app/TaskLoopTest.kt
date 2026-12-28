@@ -16,6 +16,7 @@ import ai.miniskydive.app.brain.MobilePrompts
 import ai.miniskydive.app.brain.SavedNotes
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TaskItem
 import ai.miniskydive.app.brain.TaskRoutes
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -23,6 +24,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
@@ -407,6 +409,40 @@ class TaskLoopTest {
             advanceUntilIdle()
         }
         assertEquals(listOf("찾아볼게요", "started", "res:${R.string.brain_model_error}\n1. (completed) 가격 => 답", "res:${R.string.brain_model_error}\n1. (completed) 둘째 일 => 답"), spoken)
+    }
+
+    @Test
+    fun thePlannerLooksUpWhatIsNoLongerInTheConversation() = runTest {
+        settings = settings.copy(maxAgents = 0)
+        SkydiveMobileBrain.recent.clear()
+        acts = { n -> if (n == 1) "say \"3만원이에요\"\ndone \"ok\"" else if (n == 2) "escalate \"look it up in the history: the price\"" else "click $n 1" }
+        brain().onUserUtterance("가격 알려 줘")
+        advanceUntilIdle()
+        assertFalse("the first time there is nothing", "HISTORY FROM BEFORE" in plannerCalls.toString())
+
+        plans = { prompt ->
+            if ("[RECALLED HISTORY]" in prompt) verdict(done = true, plan = "say \\\"아까 3만원이라고 했어요\\\"")
+            else verdict(next = true, plan = "recall_history \\\"가격\\\"")
+        }
+        val brain = brain() // the app was started again
+        brain.onUserUtterance("아까 얼마라고 했지?")
+        advanceUntilIdle()
+        assertTrue(systemPrompts.last(), "recall_history last 5m" in systemPrompts.last())
+        assertTrue("User: 가격 알려 줘 -> You: 3만원이에요" in brain.memory.earlier)
+        assertTrue(plannerCalls.last().second, "[USER] 가격 알려 줘" in plannerCalls.last().second)
+        assertEquals("아까 3만원이라고 했어요", spoken.last())
+
+        brain.onUserUtterance("계속 눌러 줘")
+        advanceTimeBy(1000)
+        brain.again("가격 알려 줘")
+        runCurrent()
+        assertTrue("not added to the running one", "User request: 가격 알려 줘" in actionCalls.last().second)
+        assertEquals(
+            listOf("가격 알려 줘" to TaskItem.State.ACTIVE, "계속 눌러 줘" to TaskItem.State.STOPPED, "아까 얼마라고 했지?" to TaskItem.State.DONE, "가격 알려 줘" to TaskItem.State.DONE),
+            SkydiveMobileBrain.recent.map { it.request to it.state },
+        )
+        assertEquals("3만원이에요", SkydiveMobileBrain.recent.last().answer)
+        brain.interrupt()
     }
 
     @Test

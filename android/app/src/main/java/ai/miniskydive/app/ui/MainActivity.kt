@@ -55,7 +55,9 @@ class MainActivity : AppCompatActivity() {
             addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         }
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = Look.isLight
-        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService, ::launchCompanion) { launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE) }
+        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService, ::launchCompanion, { launchCompanion(FloatingCompanionService.ACTION_AGAIN, it) }) {
+            launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE)
+        }
         window.statusBarColor = Look.color("#0B0F19")
         setContentView(buildRootLayout())
     }
@@ -198,7 +200,7 @@ class MainActivity : AppCompatActivity() {
         if (FloatingCompanionService.isRunningService) startService(Intent(this, FloatingCompanionService::class.java))
     }
 
-    private fun launchCompanion(action: String? = null) {
+    private fun launchCompanion(action: String? = null, request: String? = null) {
         if (!isTelevision() && !Settings.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_need_overlay), Toast.LENGTH_LONG).show()
             openSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
@@ -210,10 +212,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val svcIntent = Intent(this, FloatingCompanionService::class.java).setAction(action)
+        val svcIntent = Intent(this, FloatingCompanionService::class.java).setAction(action).putExtra(FloatingCompanionService.EXTRA_REQUEST, request)
         ContextCompat.startForegroundService(this, svcIntent)
         headerStopBtn?.visibility = View.VISIBLE
         if (action == null) Toast.makeText(this, getString(R.string.toast_started), Toast.LENGTH_LONG).show()
+        if (action == FloatingCompanionService.ACTION_AGAIN) moveTaskToBack(true) // it is hardly about these settings
         if (action == FloatingCompanionService.ACTION_OPEN_INPUT) {
             Toast.makeText(this, getString(R.string.toast_started_tv), Toast.LENGTH_LONG).show()
             moveTaskToBack(true) // the first request is hardly about these settings

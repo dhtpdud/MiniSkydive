@@ -102,6 +102,12 @@
     <string name="section_default_agent">默认智能体</string>
     <string name="lbl_agent">智能体</string>
     <string name="desc_default_agent">您直接对话的智能体。</string>
+    <string name="section_tasks">最近任务</string>
+    <string name="badge_active">进行中</string>
+    <string name="badge_done">已完成</string>
+    <string name="badge_stopped">已停止</string>
+    <string name="btn_rerun">重新运行</string>
+    <string name="btn_clear_done">清除已完成</string>
     <string name="section_agents">智能体配置</string>
     <string name="section_helpers">子智能体</string>
     <string name="desc_helpers">默认智能体把网上的查找工作交给它们。它们在看不见的网页里工作，不占用屏幕，完成后告诉您结果。网页里没有您的登录信息。</string>
@@ -158,6 +164,11 @@
     <string name="lbl_route_min_actions">单个任务操作屏幕几次以上才记住</string>
     <string name="opt_times">%1$d 次</string>
     <string name="lbl_route_max_mb">最大容量</string>
+    <string name="lbl_history_days">对话记录保留时间</string>
+    <string name="opt_forever">一直保留</string>
+    <string name="opt_days">%1$d 天</string>
+    <string name="desc_history">保存在本机的对话、操作和截图（已加密），智能体可在需要时查找。截图最多占用 500 MB，超出后先删除最旧的。超过期限的会自动删除。</string>
+    <string name="confirm_history_days">保存后，%1$d 天以前的对话和截图将被删除，且无法恢复。</string>
     <string name="opt_mb">%1$d MB</string>
     <string name="sw_keep_requests">重启后继续遵守持续性要求</string>
     <string name="desc_keep_requests">保存“回答要简短”这类要求，下次启动时继续遵守。让它停下或按停止键就会忘记。开启后会更频繁地调用 AI。</string>

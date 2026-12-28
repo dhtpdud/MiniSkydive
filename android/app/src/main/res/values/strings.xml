@@ -103,6 +103,12 @@
     <string name="section_default_agent">Default agent</string>
     <string name="lbl_agent">Agent</string>
     <string name="desc_default_agent">The one you talk to.</string>
+    <string name="section_tasks">Recent tasks</string>
+    <string name="badge_active">Active</string>
+    <string name="badge_done">Done</string>
+    <string name="badge_stopped">Stopped</string>
+    <string name="btn_rerun">Run again</string>
+    <string name="btn_clear_done">Clear finished</string>
     <string name="section_agents">Agent profiles</string>
     <string name="section_helpers">Sub-agents</string>
     <string name="desc_helpers">The default agent has them look things up on the web. They work in web pages you do not see, leave your screen alone and report when they are done. You are not signed in there.</string>
@@ -159,6 +165,11 @@
     <string name="lbl_route_min_actions">Learn tasks with at least this many screen actions</string>
     <string name="opt_times">%1$d</string>
     <string name="lbl_route_max_mb">Maximum size</string>
+    <string name="lbl_history_days">Keep the history for</string>
+    <string name="opt_forever">Always</string>
+    <string name="opt_days">%1$d days</string>
+    <string name="desc_history">The conversations, actions and screenshots kept on this device, encrypted, for the agent to look things up in. Screenshots take up to 500 MB, then the oldest go. After this time everything is deleted automatically.</string>
+    <string name="confirm_history_days">Once you save, conversations and screenshots older than %1$d days are deleted. They cannot be brought back.</string>
     <string name="opt_mb">%1$d MB</string>
     <string name="sw_keep_requests">Keep ongoing requests after a restart</string>
     <string name="desc_keep_requests">Saves requests like “keep your answers short” and follows them the next time too. Telling it to stop, or the stop button, makes it forget them. While this is on, the AI is called more often.</string>

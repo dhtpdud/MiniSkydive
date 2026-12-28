@@ -102,6 +102,12 @@
     <string name="section_default_agent">기본 에이전트</string>
     <string name="lbl_agent">에이전트</string>
     <string name="desc_default_agent">내가 말을 걸면 이 에이전트가 듣고 일합니다.</string>
+    <string name="section_tasks">최근 작업</string>
+    <string name="badge_active">진행 중</string>
+    <string name="badge_done">완료</string>
+    <string name="badge_stopped">중지됨</string>
+    <string name="btn_rerun">다시 실행</string>
+    <string name="btn_clear_done">완료 항목 지우기</string>
     <string name="section_agents">에이전트 프로필</string>
     <string name="section_helpers">하위 에이전트</string>
     <string name="desc_helpers">기본 에이전트가 웹에서 찾아볼 일을 맡깁니다. 보이지 않는 웹 페이지에서 일하므로 화면을 차지하지 않고, 끝나면 결과를 알려 줍니다. 그 페이지에는 로그인되어 있지 않습니다.</string>
@@ -158,6 +164,11 @@
     <string name="lbl_route_min_actions">한 작업에 화면 조작이 몇 번 이상이면 저장</string>
     <string name="opt_times">%1$d번</string>
     <string name="lbl_route_max_mb">최대 용량</string>
+    <string name="lbl_history_days">대화 기록 보관 기간</string>
+    <string name="opt_forever">계속 보관</string>
+    <string name="opt_days">%1$d일</string>
+    <string name="desc_history">이 기기에 암호화해 저장한 대화, 동작, 화면 사진입니다. 에이전트가 지난 일을 찾아볼 때 씁니다. 화면 사진은 500MB까지 두고 오래된 것부터 지웁니다. 기간이 지나면 모두 자동으로 지웁니다.</string>
+    <string name="confirm_history_days">저장하면 %1$d일보다 오래된 대화와 화면 사진을 지웁니다. 되돌릴 수 없습니다.</string>
     <string name="opt_mb">%1$dMB</string>
     <string name="sw_keep_requests">계속 지키라고 한 지시를 재시작 후에도 이어가기</string>
     <string name="desc_keep_requests">“앞으로는 짧게 답해” 같은 지시를 저장해 두고, 다시 켜도 따릅니다. 그만하라고 말하거나 중지 버튼을 누르면 잊습니다. 켜 두면 AI를 더 자주 호출합니다.</string>

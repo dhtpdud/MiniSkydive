@@ -198,9 +198,11 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             voiceController.stop()
             voiceController.start()
         }
+        brain.tidyHistory()
         brain.refreshState()
         when (intent?.action) {
             ACTION_OPEN_INPUT -> openForRemote()
+            ACTION_AGAIN -> intent.getStringExtra(EXTRA_REQUEST)?.let(brain::again)
             ACTION_ENROLL_VOICE -> {
                 if (!brain.isLiveListening()) setVoiceLive(true)
                 if (brain.isLiveListening()) voiceController.enrollVoice(wakeWord())
@@ -854,6 +856,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
         const val ACTION_ENROLL_VOICE = "ai.miniskydive.app.ENROLL_VOICE"
+        const val ACTION_AGAIN = "ai.miniskydive.app.AGAIN"
+        const val EXTRA_REQUEST = "request"
         const val ACTION_OPEN_INPUT = "ai.miniskydive.app.OPEN_INPUT"
 
         /** A touch anywhere else is reported to the capsule, which then folds. */

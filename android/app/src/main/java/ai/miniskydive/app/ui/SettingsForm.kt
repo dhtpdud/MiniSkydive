@@ -13,7 +13,9 @@ import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.PRESETS
 import ai.miniskydive.app.brain.Preset
 import ai.miniskydive.app.brain.SettingsFile
+import ai.miniskydive.app.brain.SkydiveMobileBrain
 import ai.miniskydive.app.brain.SpeakerVerifier
+import ai.miniskydive.app.brain.TaskItem
 import ai.miniskydive.app.brain.TermuxSetup
 import ai.miniskydive.app.brain.isClaudeCode
 import ai.miniskydive.app.brain.urlOrigin
@@ -54,6 +56,7 @@ class SettingsForm(
     private val prefs: AppPreferences,
     private val onSaved: () -> Unit,
     private val onStart: () -> Unit,
+    private val onAgain: (request: String) -> Unit,
     private val onEnroll: () -> Unit,
 ) {
     private var draft = prefs.load()
@@ -75,7 +78,7 @@ class SettingsForm(
     private val importFrom = ui.registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::import) }
 
     fun addTo(root: LinearLayout) {
-        listOf(defaultAgentCard(), agentCard(), helperCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
+        listOf(defaultAgentCard(), tasksCard(), agentCard(), helperCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
         show()
     }
 
@@ -105,7 +108,7 @@ class SettingsForm(
     fun show() = showers.forEach { it() }
 
     fun resume() {
-        change {} // a voice may have been enrolled meanwhile, or an agent made by the AI
+        change {} // a voice may have been enrolled meanwhile, an agent made by the AI, or a task finished
         val use = connectLater ?: return
         if (MiniSkydiveAccessibilityService.activeInstance != null && ui.packageManager.getLaunchIntentForPackage(TERMUX) != null) connectTermux(use)
     }
@@ -199,6 +202,30 @@ class SettingsForm(
             draft = draft.copy(agentId = draft.agents[it].id)
         })
         addView(note { "${method(draft.agent)} · ${setOf(draft.actingProfile, draft.planningProfile).joinToString(" + ") { it.name }}" })
+    }
+
+    /** What the user has asked for since the app was started. */
+    private fun tasksCard() = ui.sectionCard(ui.getString(R.string.section_tasks)).apply {
+        val tasks = SkydiveMobileBrain.recent
+        val rows = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
+        val clear = ui.actionChip(ui.getString(R.string.btn_clear_done)) { change { tasks.removeAll { it.state != TaskItem.State.ACTIVE } } }
+        showers += {
+            visibility = if (tasks.isEmpty()) View.GONE else View.VISIBLE
+            clear.visibility = if (tasks.all { it.state == TaskItem.State.ACTIVE }) View.GONE else View.VISIBLE
+            rows.removeAllViews()
+            for (task in tasks) {
+                val state = when (task.state) {
+                    TaskItem.State.ACTIVE -> R.string.badge_active
+                    TaskItem.State.DONE -> R.string.badge_done
+                    TaskItem.State.STOPPED -> R.string.badge_stopped
+                }
+                val again = ui.actionChip(ui.getString(R.string.btn_rerun)) { onAgain(task.request) }
+                rows.addView(labeled("${ui.getString(state)} · ${task.request}", again))
+                if (task.answer.isNotEmpty()) rows.addView(small().apply { text = task.answer })
+            }
+        }
+        addView(rows)
+        addView(rowOf(clear))
     }
 
     /** None of this changes which one is used. */
@@ -329,8 +356,19 @@ class SettingsForm(
     private fun memoryCard() = ui.sectionCard(ui.getString(R.string.section_memory), ui.getString(R.string.desc_routes)).apply {
         addView(number(R.string.lbl_route_min_actions, R.string.opt_times, listOf(1, 2, 3, 5), { draft.routeMinActions }) { draft = draft.copy(routeMinActions = it) })
         addView(number(R.string.lbl_route_max_mb, R.string.opt_mb, listOf(1, 5, 10, 20), { draft.routeMaxMb }) { draft = draft.copy(routeMaxMb = it) })
+        val periods = (listOf(0, 90, 30, 7) + draft.historyDays).distinct()
+        addView(number(R.string.lbl_history_days, R.string.opt_days, periods, { draft.historyDays }, ui.getString(R.string.desc_history)) { days ->
+            if (deletesMore(days)) {
+                AlertDialog.Builder(ui).setMessage(ui.getString(R.string.confirm_history_days, days))
+                    .setPositiveButton(R.string.btn_delete) { _, _ -> change { draft = draft.copy(historyDays = days) } }
+                    .setNegativeButton(android.R.string.cancel, null).show()
+            } else draft = draft.copy(historyDays = days)
+        })
         addView(switch(R.string.sw_keep_requests, { draft.keepRequests }, R.string.desc_keep_requests) { draft = draft.copy(keepRequests = it) })
     }
+
+    /** Whether keeping the history for so many days deletes something that would stay now. */
+    private fun deletesMore(days: Int) = days > 0 && draft.historyDays !in 1..days
 
     private fun fileCard() = ui.sectionCard(ui.getString(R.string.section_file), ui.getString(R.string.desc_file)).apply {
         val export = ui.actionChip(ui.getString(R.string.btn_export)) {
@@ -491,7 +529,8 @@ class SettingsForm(
         } catch (_: IllegalArgumentException) {
             return toast(ui.getString(R.string.import_failed))
         }
-        AlertDialog.Builder(ui).setMessage(R.string.import_confirm)
+        val deleted = if (deletesMore(settings.historyDays)) "\n\n" + ui.getString(R.string.confirm_history_days, settings.historyDays) else ""
+        AlertDialog.Builder(ui).setMessage(ui.getString(R.string.import_confirm) + deleted)
             .setPositiveButton(R.string.btn_import) { _, _ ->
                 draft = prefs.named(settings)
                 val unfinished = draft.unfinished // no reason to refuse the rest of the file
@@ -570,8 +609,10 @@ class SettingsForm(
         return labeled(label, value, info)
     }
 
-    private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, info: String = "", set: (Int) -> Unit) =
-        choice(label, { options.map { ui.getString(format, it) } }, { options.indexOf(get()) }, { ui.getString(format, get()) }, info) { set(options[it]) }
+    private fun number(label: Int, format: Int, options: List<Int>, get: () -> Int, info: String = "", set: (Int) -> Unit): View {
+        fun shown(n: Int) = if (n == 0 && format == R.string.opt_days) ui.getString(R.string.opt_forever) else ui.getString(format, n)
+        return choice(label, { options.map(::shown) }, { options.indexOf(get()) }, { shown(get()) }, info) { set(options[it]) }
+    }
 
     private fun switch(label: Int, get: () -> Boolean, info: Int? = null, set: (Boolean) -> Unit): View {
         val toggle = Switch(ui).apply { contentDescription = ui.getString(label) }
@@ -594,10 +635,13 @@ class SettingsForm(
         addView(value)
     }
 
-    private fun note(text: () -> String) = TextView(ui).apply {
+    private fun small() = TextView(ui).apply {
         setTextColor(Look.color("#94A3B8"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         setPadding(0, 0, 0, ui.dp(8))
+    }
+
+    private fun note(text: () -> String) = small().apply {
         showers += {
             this.text = text()
             visibility = if (text().isEmpty()) View.GONE else View.VISIBLE

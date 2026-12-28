@@ -81,10 +81,10 @@ interface ExecutorBridge {
 
 /**
  * Everything but the model calls and file access runs on the thread of `scope`, and every function here is called from it.
- * `dataDir` holds the learned routes, the saved notes and the ongoing requests; without it nothing is kept.
+ * `dataDir` holds the learned routes, the saved notes, the ongoing requests and the history; without it nothing is kept.
  */
 class SkydiveMobileBrain(
-    private val bridge: ExecutorBridge,
+    bridge: ExecutorBridge,
     private val settingsProvider: () -> AgentSettings,
     private val transport: LlmTransport = OpenAICompatibleClient(),
     val memory: ConversationMemory = ConversationMemory(),
@@ -92,13 +92,26 @@ class SkydiveMobileBrain(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val dataDir: File? = null,
     cipher: SecretCipher = KeystoreCipher(),
-    clock: () -> Double = { System.nanoTime() / 1e9 },
+    private val clock: () -> Double = { System.nanoTime() / 1e9 },
     /** Makes the eyes and hands of a helper. Null = there can be none. */
     hands: (() -> HelperBridge)? = null,
     newTransport: () -> LlmTransport = { OpenAICompatibleClient() },
     private val isHelper: Boolean = false,
 ) {
     val gate = SpeechGate(settingsProvider, clock)
+
+    private val history = dataDir?.let { History(File(it, "history"), cipher, scope, ioDispatcher) }
+
+    /** The running task, as the user sees it in the settings. */
+    private var item: TaskItem? = null
+
+    private val bridge: ExecutorBridge = object : ExecutorBridge by bridge {
+        override fun onAssistantSay(text: String) {
+            item?.answer = text
+            history?.add("SAY", text)
+            bridge.onAssistantSay(text)
+        }
+    }
 
     private enum class Outcome { COMPLETED, BLOCKED }
 
@@ -164,6 +177,14 @@ class SkydiveMobileBrain(
     fun sleepIfIdle(speaking: Boolean) {
         if (gate.sleepIfIdle(isRunning(), speaking)) refreshState()
         if (!speaking) tellReports()
+        if (clock() - tidiedAt > 3600) tidyHistory()
+    }
+
+    private var tidiedAt = Double.NEGATIVE_INFINITY
+
+    fun tidyHistory() {
+        tidiedAt = clock()
+        history?.deleteOlderThan(settingsProvider().historyDays)
     }
 
     private fun restingState() = when {
@@ -185,6 +206,8 @@ class SkydiveMobileBrain(
         overheard = null
         added = null
         routeInUse = null
+        item?.state = TaskItem.State.STOPPED
+        item = null
     }
 
     private fun showHelpers() {
@@ -210,7 +233,10 @@ class SkydiveMobileBrain(
         reported.clear()
         requestsJob?.cancel() // or its late answer would bring back what is cleared here
         gate.forgetCommand()
-        if (wasActive) memory.recordUserCancellation(reason)
+        if (wasActive) {
+            memory.recordUserCancellation(reason)
+            history?.add("STOPPED", "by the user")
+        }
         if (isShutdown.get()) return
         scope.launch(ioDispatcher) {
             if (failed != null) routes?.drop(failed.id)
@@ -239,6 +265,12 @@ class SkydiveMobileBrain(
     fun onUserUtterance(rawText: String): Job? {
         gate.forgetCommand()
         return start(rawText.trim(), voice = false, continued = false)
+    }
+
+    /** Once more, instead of what is being done. */
+    fun again(request: String) {
+        added = null
+        onUserUtterance(request)
     }
 
     private fun start(text: String, voice: Boolean, continued: Boolean): Job? {
@@ -287,9 +319,18 @@ class SkydiveMobileBrain(
     private fun launchTask(text: String, voice: Boolean, continued: Boolean, reports: Boolean = false): Job {
         cancelTask()
         overheard = mutableListOf()
+        history?.add(if (reports) "HELPERS" else "USER", text)
+        val task = if (reports) recent.firstOrNull { it.request == reported.first().first } else TaskItem(text).also {
+            if (continued) recent.removeFirstOrNull() // the first part of the same request
+            recent.add(0, it)
+            if (recent.size > MOST_RECENT) recent.removeAt(MOST_RECENT)
+        }
+        item = task
         val job = scope.launch {
+            var outcome: Outcome? = Outcome.COMPLETED
             val failure = try {
-                if (!reports && openAtOnce(text) || runTask(text, voice, continued, reports) != null) null else "" // it has said why
+                if (reports || !openAtOnce(text)) outcome = runTask(text, voice, continued, reports)
+                if (outcome == null) "" else null // it has said why
             } catch (e: CancellationException) {
                 throw e
             } catch (_: ScreenWasOff) {
@@ -303,6 +344,8 @@ class SkydiveMobileBrain(
             // The AI cannot tell what the helpers have found out, so the user gets it as it is.
             val shown = failure?.let { listOf(it, if (reports) reported.first().second else "") }.orEmpty().filter { it.isNotEmpty() }
             if (shown.isNotEmpty()) bridge.onAssistantSay(shown.joinToString("\n"))
+            task?.state = if (failure == null && outcome == Outcome.COMPLETED) TaskItem.State.DONE else TaskItem.State.STOPPED
+            item = null
             overheard = null // from here on speech is a new request
             added = null
             routeInUse = null
@@ -359,9 +402,11 @@ class SkydiveMobileBrain(
         // In the system prompt and not in the conversation, because a long task drops its first turns.
         suspend fun instructions() = (if (bridge.isTv) MobilePrompts.TV_RULES else "") +
             (if (isHelper) AgentTeam.HELPER_RULES else helpers?.prompt().orEmpty()) +
+            (if (history == null) "" else History.RULES) +
             OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
             withContext(ioDispatcher) { notes?.prompt(request, openedSkills, ::shownTarget).orEmpty() }
         var instructions = instructions()
+        memory.earlier = history?.digest().orEmpty()
         val modeTag = if (deep) "[MODE: DEEP_ACTION]" else "[MODE: FAST_ACTION]"
         val shownRoutes = withContext(ioDispatcher) { routes?.let { TaskRoutes.pick(it.all(), request, SHOWN_ROUTES_BYTES) { route -> route.line } }.orEmpty() }
         val standing = if (settings.keepRequests) withContext(ioDispatcher) { readRequests() } else emptyList()
@@ -486,6 +531,7 @@ class SkydiveMobileBrain(
             if (lookedUp?.second == true && lookedUp.first.verb == "open_skill") openedSkills += lookedUp.first.noteId
             if (noted.isNotEmpty()) instructions = instructions()
             sinceCheck += noted + results
+            history?.add("ACTIONS", describe(noted + results))
             worked += results.filter { it.second }.map { it.first }
             if (results.isNotEmpty()) settled = null
             val actions = results.map { it.first }.filter { it.verb != "wait" }
@@ -557,7 +603,19 @@ class SkydiveMobileBrain(
             )
             var verdict = decide(planner, instructions, spoken)
             for (round in 1..MAX_TOOL_ROUNDS) {
-                val jobs = AgentTeam.directive(verdict.nextActionPlan).takeIf { helpers != null && verdict.shouldContinue } ?: break
+                if (!verdict.shouldContinue) break
+                val lookUp = if (history == null) null else History.directive(verdict.nextActionPlan)
+                if (lookUp != null) {
+                    val found = history!!.recall(lookUp)
+                    memory.appendUser(
+                        "[MODE: SLOW_REFLECT]\n[RECALLED HISTORY]\n${found.text}\nDecide again with it: answer the user, go on, or look up more. " +
+                            "One JSON object and nothing else.",
+                        *found.shots.toTypedArray(),
+                    )
+                    verdict = decide(planner, instructions, spoken)
+                    continue
+                }
+                val jobs = AgentTeam.directive(verdict.nextActionPlan).takeIf { helpers != null } ?: break
                 val note = if (jobs.isNotEmpty() && reports) AgentTeam.NOT_FROM_REPORTS else {
                     if (jobs.isNotEmpty()) wakeClaudeCodeFor(settings)
                     helpers!!.order(request, jobs)
@@ -617,7 +675,7 @@ class SkydiveMobileBrain(
         repeat(2) { attempt ->
             if (attempt > 0) delay(1000L)
             if (!bridge.awaitScreen()) throw ScreenWasOff()
-            bridge.captureScreen()?.let { return it }
+            bridge.captureScreen()?.let { return history?.shot(it) ?: it }
         }
         return null
     }
@@ -628,10 +686,10 @@ class SkydiveMobileBrain(
 
     private suspend fun decide(llm: LlmConfig, instructions: String, spoken: Set<String>): ReflectionDecision {
         val verdict = askPlanner(llm, instructions, spoken) ?: ReflectionDecision(taskCompleted = false, shouldContinue = false, nextActionPlan = "")
-        memory.appendAssistant(
-            JSONObject().put("task_completed", verdict.taskCompleted).put("should_continue", verdict.shouldContinue)
-                .put("next_action_plan", verdict.nextActionPlan).toString()
-        )
+        val decision = JSONObject().put("task_completed", verdict.taskCompleted).put("should_continue", verdict.shouldContinue)
+            .put("next_action_plan", verdict.nextActionPlan).toString()
+        memory.appendAssistant(decision)
+        history?.add("PLANNER", decision)
         return verdict
     }
 
@@ -875,6 +933,9 @@ class SkydiveMobileBrain(
     }
 
     internal companion object {
+        /** What the user has asked for since the app was started, the newest first. */
+        val recent = mutableListOf<TaskItem>()
+        const val MOST_RECENT = 20
         const val MAX_FAST_BURST = 12
         const val MAX_WAITS = 8
 

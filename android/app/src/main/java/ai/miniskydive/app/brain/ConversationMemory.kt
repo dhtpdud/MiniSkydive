@@ -131,13 +131,16 @@ class ConversationMemory(
     data class Turn(
         val role: String,
         val text: String,
-        val frame: ScreenSnapshot? = null,
+        val frames: List<ScreenSnapshot> = emptyList(),
         val tsMs: Long = System.currentTimeMillis(),
     )
 
     private val turns = mutableListOf<Turn>()
     private val archivedSummaryLines = mutableListOf<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    /** What there is to know from before this conversation. */
+    var earlier = ""
 
     @Synchronized
     fun clear() {
@@ -146,8 +149,8 @@ class ConversationMemory(
     }
 
     @Synchronized
-    fun appendUser(text: String, frame: ScreenSnapshot? = null) {
-        turns.add(Turn(role = "user", text = text, frame = frame))
+    fun appendUser(text: String, vararg frames: ScreenSnapshot) {
+        turns.add(Turn(role = "user", text = text, frames = frames.toList()))
         compactIfNeeded()
     }
 
@@ -190,32 +193,30 @@ class ConversationMemory(
         val arr = JSONArray()
         arr.put(JSONObject().put("role", "system").put("content", MobilePrompts.SYSTEM_PROMPT + instructions))
 
+        if (earlier.isNotEmpty()) {
+            arr.put(JSONObject().put("role", "user").put("content", earlier))
+            arr.put(JSONObject().put("role", "assistant").put("content", "Understood. I can look these up."))
+        }
         if (archivedSummaryLines.isNotEmpty()) {
             val summary = "[ARCHIVED PHONE MEMORY SUMMARY]\n" + archivedSummaryLines.joinToString("\n")
             arr.put(JSONObject().put("role", "user").put("content", summary))
             arr.put(JSONObject().put("role", "assistant").put("content", "Acknowledged prior phone history."))
         }
 
-        // Only attach raw base64 image payloads for the most recent `keepRecentImages` visual turns
-        val imageTurnIndices = turns.mapIndexedNotNull { idx, t -> if (t.frame != null) idx else null }
-        val activeImageSet = imageTurnIndices.takeLast(keepRecentImages).toSet()
-
-        for ((idx, t) in turns.withIndex()) {
-            if (t.role == "user" && t.frame != null && idx in activeImageSet) {
-                val b64 = Base64.getEncoder().encodeToString(t.frame.jpegBytes)
-                val content = JSONArray()
-                    .put(JSONObject().put("type", "text").put("text", t.text))
-                    .put(
-                        JSONObject().put("type", "image_url").put(
-                            "image_url",
-                            JSONObject().put("url", "data:image/jpeg;base64,$b64")
-                        )
-                    )
-                arr.put(JSONObject().put("role", "user").put("content", content))
-            } else {
-                val note = if (t.frame != null) "${t.text}\n[Historical screenshot seq=${t.frame.seq} (${t.frame.width}x${t.frame.height})]" else t.text
-                arr.put(JSONObject().put("role", t.role).put("content", note))
+        // Only attach raw base64 image payloads for the most recent `keepRecentImages`
+        var older = turns.sumOf { it.frames.size } - keepRecentImages
+        for (t in turns) {
+            val left = t.frames.take(older.coerceAtLeast(0))
+            val shown = t.frames.drop(left.size)
+            older -= t.frames.size
+            val text = t.text + left.joinToString("") { "\n[Historical screenshot seq=${it.seq} (${it.width}x${it.height})]" }
+            val content = if (shown.isEmpty()) text else JSONArray().put(JSONObject().put("type", "text").put("text", text)).apply {
+                for (frame in shown) {
+                    val url = "data:image/jpeg;base64,${Base64.getEncoder().encodeToString(frame.jpegBytes)}"
+                    put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", url)))
+                }
             }
+            arr.put(JSONObject().put("role", t.role).put("content", content))
         }
         return arr
     }
