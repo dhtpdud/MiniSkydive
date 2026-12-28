@@ -200,10 +200,10 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
     def stays(window: Window, field: Control, now: Control) -> bool:
         """Whether a field has not moved since the picture, whatever else does on its page: neither does Windows say so, nor do the pixels.
 
-        Of one that is out of sight there are none. Without this, a page on which something always moves would stay black.
+        Of one that is not on the display there are none. Without this, a page on which something always moves would stay black.
         """
         spot = _both(area(field.bounds, on=full), column(window, field, full))
-        return _close(field.bounds, now.bounds) and (not field.shown and not now.shown or spot is not None and not in_front(window, spot)
+        return _close(field.bounds, now.bounds) and (spot is None and not field.shown and not now.shown or spot is not None and not in_front(window, spot)
                                                      and full.crop(spot).getcolors(1) is None and _alike(full.crop(spot), still.crop(spot)))
 
     boxes: dict[int, list[Box]] = {}

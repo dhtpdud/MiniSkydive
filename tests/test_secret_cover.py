@@ -377,6 +377,20 @@ def test_a_field_that_is_opened_or_slides_in_is_hidden(screen, from_x, slides, w
         screen.now += 0.3
 
 
+def test_a_panel_that_is_still_opening_is_hidden_though_windows_does_not_tell_yet(screen):
+    def shown(rows):
+        im = _page(100)
+        im.paste("white", (0, 100 + rows, 400, 125))
+        return im
+
+    screen.shown, screen.told = lambda t: shown(0), lambda t: [_field(shown=False), PAGE]
+    screen.look()
+    began = screen.now
+    screen.shown = lambda t: shown(round(20 * min(1.0, (t - began) / 0.9)))
+    screen.now += 0.2
+    assert not _count(screen.look(), PINK)
+
+
 def test_what_changes_in_front_of_a_window_is_no_change_of_it(screen):
     def shown(t):
         im = _page(100)
