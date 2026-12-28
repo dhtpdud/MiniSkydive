@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from . import spending
 from .client import own_instructions, user_instructions
 
 
@@ -286,6 +287,7 @@ class RealtimeSessionBridge:
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
         common_instructions_getter: Callable[[], str] = str,
+        budget: spending.Budget | None = None,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -299,6 +301,8 @@ class RealtimeSessionBridge:
         self._close_task = on_task_close
         self._pcm24_to_16k = pcm24_to_16k
         self._get_common_instructions = common_instructions_getter
+        self._budget = budget
+        self._asking: asyncio.Task[None] | None = None
 
         self.provider: str | None = None
         self._ws: Any = None
@@ -396,6 +400,8 @@ class RealtimeSessionBridge:
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._asking is not None:
+            self._asking.cancel()
         await self._teardown_socket()
 
     async def _ws_send(self, obj: dict[str, Any]) -> bool:
@@ -424,6 +430,8 @@ class RealtimeSessionBridge:
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
         self._line_buf = ""
+        if self._asking is not None and self._asking is not asyncio.current_task():
+            self._asking.cancel()
         while not self._exec_queue.empty():
             try:
                 self._exec_queue.get_nowait()
@@ -509,13 +517,34 @@ class RealtimeSessionBridge:
             }
         )
 
-    async def submit_text(self, text: str) -> bool:
+    async def _may_go_on(self) -> bool:
+        """Whether today's limit allows one more answer. If not, the user is told.
+        shortcut: what is spoken to the provider itself is only counted; hold back the audio too if that is not enough."""
+        try:
+            if self._budget is not None:
+                await self._budget.check(self._get_cfg())
+            return True
+        except spending.LimitReached as exc:
+            await self._emit("error", code="realtime", message=str(exc))
+            return False
+
+    async def submit_text(self, text: str, *, allowed: bool = False) -> bool:
         goal = text.strip()
         if not goal:
             return False
         if match_instant_clear(goal):
             await self._emit("ink.draw", shape="clear", params={})
             return True
+        if not allowed and self._budget is not None and self._budget.over(self._get_cfg()):
+            self._budget.new_request()
+
+            async def ask() -> None:
+                if await self._may_go_on():
+                    await self.submit_text(goal, allowed=True)
+
+            await self.cancel_current(reason="superseded_by_new_input")
+            self._asking = asyncio.create_task(ask())  # the answer comes over the connection that waits for this method
+            return False
         if not await self.ensure_connected():
             await self._emit(
                 "error",
@@ -628,6 +657,13 @@ class RealtimeSessionBridge:
                 if self._active_turn_opened_task:
                     self._active_turn_opened_task = False
                     await self._close_task("max_steps", "max_steps")
+                await self._set_label("Listening", None)
+                return
+
+            if not await self._may_go_on():
+                if self._active_turn_opened_task:
+                    self._active_turn_opened_task = False
+                    await self._close_task("error", "daily_limit")
                 await self._set_label("Listening", None)
                 return
 
@@ -770,6 +806,7 @@ class RealtimeSessionBridge:
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
+                spending.count(self._get_cfg(), (ev.get("response") or {}).get("usage"))
                 self._enqueue_turn_complete()
             elif etype == "error":
                 err_obj = ev.get("error") or {}

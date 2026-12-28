@@ -50,6 +50,7 @@ from ..agent_screen.shared import Alone, UsersDesk, open_page
 from ..audio.wake import split_wake_word
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
+from ..llm.spending import without_asking
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .calculator import CalculatorDictation
 from .task_crew import Lead, TaskCrew
@@ -876,7 +877,8 @@ class SkydiveAppSession:
         async def update() -> None:
             before = list(rt._active_watch_items)
             try:
-                requests = await rt.reflector.list_standing_requests(current=before, memory=rt.memory)
+                with without_asking():
+                    requests = await rt.reflector.list_standing_requests(current=before, memory=rt.memory)
             except Exception as exc:
                 print(f"[REQUESTS] Kept the previous list: {exc}", flush=True)
                 return
@@ -940,6 +942,7 @@ class SkydiveAppSession:
                 on_task_close=_close_rt_task,
                 pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
                 common_instructions_getter=lambda: self.runtime.cfg.agent.common_instructions,
+                budget=self.runtime.budget,
             )
         return self._realtime
 

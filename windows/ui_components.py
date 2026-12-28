@@ -21,12 +21,12 @@ from PIL import Image
 if __package__:
     from . import ui_glass, ui_theme as theme
     from .echo_cancel import DEFAULT_OUTPUT, list_outputs
-    from .ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
+    from .ui_i18n import agent_window_texts, limit_texts, resolve_language, status_label_text, tr
 else:
     import ui_glass
     import ui_theme as theme
     from echo_cancel import DEFAULT_OUTPUT, list_outputs
-    from ui_i18n import agent_window_texts, resolve_language, status_label_text, tr
+    from ui_i18n import agent_window_texts, limit_texts, resolve_language, status_label_text, tr
 
 from skydive_agent.actions.windows_executor import (
     is_windows_admin_or_high_integrity,
@@ -34,9 +34,11 @@ from skydive_agent.actions.windows_executor import (
     show_overlays_to_recorders,
     windows_monitor_at,
 )
+from skydive_agent.config import LLMConfig
 from skydive_agent.llm.claude_code import is_claude_code
 from skydive_agent.llm.client import thinks_least
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
+from skydive_agent.llm.spending import knows_price
 
 KEY_COLOR = "#010203"
 REALTIME = ("openai_realtime", "gemini_live")
@@ -2061,7 +2063,7 @@ class RichWindowsUIMixin:
     def set_ui_language(self, pref):
         self.ui_language_pref = pref
         self._save_settings_fn({"ui_language": pref})
-        self._post_config({"agent_window": agent_window_texts(pref)})
+        self._post_config({"agent_window": agent_window_texts(pref), "limit_texts": limit_texts(pref)})
         self._change_appearance()
 
     def set_theme(self, pref):
@@ -2403,6 +2405,18 @@ class RichWindowsUIMixin:
         self._label(parent, self._t(key), 12, color="amber", wraplength=self._sp(420), justify="left").pack(
             anchor="w", pady=(0, self._sp(7)))
 
+    def _price_unknown(self):
+        """Whether the agent in use has an AI whose costs cannot be counted."""
+        mode = self._live(self._mode())
+        profiles = [self._edited() if p["id"] == self._open else p for p in self._profiles]
+        used = [mode["fast_profile"], mode["planner_profile"] if mode["agent_mode"] == "normal" and not talks(mode, profiles) else ""]
+        return any(p["id"] in used and p["url"] and not knows_price(LLMConfig(base_url=p["url"], model=p["model"])) for p in profiles)
+
+    def _price_warning(self, parent):
+        """Goes right below the row of the daily limit."""
+        if self._price_unknown():
+            self._warning(parent, "warn_price_unknown")
+
     def _several_tasks(self):
         return int(self._form["max_tasks"].get() or 0) > 1
 
@@ -2717,7 +2731,7 @@ class RichWindowsUIMixin:
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
-                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days)
+                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days, self._price_unknown())
         return ()
 
     def _is_stale(self, tab):

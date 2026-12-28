@@ -1048,7 +1048,7 @@ def test_settings_tabs_are_kept_until_what_they_show_changes():
         "name", "dialect", "url", "model", "effort", "token", "asr_mode", "asr_endpoint", "asr_api_key", "device_target",
         "wake_enabled", "wake_idle", "wake_standby", "agent_mode", "planner_profile", "fast_profile", "web_search", "instructions", "common_instructions", "mode", "own_screen",
         "task_manager", "echo_outputs")}
-    client._modes = [{"id": "m", "mode_name": "one"}]
+    client._modes = [{"id": "m", "mode_name": "one", "agent_mode": "deep", "fast_profile": "", "planner_profile": ""}]
     client._profiles, client._open, client._show_open, client._open_mode = [{"id": "a"}, {"id": "b"}], "a", "", ""
     client._clean_ascii_fn = str
     client._has_secret, client._keys, client._key_origin = {"token": False, "asr_api_key": False}, {}, ""

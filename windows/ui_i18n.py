@@ -11,6 +11,8 @@ SUPPORTED_UI_LANGUAGES = ("auto", "en", "ko", "zh-CN")
 # What screen.ps1 shows, sent to it when the AI's screen is turned on
 AGENT_WINDOW_TEXTS = ("title", "approve", "preparing", "sign_in", "ready", "disconnected", "retry", "confirm_close",
                       "not_approved", "too_many", "failed")
+# What the brain asks and says once the AI has cost as much today as the user allows. It fills in the amounts
+LIMIT_TEXTS = ("question", "detail", "stopped")
 
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -200,6 +202,10 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "If it is the right one, this PC may only remember an older one. Run this once in a terminal, then try again: "
                                  'runas /user:"MicrosoftAccount\\YOUR E-MAIL" winver',
         "agent_window_failed": "The AI's screen could not be turned on.",
+        "limit_question": "The AI has cost about {spent} today. Allow {limit} more?",
+        "limit_detail": "Your daily limit is {limit}. You can change it in the settings.",
+        "limit_stopped": "I have stopped: the AI has cost about {spent} today, and the daily limit is {limit}. You can change it in the settings.",
+        "warn_price_unknown": "The price of the AI in use is not known here. What it costs is not counted, so the limit cannot stop it.",
         "grp_history": "History",
         "lbl_history_days": "Keep for",
         "opt_forever": "Always",
@@ -471,6 +477,10 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "如果密码正确，可能是这台电脑只记得旧密码。请在终端中运行一次以下命令，然后重试："
                                  'runas /user:"MicrosoftAccount\\您的邮箱" winver',
         "agent_window_failed": "无法开启AI 专用屏幕。",
+        "limit_question": "今天的 AI 费用约为 {spent}。允许再用 {limit} 吗？",
+        "limit_detail": "每日限额为 {limit}，可在设置中更改。",
+        "limit_stopped": "已停止：今天的 AI 费用约为 {spent}，每日限额为 {limit}。可在设置中更改限额。",
+        "warn_price_unknown": "无法得知当前 AI 的价格。它的费用不会计入，因此限额无法让它停下。",
         "grp_history": "历史记录",
         "lbl_history_days": "保留时间",
         "opt_forever": "一直保留",
@@ -743,6 +753,10 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "암호가 맞다면 이 PC가 예전 암호만 기억하는 것일 수 있습니다. 터미널에서 다음을 한 번 실행한 뒤 다시 켜 주세요: "
                                  'runas /user:"MicrosoftAccount\\내 이메일" winver',
         "agent_window_failed": "AI 전용 화면을 켜지 못했습니다.",
+        "limit_question": "오늘 AI 비용이 약 {spent}입니다. {limit} 더 써도 될까요?",
+        "limit_detail": "하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
+        "limit_stopped": "오늘 AI 비용이 약 {spent}라서 멈췄습니다. 하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
+        "warn_price_unknown": "지금 쓰는 AI의 가격을 알 수 없습니다. 비용이 집계되지 않아 한도에 닿아도 멈추지 못합니다.",
         "grp_history": "대화 기록",
         "lbl_history_days": "보관 기간",
         "opt_forever": "계속 보관",
@@ -853,6 +867,11 @@ def detect_system_language() -> str:
 def agent_window_texts(lang: str | None) -> dict[str, str]:
     """The words of the window that shows the AI's own screen. The brain opens it, and knows no language."""
     return {key: tr(lang or "auto", "agent_window_" + key) for key in AGENT_WINDOW_TEXTS}
+
+
+def limit_texts(lang: str | None) -> dict[str, str]:
+    """The words about today's limit on the AI's costs, for the brain too."""
+    return {key: tr(lang or "auto", "limit_" + key) for key in LIMIT_TEXTS}
 
 
 def resolve_language(pref: str | None) -> str:

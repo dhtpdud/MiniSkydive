@@ -54,6 +54,7 @@ from ..config import AppConfig
 from ..context import saved_notes, task_routes
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
+from ..llm import spending
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt, modes_prompt
@@ -198,6 +199,7 @@ class SkyDiveRuntime:
         self.app_control = False  # whether the app takes the commands of `skydive-agent app`
         # (question, detail) -> their answer, None = none came. Without it nobody can be asked
         self.ask_user: Callable[[str, str], Awaitable[bool | None]] | None = None
+        self.share_budget(spending.Budget(self))
         self.rules = ""  # what else its system prompt says
         self.shares_screen: Callable[[], bool] = lambda: False  # whether other tasks move things on it at the same time
         self.memory = SharedKVCacheMemory32K(self._system_prompt(), self.cfg.context)
@@ -255,6 +257,12 @@ class SkyDiveRuntime:
         self._added: list[str] = []  # by the user to the running task, and not read by it yet
         self.awaits_rest = False  # of a request that breaks off
         self.hears_user: Callable[[], bool] = lambda: False
+
+    def share_budget(self, budget: spending.Budget) -> None:
+        """Whose limit on today's cost it keeps to: its own, or that of the one it works for, who is then asked."""
+        self.budget = budget
+        if hasattr(self.llm, "budget"):
+            self.llm.budget = budget
 
     @property
     def session_id(self) -> str:
@@ -896,7 +904,8 @@ class SkyDiveRuntime:
 
         async def learn() -> None:
             try:
-                task, text = await self.reflector.describe_route(goal=goal, memory=self.memory)
+                with spending.without_asking():
+                    task, text = await self.reflector.describe_route(goal=goal, memory=self.memory)
                 if task_routes.save(target, task, text, typed=typed, max_bytes=self.cfg.context.route_max_mb * 1024 * 1024):
                     print("[ROUTES] Saved how this task is done", flush=True)
             except Exception as exc:
@@ -1000,6 +1009,8 @@ class SkyDiveRuntime:
         goal = text.strip()
         if not goal:
             raise ValueError("empty input text")
+        if source not in ("agents", "planner", "task manager"):
+            self.budget.new_request()
 
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
@@ -1113,9 +1124,10 @@ class SkyDiveRuntime:
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
         self._early_on_screen = False
-        self._active_task = asyncio.create_task(
-            self._run_goal(text, source="voice_partial", early_partial=True)
-        )
+        with spending.without_asking():  # the user is still speaking
+            self._active_task = asyncio.create_task(
+                self._run_goal(text, source="voice_partial", early_partial=True)
+            )
         if wait:
             return await self._active_task
         return {"status": "early_started", "partial": text}
@@ -1284,7 +1296,8 @@ class SkyDiveRuntime:
         async def _run_prefill() -> None:
             try:
                 msgs = self.memory.messages()
-                elapsed_ms = await self.llm.prefill_cache(msgs)  # type: ignore[attr-defined]
+                with spending.without_asking():
+                    elapsed_ms = await self.llm.prefill_cache(msgs)  # type: ignore[attr-defined]
                 self.memory.mark_prefilled(elapsed_ms)
                 st = self.memory.stats()
                 print(
@@ -1468,6 +1481,13 @@ class SkyDiveRuntime:
                 # Guesses at half a sentence and at every screen change must stay quick and cheap.
                 # Weighing the reports of several agents takes thought, and nobody waits for it.
                 deep = (self.cfg.agent.mode == "deep" or source == "agents") and not proactive_watch and not early_partial
+                # Not only when it is sent: while the user is asked about today's limit, the screen may change
+                acting = self.cfg.llm if deep else self.cfg.llm.fast or self.cfg.llm
+                if (step > 1 or not instant) and await self.budget.check(acting) and (seen := await self._capture_after_wait("after_question")):
+                    if from_reflect:
+                        post_think_frames.append(seen)
+                    else:
+                        initial_frame = pending_fast_frame = seen
                 # What it thinks of every screen change would never leave the screen.
                 shows = self.cfg.agent.show_thoughts and not proactive_watch and not early_partial
                 on_thought = self.llm.on_thought = self._emit_thought if shows else None
@@ -2456,7 +2476,8 @@ class SkyDiveRuntime:
             raise
         except Exception as exc:
             self._heard_speech = None
-            await self._emit("error", message=str(exc), goal=request, step=step)
+            if acted_any or getattr(exc, "asked", True):  # else every change of the screen would tell again that today's limit is reached
+                await self._emit("error", message=str(exc), goal=request, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=request, total_steps=step)
             return {

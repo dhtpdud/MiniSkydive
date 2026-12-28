@@ -106,6 +106,18 @@ If an agent needs a mouse and keyboard, this screen opens for it, so that yours 
 - Closing the screen closes every program inside, and what was not saved is lost. It also closes when MiniSkydive ends.
 - If the right password is refused, this PC may only remember an older one. Run `runas /user:"MicrosoftAccount\YOUR E-MAIL" winver` once in a terminal, then try again.
 
+## A daily limit on what the AI costs
+
+MiniSkydive adds up what the AI has cost today on this PC: your tasks, planning, sub-agents and what runs in the background. Once that reaches the **daily limit** ($5 unless you change it, 0 = none), it asks you before the next request. With a yes, as much again is allowed today. With a no, or without an answer, the task ends and tells you why, and you are asked again with your next request. The sum starts at zero at midnight.
+
+- It is an estimate, not your bill. OpenRouter and xAI say what each answer has cost. For OpenAI, Claude, Gemini, DeepSeek, Mistral and Groq it is the tokens at the list price of December 2026, without taxes, discounts or free quotas. DeepSeek counts at its higher peak price. A reply that you interrupt may be counted by guess.
+- Claude Code on your plan and servers in your own network cost nothing here, and are never stopped.
+- For any other server, or a model whose price MiniSkydive does not know, nothing is counted. The settings then say so below the limit.
+- Requests that are already on their way are finished, so the sum can end a little above the limit.
+- Speech recognition by an online service is not counted. What you say directly to a realtime model is counted, but not stopped.
+
+The sums are in `%LOCALAPPDATA%\MiniSkydive\spending.db`, one number for each day.
+
 ## The app from the command line
 
 While MiniSkydive runs, `skydive-agent app` controls it from a terminal or a script, in the folder MiniSkydive is installed in:

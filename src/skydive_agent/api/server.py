@@ -35,6 +35,7 @@ from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
 from ..config import AIProfile, AppConfig, LLMConfig, ModeProfile, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm import spending
 from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
@@ -339,6 +340,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         if isinstance(body.get("agent_window"), dict):
             agent_screen.texts = {str(k): str(v) for k, v in body["agent_window"].items()}
+        if isinstance(body.get("limit_texts"), dict):
+            spending.texts.update({k: v for k, v in body["limit_texts"].items() if k in spending.texts and isinstance(v, str)})
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):

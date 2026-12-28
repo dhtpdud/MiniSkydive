@@ -30,6 +30,7 @@ import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..context.saved_notes import HEADER
+from . import spending
 from .claude_code import SCHEME, ClaudeCodeTransport, is_claude_code
 
 
@@ -214,6 +215,7 @@ class UnifiedDualModeLLM:
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
         self.on_thought: Callable[[str], Awaitable[None]] | None = None
+        self.budget: spending.Budget | None = None  # today's limit, set by the runtime. None = nothing holds it back
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
@@ -230,6 +232,7 @@ class UnifiedDualModeLLM:
             child._dedup_enabled = self._dedup_enabled
             child._fallback_active = self._fallback_active
         child._refused = self._refused
+        child.budget = self.budget
         return child
 
     def clients(self) -> list["UnifiedDualModeLLM"]:
@@ -242,6 +245,7 @@ class UnifiedDualModeLLM:
         if self._fast is None or self._fast.cfg is not self.cfg.fast:
             self._fast = UnifiedDualModeLLM(self.cfg.fast, http_client=self._client, session_id=self.session_id)
             self._fast._refused = self._refused
+        self._fast.budget = self.budget
         return [self, self._fast]
 
     def _can_fallback(self) -> bool:
@@ -485,12 +489,14 @@ class UnifiedDualModeLLM:
         read_s = self._patience(self.cfg.reflect_reasoning_effort, not self._supports_template_kwargs())
         while True:
             sent = self._adapt(dict(payload))
-            resp = await self._client.post(
-                self._endpoint(),
-                headers=self._headers(sent),
-                json=self._body(sent),
-                timeout=httpx.Timeout(read_s, connect=10.0),
-            )
+            async with spending.Bill(self.cfg, self.budget) as bill:
+                resp = await self._client.post(
+                    self._endpoint(),
+                    headers=self._headers(sent),
+                    json=self._body(sent),
+                    timeout=httpx.Timeout(read_s, connect=10.0),
+                )
+                bill.answer(resp)
             if resp.status_code not in (400, 422) or not self._learn_refusal(sent, resp.text):
                 return resp
 
@@ -538,7 +544,7 @@ class UnifiedDualModeLLM:
             held = thought = ""
             claude_usage: dict[str, Any] = {}
             try:
-                async with self._client.stream(
+                async with spending.Bill(self.cfg, self.budget) as bill, self._client.stream(
                     "POST", self._endpoint(), headers=self._headers(payload), json=self._body(payload),
                     timeout=httpx.Timeout(read_s, connect=10.0),
                 ) as resp:
@@ -560,6 +566,7 @@ class UnifiedDualModeLLM:
                             continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body[:300]}")
                     self._uploaded_img_keys.update(newly_sent)
+                    bill.answered = True
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -577,6 +584,7 @@ class UnifiedDualModeLLM:
                             # The first event counts the prompt, the last one the output.
                             counts = (ev.get("message") or ev).get("usage") or {}
                             claude_usage |= {k: v for k, v in counts.items() if v is not None}
+                            bill.usage = claude_usage
                             self.last_usage = _claude_usage(claude_usage)
                             _raise_if_refused(ev.get("delta") or {})
                             continue
@@ -587,7 +595,7 @@ class UnifiedDualModeLLM:
                             content = "\n"  # or a command after the search would be glued to what came before it
                         else:
                             if isinstance(ev.get("usage"), dict):
-                                self.last_usage = ev["usage"]
+                                self.last_usage = bill.usage = ev["usage"]
                             choices = ev.get("choices") or []
                             if not choices:
                                 continue
