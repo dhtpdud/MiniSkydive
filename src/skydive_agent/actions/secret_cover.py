@@ -40,6 +40,8 @@ class _Seen:
     told: dict[str, tuple[int, int, int, int]]  # the places that Windows told, which may have been late
     proven: set[str]  # fields whose place comes from the pixels instead
     since: float  # when a place changed last
+    looks_so: float  # since when the window has looked like this
+    sure: bool  # whether Windows was asked long enough after that, so that nothing it tells late is missing
 
 
 _seen: dict[tuple[int, int, int, int], dict[int, _Seen]] = {}  # by display and window
@@ -85,7 +87,7 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         for w in sorted(windows, key=lambda w: w.handle in _slow):
             old = known.get(w.handle)
             # What is out of sight may have come in without Windows telling it yet
-            if old and taken - old.since > _SURE_S and all(c.shown for c in old.fields) and old.bounds == w.bounds and _same(old.small, small, area(w.bounds)):
+            if old and old.sure and all(c.shown for c in old.fields) and old.bounds == w.bounds and _same(old.small, small, area(w.bounds)):
                 found[w.handle] = old.fields
             elif (fields := _read(w, taken + _READ_S - time.monotonic())) is not None:
                 there = {c.id for c in fields}
@@ -199,7 +201,9 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         boxes[w.handle] = parts + columns
         if not columns and w.handle not in silent:  # or a window would count as one without secrets until its picture changes
             since = taken if changed else old.since if old else 0.0
-            known = {**known, w.handle: _Seen(w.bounds, small, full, fields, _bounds(late.get(w.handle) or found[w.handle]), proven, since)}
+            looks_so = old.looks_so if old and old.bounds == w.bounds and _same(old.small, small, area(w.bounds)) else taken
+            known = {**known, w.handle: _Seen(w.bounds, small, full, fields, _bounds(late.get(w.handle) or found[w.handle]), proven, since,
+                                              looks_so, taken - looks_so > _SURE_S)}
     # Those of windows that are hidden just now are kept, or a place would count as new when they come up
     _seen[display] = {h: s for h, s in known.items() if h in boxes or s.told and ctypes.windll.user32.IsWindow(wintypes.HWND(h))}  # type: ignore[attr-defined]
     return _paint(small, [(area(w.bounds) if w not in restless and _solid(w.handle) else None, boxes[w.handle]) for w in windows])

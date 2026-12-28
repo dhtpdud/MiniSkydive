@@ -85,8 +85,9 @@ def test_a_secret_is_black_and_the_rest_is_as_it_was(screen):
     im = screen.look()
     assert not _count(im, PINK) and im.getpixel((150, 110)) == BLACK
     assert im.crop((0, 130, 400, 300)).tobytes() == _page(100).crop((0, 130, 400, 300)).tobytes()
-    screen.now += 5  # until then the place counts as new
-    screen.look()
+    for _ in range(2):  # what Windows tells is sure once the page has been the same for a while
+        screen.now += 5
+        screen.look()
     asked = screen.asked
     assert screen.look().tobytes() == im.tobytes() and screen.asked == asked  # nothing has changed, so nobody is asked
 
@@ -127,6 +128,29 @@ def test_without_text_to_go_by_time_tells(screen):
     screen.told = lambda t: [_field(190 if t > began + 0.5 else 100), PAGE]
     im = screen.look()
     assert not _count(im, PINK) and _count(im, BLACK) < 9000 and screen.now - began > 0.5
+
+
+def test_what_windows_tells_late_is_still_heard(screen):
+    began = screen.now
+    screen.told = lambda t: [_field(), PAGE] if t > began + 0.5 else [PAGE]
+    assert _count(screen.look(), PINK)  # nobody knows yet
+    screen.now += 10
+    assert not _count(screen.look(), PINK)  # though the picture is the same
+
+
+def test_a_place_that_was_told_too_late_is_put_right(screen):
+    def blank(y):
+        im = Image.new("RGB", SCREEN[2:], "white")
+        ImageDraw.Draw(im).rectangle((50, y, 249, y + 19), fill=PINK)
+        return im
+
+    screen.shown = lambda t: blank(100)
+    screen.look()
+    began = screen.now
+    screen.shown, screen.told = lambda t: blank(190), lambda t: [_field(190 if t > began + 1 else 100), PAGE]
+    screen.look()
+    screen.now += 10
+    assert not _count(screen.look(), PINK)
 
 
 def test_a_page_is_scrolled_behind_another_window(screen):
