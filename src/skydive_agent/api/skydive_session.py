@@ -510,11 +510,6 @@ class _SkydiveWireExecutor:
             nonlocal risk, words
             if not (words or declined or risky.matters(cmd)):
                 return None
-            if agreed:
-                try:
-                    risky.come_back(self._desk(), risk.window, points)  # type: ignore[union-attr]
-                except RuntimeError:
-                    return risky.CHANGED
             now = risky.look(cmd, points, session.typed, goal=runtime._current_goal or "", must=bool(words or declined))
             if agreed:
                 return None if risk.still(now) else risky.CHANGED  # type: ignore[union-attr]
@@ -530,6 +525,11 @@ class _SkydiveWireExecutor:
             return "not yet"
 
         async def do(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+            if agreed:  # before `_refusal` looks, or the card itself would be in the way
+                try:
+                    await asyncio.to_thread(risky.come_back, self._desk(), risk.window, points)  # type: ignore[union-attr]
+                except RuntimeError:
+                    return ActionResult(command=cmd, ok=False, error=risky.CHANGED)
             done = await self._execute(cmd, frame, check)
             if done.ok:
                 await asyncio.to_thread(risky.note, cmd, risk, session.typed)

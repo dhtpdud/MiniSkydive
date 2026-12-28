@@ -508,7 +508,7 @@ def test_the_ai_never_operates_miniskydive_itself(own, pc, asks):
     async def run():
         own.runtime.cfg.agent.confirm_actions = asks
         mouse = ("click 5 5", "double_click 5 5", "right_click 5 5", "mouse_down 5 5", "drag 5 5 50 50", "scroll 5 5 0 100")
-        keys = ("press space", "press enter", 'type "x"', "hotkey alt+f4")
+        keys = ("press space", "press enter", 'type "x"', "hotkey alt+f4", "rhythm 100 900 d=400 f=500")
         for pc.front, lines in ((SETTINGS, mouse + keys), (BAR, mouse)):
             assert [(await do(own, line)).error for line in lines] == [risky.OWN] * len(lines)
         assert own.carried == []
@@ -524,6 +524,19 @@ def test_the_ai_never_operates_miniskydive_itself(own, pc, asks):
         assert not own.on_windows
         own.runtime.cfg.agent.device_target, own.mode, pc.front = "windows", "dry-run", SETTINGS
         assert (await do(own)).ok
+
+    asyncio.run(run())
+
+
+def test_the_card_over_the_button_is_gone_before_the_click(own, pc, monkeypatch):
+    """A said yes gets there before the app has closed it."""
+    async def run():
+        pc.at = control("button", "보내기")
+        task, question = await asked(own)
+        monkeypatch.setattr(risky, "window_at", lambda x, y: BAR)
+        monkeypatch.setattr(risky, "come_back", lambda *_: monkeypatch.setattr(risky, "window_at", lambda x, y: pc.front))
+        await client(own, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+        assert (await task).ok and own.carried == ["click 5 5"]
 
     asyncio.run(run())
 
