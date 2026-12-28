@@ -71,6 +71,8 @@ class UsersDesk(Desk):
             ("GetWindowTextW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int),
             ("SetWindowPos", w.BOOL, w.HWND, w.HWND, *[ctypes.c_int] * 4, w.UINT),
             ("IsZoomed", w.BOOL, w.HWND),
+            ("ShowWindowAsync", w.BOOL, w.HWND, ctypes.c_int),
+            ("GetCursorPos", w.BOOL, ctypes.POINTER(w.POINT)),
             ("PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM),
             ("GetLastInputInfo", w.BOOL, ctypes.POINTER(w.DWORD * 2)),
         ):
@@ -118,6 +120,24 @@ class UsersDesk(Desk):
     def user_clicks(self) -> bool:
         """Whether a mouse button, Alt or the Windows key is down, or has been since the last call: they may go to another window."""
         return any([self._u.GetAsyncKeyState(key) & 0x8001 for key in (0x01, 0x02, 0x12, 0x5B, 0x5C)])
+
+    def pointer(self) -> tuple[int, int]:
+        at = w.POINT()
+        self._u.GetCursorPos(ctypes.byref(at))
+        return at.x, at.y
+
+    def show(self, handle: int, how: str) -> bool:
+        """"minimize" or "maximize" it. False = it does not, because it cannot or runs as administrator."""
+        if how == "maximize" and not self._u.GetWindowLongW(handle, -16) & 0x00010000:  # WS_MAXIMIZEBOX
+            return False
+        command, is_so = (6, self._u.IsIconic) if how == "minimize" else (3, self._u.IsZoomed)
+        self._u.ShowWindowAsync(handle, command)  # an app that hangs must not hold up MiniSkydive
+        until = time.monotonic() + 1.0
+        while not is_so(handle):
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.01)
+        return True
 
     def areas(self) -> list[Rect]:
         """The displays without their taskbars, the primary one first."""
@@ -412,6 +432,10 @@ class UsersRoom(Room):
             return True
         front = self.desk.foreground()
         return {0x11, 0x4E} <= keys and any(x.handle == front and self._is_browser(x) for x in self.desk.windows())  # Ctrl+N
+
+    def owner(self, handle: int) -> str | None:
+        """Who has this window, None = nobody."""
+        return self._owner.get(handle)
 
     def seen_from(self, agent: str) -> float:
         """Only screenshots after this time show its window where it is now."""

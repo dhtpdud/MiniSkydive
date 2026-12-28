@@ -824,7 +824,7 @@ def test_post_action_capture_waits_for_fresh_frame_instead_of_reusing_stale_cach
     )
 
     t0 = time.monotonic()
-    res = asyncio.run(rt.submit_text("暂停视频", wait=True))
+    res = asyncio.run(rt.submit_text("暂停左边的视频", wait=True))
     elapsed = time.monotonic() - t0
 
     assert res["status"] == "completed"
@@ -864,7 +864,7 @@ def test_post_action_capture_timeout_fallback_warns_model_not_to_retry_toggle(tm
     )
 
     t0 = time.monotonic()
-    res = asyncio.run(rt.submit_text("暂停视频", wait=True))
+    res = asyncio.run(rt.submit_text("暂停左边的视频", wait=True))
     elapsed = time.monotonic() - t0
 
     assert res["status"] == "completed"
@@ -908,7 +908,7 @@ def test_app_session_requests_on_demand_fresh_frame_after_action(tmp_path):
 
             # Initial cached ScreenCaptureKit frame (playing video).
             ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + old_jpg)
-            ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.2, "data": {"text": "暂停视频"}})
+            ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.2, "data": {"text": "暂停左边的视频"}})
 
             fresh_request_seen = False
             for _ in range(80):

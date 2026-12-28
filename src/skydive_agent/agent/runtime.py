@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 
+from ..actions import quick_actions
 from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
@@ -74,6 +75,7 @@ _REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as lo
 _MOVING_VERBS = frozenset({"click", "double_click", "right_click", "scroll"})  # What else is on the screen may be elsewhere after it
 _REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
+_USERS_WORDS = frozenset({"text", "ws_text", "voice", "task_reactivate"})  # and not what the task manager or a planner writes
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -263,6 +265,7 @@ class SkyDiveRuntime:
         self.goal_at = math.inf  # when the user began to ask for what is done now, inf = it did not come through `submit_text`
         self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
         self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
+        self._model_moved = ""  # the model has clicked, scrolled or pressed something: in an "early" step or for a "request"
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
         self._live_stream_frames: list[ScreenFrame] = []
@@ -944,7 +947,8 @@ class SkyDiveRuntime:
             elif cmd.verb == "quick_open":
                 if self._resolved_target() != "windows":
                     raise ValueError("only for the apps of a Windows PC")
-                target = await asyncio.to_thread(quick_open_target, cmd.args, self._latest_frame, self.cfg.agent.coord_space)
+                target = quick_actions.taught_action(str(cmd.args.get("text", ""))) or await asyncio.to_thread(
+                    quick_open_target, cmd.args, self._latest_frame, self.cfg.agent.coord_space)
                 saved_notes.save_quick_opens(cmd.args["names"], target)
                 shown = f"⚡ {', '.join(cmd.args['names'])} → {saved_notes.shown_target(target)}"
                 cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # the model may have pointed at the wrong window
@@ -1062,6 +1066,17 @@ class SkyDiveRuntime:
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
+
+    def quick_action(self, text: str) -> quick_actions.Wish | None:
+        """What `text` asks for, if that is one key or one scroll, which needs no model."""
+        return quick_actions.match_quick_action(text, target=self._resolved_target(), taught=self._keeps_routes)
+
+    async def _quick(self, goal: str, *, source: str, continued: bool, moved: str) -> quick_actions.Quick | None:
+        if moved == "early" or moved and continued:  # the model may have done it already, for the first part of the sentence
+            return None
+        if source not in _USERS_WORDS or (wish := self.quick_action(goal)) is None:
+            return None
+        return await asyncio.to_thread(quick_actions.aim, wish, self.cfg.agent.coord_space)
 
     def _what_opens(self, cmd: ActionCommand) -> str:
         what = str(cmd.args.get("text", ""))
@@ -1378,6 +1393,11 @@ class SkyDiveRuntime:
             instant = None if proactive_watch or early_partial else (
                 match_instant_clear(goal)
                 or (match_quick_open(goal, target=self._resolved_target(), whole=True) if self._keeps_routes else None))
+            quick = None
+            if not proactive_watch and not early_partial:
+                moved, self._model_moved = self._model_moved, ""
+                quick = None if instant else await self._quick(goal, source=source, continued=continued, moved=moved)
+                instant = quick.cmd if quick else instant
             if not instant and not self._server_len_checked:
                 self._server_len_checked = True
                 if hasattr(self.llm, "detect_max_model_len"):
@@ -1750,7 +1770,7 @@ class SkyDiveRuntime:
 
                 async def executor_worker() -> None:
                     nonlocal ordered, refused, left_out
-                    seen = await self._glance()  # what the reply is made for, taken while the model is at work
+                    seen = None if step == 1 and instant else await self._glance()  # what the reply is made for, taken while the model is at work
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1783,6 +1803,8 @@ class SkyDiveRuntime:
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
                         self._early_on_screen = self._early_on_screen or early_partial
+                        if cmd.verb in _MOVING_VERBS | _KEY_VERBS and cmd is not instant:
+                            self._model_moved = "early" if early_partial else "request"
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])
@@ -1841,6 +1863,8 @@ class SkyDiveRuntime:
                             res = ActionResult(command=cmd, ok=True)  # its window is on the way: not a second one
                         elif early_partial and cmd.verb in ("open_app", "open_url"):
                             res = await self._open_early(cmd)
+                        elif quick is not None and cmd is instant:
+                            res = await quick_actions.act(quick, self.executor.execute, dry_run=self.cfg.agent.dry_run)
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
@@ -1998,7 +2022,7 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                # It was named by the user, and has opened: nothing is left to do or to check. If it has not, the model goes on
+                # It was named by the user, and has opened or was one key: nothing is left to do or to check. If it has not, the model goes on
                 opened = step == 1 and instant is not None and instant.verb != "clear" and all(r.ok for r in step_results)
                 gui_verbs = set() if opened else {r.command.verb for r in step_results} - _NON_GUI_VERBS
                 had_gui_action = bool(gui_verbs)

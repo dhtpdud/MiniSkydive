@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, NamedTuple
 
 from PIL import Image
 
-from ..context.saved_notes import quick_open
+from ..context.saved_notes import is_action, quick_open
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .parser import hold_ms
 
@@ -162,6 +162,9 @@ WINDOWS_VK: dict[str, int] = {
 EXTENDED_VKS = {
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D,
 }
+
+# Volume and media keys, each with the command that says the same to a window (WM_APPCOMMAND)
+SOUND_COMMANDS = {0xAD: 8, 0xAE: 9, 0xAF: 10, 0xB0: 11, 0xB1: 12, 0xB2: 13, 0xB3: 14}
 
 WINDOWS_APP_ALIASES: dict[str, str] = {
     "chrome": "chrome",
@@ -1415,6 +1418,14 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
+    def _send_sound_commands(self, vks: list[int]) -> None:
+        """Windows drops our keys while a program that runs as administrator is in front. The taskbar takes these all the same."""
+        user32 = _get_uipi_dlls()[2]
+        taskbar = ctypes.c_void_p(user32.FindWindowW("Shell_TrayWnd", None))
+        for vk in vks:
+            if not taskbar or not user32.PostMessageW(taskbar, 0x0319, None, ctypes.c_void_p(SOUND_COMMANDS[vk] << 16)):
+                raise RuntimeError("the taskbar does not take the volume and media keys")
+
     def _hold(self, vk: int, ms: int, let_go: threading.Event) -> None:
         """Wait while the keys are down. `vk`, the last of them, repeats: some games move only on every repeat."""
         end = time.perf_counter() + ms / 1000.0
@@ -1621,8 +1632,12 @@ class WindowsExecutor:
             return
 
         if verb in ("press", "hotkey"):
-            _guard_uipi(None, None)
             raw_keys = [str(k).strip() for k in cmd.args.get("keys", []) if str(k).strip()]
+            sounds = [vk for k in raw_keys if (vk := resolve_windows_vk(k)) in SOUND_COMMANDS]
+            if sounds and len(sounds) == len(raw_keys) and not check_windows_uipi_target()[0]:
+                self._send_sound_commands(sounds)
+                return
+            _guard_uipi(None, None)
             if not raw_keys:
                 return
             in_combo = len(raw_keys) >= 2
@@ -1668,7 +1683,7 @@ class WindowsExecutor:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
-        if kept := quick_open(cleaned):  # the user calls something by this name
+        if (kept := quick_open(cleaned)) and not is_action(kept):  # the user calls something by this name
             if "://" in kept:
                 return await self._open_url(kept)
             os.startfile(kept)  # type: ignore[attr-defined]
