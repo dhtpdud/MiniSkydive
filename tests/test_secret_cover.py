@@ -215,6 +215,11 @@ def test_how_far_a_page_was_scrolled():
     field = "red", (0, 100, 120, 120)
     assert scrolled(lines(texts[:3], 0, field), lines(texts[:3]), 100, 120, []) is None  # it has gone, and nothing else tells where
     assert scrolled(lines(texts[:5], 0, field), lines(texts[:5] + [""] * 3 + texts[8:]), 100, 120, []) is None  # only a header has stayed
+    frame = "black", (0, 299, 120, 300)
+    one, two = lines(texts[:5], 0, field), lines(texts[:5], 0, ("red", (0, 180, 120, 200)))
+    one.paste(*frame)
+    two.paste(*frame)
+    assert scrolled(one, two, 100, 120, []) is None  # and the edge of the window
 
 
 def test_a_field_scrolled_in_is_hidden(screen):

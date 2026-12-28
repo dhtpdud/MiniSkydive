@@ -337,7 +337,7 @@ def _scrolled(old: Image.Image, new: Image.Image, top: int, bottom: int, in_fron
     if (misses[good] < misses[best] + 8).sum() > 1:  # as in a list of equal lines
         return None
     way, around = int(down[best]), 2 * (bottom - top)
-    if not way and (now & ~field & (one != two)).sum() > hits[best] / 2:  # So much is new that perhaps only a header has stayed
+    if not way and np.ptp(np.percentile(rows[was & (one == two)], (10, 90))) < height / 2:  # Perhaps only a header has stayed
         return None
     near = rows[was & (rows >= max(top - around, -way)) & (rows < min(bottom + around, height - way))]
     near = near[clear[near + way]]
