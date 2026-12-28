@@ -444,7 +444,7 @@ def test_what_is_drawn_is_cleared_and_what_was_sent_or_run_is_named(tmp_path, de
         await ask("되돌려")
         asked = str(llm.prompts[-1])
         assert "run_bash move a b" in asked and "press enter (this did send something)" in asked
-        assert "Only if the page itself offers to cancel what was paid, tell them so, and do it once they say so." in asked
+        assert "If the page itself offers to cancel what was paid, tell them, and do it only if they say so." in asked
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -562,13 +562,16 @@ def test_with_several_tasks_the_manager_decides_and_is_told_what_was_done(tmp_pa
         asked, cards = len(world.managers), world.cards()
         await world.say("되돌려")
         await world.until(lambda: "taken back" in str([d for k, d in world.sent if k == "ink.draw"]))
-        told = world.managers[asked][2]
+        told, taking_back = world.managers[asked][2], [r for r in world.undo._undoing.values() if r is not None]
         assert "What was done last was for this request (task " in told and "- click " in told and world.cards() == cards | {"정리": "active"}
         assert world.desk.rect(OMOK) and world.desk.rect(SNAKE)  # nothing is closed under a task that is at work
         await world.until(lambda: not world.crew.deciding)
         asked = len(world.managers)
         await world.say("되돌려")
-        await world.until(lambda: "무엇을요?" in world.said())
+        taking_back += world.undo._given
+        assert len(taking_back) == 2 and taking_back[0] is not taking_back[1]
+        await world.until(lambda: "무엇을요?" in world.said() and not world.crew.deciding)
+        assert not world.undo._given and taking_back[1] not in world.undo._requests and taking_back[0] in world.undo._requests
         told = world.managers[asked][2].split("Tasks, the newest last")[0]
         assert "What was done last was for this request" in told and "정리" not in told and "taken back\"" not in told  # not about the undo itself
         await world.close()
@@ -660,9 +663,10 @@ def test_its_own_measure_of_the_volume_is_the_same_both_ways():
 @only_windows
 def test_what_was_done_beside_a_task_is_taken_back_and_the_task_goes_on(tmp_path, desk):
     async def run():
-        session, llm, ask = _app(tmp_path, '<gate>\ntype "wrong"\n<gate>')
+        session, llm, ask = _app(tmp_path, '<gate>\nclick 5 5\n<gate>\ntype "wrong"\n<gate>', 'done "ok"')
         await ask("편지 좀 써 줘", wait=False)
         await _until(lambda: llm.prompts)
+        session.undo._drop(undo._Request("0", "an older one", at=0.0))  # the AI has just taken that back
         await ask("소리 좀 줄여 줘", wait=False)
         _later(session, 31)  # and nobody has done anything since
         await ask("되돌려", wait=False)
@@ -670,6 +674,8 @@ def test_what_was_done_beside_a_task_is_taken_back_and_the_task_goes_on(tmp_path
         await ask("다음 곡", wait=False)
         await ask("undo that", wait=False)
         assert desk.done[-1] == "press media_prev" and _said(session)[-1] == "I pressed the previous track key."
+        llm.gate.set()
+        await _until(lambda: desk.done[-1] == "click 5 5")
         await ask("아니 다시 되돌려 줘", wait=False)  # what they want is for the AI to judge, and that would end the task
         assert "작업이 끝나야" in _said(session)[-1] and session._active_task_id and not session.runtime.is_idle and len(llm.prompts) == 1
         await ask("소리 좀 줄여 줘", wait=False)
@@ -677,8 +683,8 @@ def test_what_was_done_beside_a_task_is_taken_back_and_the_task_goes_on(tmp_path
         llm.gate.set()
         await _until(lambda: "wrong" in desk.text.values())
         await asyncio.sleep(0.05)
-        await ask("되돌려", wait=False)  # what is newest now is what the task has typed
-        assert "wrong" not in desk.text.values() and desk.done[-1] == "press ctrl+z" and session.runtime.is_idle
+        await ask("되돌려")  # what is newest now is what the task has typed
+        assert LOUDER != desk.done[-2] and session._tasks["1"]["state"] == "stopped" and '- type "wrong"' in _told(llm) and "- click 5 5" in _told(llm)
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -698,6 +704,27 @@ def test_only_what_is_plainly_meant_is_taken_back_by_key(tmp_path, desk, ago, as
         _later(session, 5)
         await ask("되돌려")
         assert _said(session)[-1] == "더 되돌릴 것이 없어요." and not llm.replies
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_what_has_left_nothing_is_not_in_the_way(tmp_path, desk):
+    async def run():
+        session, llm, ask = _app(tmp_path, 'type "first"\ndone "ok"', 'done "ok"', 'done "ok"', "<gate>")
+        await ask("처음이라고 써 줘")
+        await ask("소리 좀 줄여 줘")
+        await ask("오늘 날씨 어때?")
+        await ask("되돌려")
+        assert "소리 좀 줄여 줘" in _told(llm)
+        await ask("뉴스 정리해 줘", wait=False)
+        await _until(lambda: len(llm.prompts) == 4)
+        await ask("되돌려")
+        assert _said(session)[-1] == "멈췄어요. 아직 해 놓은 일은 없었어요." and desk.text[desk.users] == "first"
+        await ask("멈춰", wait=False)
+        await ask("되돌려")
+        assert _said(session)[-1] == "입력한 글을 지웠어요." and desk.text[desk.users] == "" and len(llm.prompts) == 4
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -808,7 +835,7 @@ def test_a_shell_command_is_known_while_it_is_at_work_and_ends_with_its_programs
         session, llm, ask = _app(tmp_path, 'escalate "move them"', 'done "ok"')
         script, files = tmp_path / "moves.py", tmp_path / "files"
         files.mkdir()
-        script.write_text(f"import time\nfor n in range(40):\n    open(r'{files}\\%d' % n, 'w').close(); time.sleep(0.1)\n", encoding="utf-8")
+        script.write_text(f"import time\nfor n in range(100):\n    open(r'{files}\\%d' % n, 'w').close(); time.sleep(0.1)\n", encoding="utf-8")
         real = llm.reflect_low_thinking
 
         async def plan(messages, **_):
@@ -821,10 +848,10 @@ def test_a_shell_command_is_known_while_it_is_at_work_and_ends_with_its_programs
         await _until(lambda: any(files.iterdir()))
         await ask("되돌려")
         assert "moves.py" in _told(llm) and "(it was cut off, and may have been done all the same)" in _told(llm)
-        await asyncio.sleep(1.5)  # so long Windows takes to end them
-        moved = len([*files.iterdir()])
-        await asyncio.sleep(0.5)
-        assert moved == len([*files.iterdir()]) < 40
+        moved = -1
+        while moved != (moved := len([*files.iterdir()])):  # Windows takes a second to end them
+            await asyncio.sleep(0.7)
+        assert moved < 100
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -881,7 +908,7 @@ def test_the_list_is_one_line_a_step_and_holds_no_password(tmp_path, desk):
 def test_what_is_deleted_from_what_it_keeps_can_be_put_back(tmp_path, desk):
     async def run():
         names = "빠른 실행 지워 줘"
-        twice = [x for n in "12" for x in ('quick_open "쭉쭉" press pageup\ndone "ok"', f'forget "쭉쭉"\nunschedule T{n}\ndone "ok"')]
+        twice = [x for n in "12" for x in ('quick_open "쭉쭉" press pageup\ndone "ok"', f'unschedule T{n}\nforget "쭉쭉"\ndone "ok"')]
         session, llm, ask = _app(tmp_path, *twice, 'done "ok"', 'remember "금고 번호는 4711"\ndone "ok"', 'forget M1\ndone "ok"', 'done "ok"')
         session.runtime._keeps_routes = True
         for text in ("쭉쭉은 위로야", names) * 2:
@@ -928,6 +955,7 @@ def test_a_manager_that_fails_leaves_it_to_be_taken_back_and_other_work_of_its_r
         world.manage = fails
         await world.say("되돌려")
         await world.until(lambda: any(kind == "error" for kind, _ in world.sent) and not world.crew.deciding)
+        assert not world.undo._given
         clicked = asked[0].split("for this request")[1].split("Go backwards")[0]
         assert "- click " in clicked
 

@@ -91,7 +91,7 @@ _HOW = (
     "close only a window or tab that this list has opened and that holds nothing they have written, and overwrite or delete no "
     "file. If it is not plain what is meant, as after a long time, or something of theirs could be lost, ask with one `say` and `done`. "
     "What was sent, paid or done by a shell command, and files that were deleted or saved, cannot be taken back: do not try to, tell the "
-    "user plainly. Only if the page itself offers to cancel what was paid, tell them so, and do it once they say so. Notes, scheduled runs "
+    "user plainly. If the page itself offers to cancel what was paid, tell them, and do it only if they say so. Notes, scheduled runs "
     "and names for apps can: with `forget`, `unschedule`, `schedule` or `quick_open`; a deleted note only if its text is still in this "
     "conversation. In the end `say` in one short sentence, in the user's language, what you took back and what you could not."
 )
