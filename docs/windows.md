@@ -85,12 +85,13 @@ So this works: "plan a trip to Greece", then "meanwhile play Gomoku on the left 
 
 ## Asking you first
 
-Before MiniSkydive sends a message or a mail, pays or orders something, or deletes files, it shows a card with what it is about to do, and waits. Click **Yes** or **No**, or say or type "yes", "send it", "no" or "cancel", without the wake word. Anything else you say to it counts as "not now" and is taken as a new request. After a minute without an answer it is not done either. One yes is for one message or purchase, and only as long as that window still shows the same. Other tasks go on meanwhile. It is on unless you switch it off in the settings (`confirm_actions`).
+Before MiniSkydive sends a message or a mail, pays or orders something, or deletes files, it shows a card with what it is about to do, and waits. Click **Yes** or **No**, or say or type "yes", "send it", "no" or "cancel", without the wake word. Anything else you say to it counts as "not now" and is taken as a new request. After a minute without an answer it is not done either. One yes is for one message or purchase, and only as long as that window still shows the same chat or page. Other tasks go on meanwhile. It is on unless you switch it off in the settings (`confirm_actions`).
 
 - What a click or key does is told by the name of the button, by the program, and by the text that is in the field. Opening things, searching, "OK" in ordinary windows, and prompts to an AI chat that you named are not asked about.
 - Sub-agents cannot ask you. They leave such a step undone and report it.
-- **It is a safety net, not a guarantee.** What it does not notice: buttons without a name or with an unusual one, text sent with Enter in a program it does not know as a messenger, comments sent with a key, files dragged to the recycle bin, scripts that delete, and windows of programs that run as administrator.
-- If anyone else can be heard, enroll your voice in the settings. Otherwise a "yes" from anyone, or from a video, counts as yours. With an enrolled voice a very short "yes" may not be recognized as yours: say "yes, send it", or click.
+- MiniSkydive's own windows are only for you: the AI can neither click in them nor press keys in the settings window, also with this switched off.
+- **It is a safety net, not a guarantee.** What it does not notice: buttons without a name or with an unusual one, text sent with Enter in a program it does not know as a messenger, comments sent with a key, Enter in another field of a payment form than those for the card, files dragged to the recycle bin, scripts that delete, and windows of programs that run as administrator.
+- If anyone else can be heard, enroll your voice in the settings. Otherwise a "yes" from anyone, or from a video, counts as yours. With an enrolled voice a very short "yes" may not be recognized as yours: say "yes, please", or click.
 
 ## Sub-agents
 

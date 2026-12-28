@@ -6,6 +6,7 @@ budget at most, and those after it nothing.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import sys
 import threading
@@ -286,9 +287,19 @@ def _ask(question: Callable[[_Reader], _T], budget_s: float) -> _T | None:
     return None
 
 
+def settle(budget_s: float) -> None:
+    """Wait until an earlier call that hangs is done, where a None because of it would be taken for an answer."""
+    if sys.platform == "win32":
+        with contextlib.suppress(Exception):
+            _pool.submit(int).result(budget_s)
+
+
+apps: list[int] = []  # process ids of the connected apps, one entry for each connection
+
+
 def _own_programs() -> set[int]:
-    """Process ids of MiniSkydive's own windows. Its bar is not marked itself, but other windows of the app always are."""
-    return {_pid(window) for window in win._windows_to_skip() if _marked(window)}
+    """Process ids of MiniSkydive's own windows. Its bar is not marked itself, but other windows of the app mostly are."""
+    return {*apps, *(_pid(window) for window in win._windows_to_skip() if _marked(window))}
 
 
 def _marked(window: int) -> bool:

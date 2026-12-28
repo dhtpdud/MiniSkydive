@@ -68,8 +68,10 @@ def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):
     assert uia._ask(lambda _: go_on.wait(5), 0.05) is None
     began = time.monotonic()
     assert uia._ask(lambda _: "never asked", 2) is None and time.monotonic() - began < 1
-    go_on.set()
-    uia._hanging.result(5)
+    uia.settle(0.01)
+    assert uia._ask(lambda _: "never asked", 2) is None and time.monotonic() - began < 1
+    threading.Timer(0.05, go_on.set).start()
+    uia.settle(5)  # for who needs the answer
     assert uia._ask(lambda _: "answer", 2) == "answer"
 
 

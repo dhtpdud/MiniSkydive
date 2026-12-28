@@ -640,12 +640,26 @@ class _FakeWin32Env:
             def GetParent(self, hwnd: int) -> int:
                 return hwnd
 
-            def GetWindowLongW(self, hwnd: int, _idx: int) -> int:
-                return env.window_styles.get(hwnd, 0)
+            def GetWindowLongW(self, hwnd: Any, _idx: int) -> int:
+                return env.window_styles.get(getattr(hwnd, "value", hwnd), 0)
 
             def SetWindowLongW(self, hwnd: int, _idx: int, val: int) -> int:
                 env.window_styles[hwnd] = val
                 return val
+
+            def WindowFromPoint(self, _point: Any) -> int:
+                return 5  # of another program
+
+            GetForegroundWindow = lambda self: 5
+
+            def GetAncestor(self, hwnd: int, _flags: int) -> int:
+                return hwnd
+
+            def GetWindowThreadProcessId(self, _hwnd: int, _pid: Any) -> int:
+                return 1
+
+            def EnumWindows(self, _visit: Any, _param: int) -> int:
+                return 1
 
             def SetPropW(self, *_args: Any) -> int:
                 return 1

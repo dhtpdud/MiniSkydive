@@ -448,7 +448,7 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
             x, y = _parse_xy(rest[0], rest[1])
             args = {"x": x, "y": y}
-            if verb == "click" and len(rest) >= 3:
+            if verb == "click" and len(rest) >= 3 and rest[2].lower() in ("left", "right", "middle"):  # not a comment
                 args["button"] = rest[2].lower()
             return ActionCommand(verb=verb, args=args, raw=line)
         if verb == "drag" and len(rest) >= 4:

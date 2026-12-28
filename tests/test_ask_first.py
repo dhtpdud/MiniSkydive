@@ -2,22 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import sys
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 from test_agent_team import _owner, _Screen, _Web
 from test_task_crew import _World
 from test_wake_word import _say, _session
 
-from skydive_agent.actions import risky, uia
+from skydive_agent.actions import quick_actions, risky, uia
 from skydive_agent.actions.parser import LineActionParser, parse_action_line
+from skydive_agent.agent import controls, runtime
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.team import AgentTeam, _Helper
 from skydive_agent.agent_screen.shared import UsersRoom
-from skydive_agent.api import skydive_session
+from skydive_agent.api import skydive_session, task_crew
 from skydive_agent.api.skydive_session import _answer_in
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
@@ -27,13 +32,17 @@ from windows.ui_i18n import tr
 
 ASKS = {
     "send": ("Send", "Send now", "Send message", "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 \u202a(Ctrl-Enter)\u202c", "&Send",
-             "보내기(S)", "전송하기", "메일발송하기", "发送", "發送", "发送(S)", "Schedule send", "Send 3 files"),
+             "보내기(S)", "전송하기", "메일발송하기", "发送", "發送", "发送(S)", "Schedule send", "Send 3 files",
+             "보내기 버튼", "메시지 전송 버튼", "Send button", "Send end-to-end encrypted RCS message", "Send SMS message", "发送按钮"),
     "pay": ("Pay", "Pay now", "Pay $12.00", "Buy now", "Buy it now", "Place your order", "Order now", "Confirm and pay", "Confirm & pay",
             "Complete purchase", "결제하기", "12,000원 결제하기", "₩ 12,000 결제하기", "결제", "바로구매", "바로 구매", "구매하기", "주문하기",
-            "동의하고 결제하기", "확인 및 결제", "송금하기", "이체", "支付", "立即付款", "提交订单", "购买"),
+            "동의하고 결제하기", "확인 및 결제", "송금하기", "이체", "支付", "立即付款", "提交订单", "购买", "신용카드 결제", "12,000원 신용카드 결제",
+            "결제하기 버튼", "카드로 결제하기", "네이버페이 결제", "카카오페이로 결제", "휴대폰 결제", "계좌이체 결제", "결제 진행", "确认并支付", "支付按钮",
+            "Place your order and pay", "Agree and Pay Now", "Agree & Pay Now", "Confirm order and pay", "Place order now", "Place my order",
+            "Book and pay", "Submit & pay", "Continue and pay $5.00", "Pay now button"),
     "delete": ("Delete", "Delete…", "Delete file", "Yes, delete it", "Delete 3 items", "Permanently delete", "Delete Del", "Move to trash",
                "Empty Recycle Bin", "삭제", "삭제(D)", "삭제(D) Del", "영구 삭제", "선택삭제", "3개 삭제", "대화 삭제", "삭제하기", "휴지통 비우기",
-               "删除", "永久删除"),
+               "删除", "永久删除", "삭제 버튼", "Delete button"),
 }
 NOTHING = (
     "", "OK", "확인", "취소", "Cancel", "Search", "검색", "내보내기", "가져오기/내보내기", "모든 폴더 보내기/받기", "Send/Receive All Folders",
@@ -41,6 +50,11 @@ NOTHING = (
     "Send feedback", "Order history", "Order by", "Sort order", "Payment methods", "PayPal", "Google Pay", "Purchase history", "Sent", "Sender",
     "삭제 취소", "전송 취소", "주문 취소", "Undo delete", "맨 뒤로 보내기", "Send to back", "자동 삭제", "프롬프트 보내기 사용법", "Post", "게시",
     "Forward", "Reply", "저장", "Save", "발송 내역", "付款方式", "已发送", "발신자", "의견 보내기", "Recycle Bin", "휴지통",
+    "신용카드 결제 내역", "신용카드 결제 안내", "카드결제 취소", "휴대폰 결제 한도", "결제 수단", "결제 완료", "자동결제", "계좌이체", "신용카드", "카카오페이",
+    "주문 완료", "구매 후기", "의견 보내기 버튼", "내보내기 버튼", "전송 내역 버튼", "닫기 버튼", "버튼", "关闭按钮", "支付方式按钮", "订单详情",
+    "Place order help", "Review your order", "Agree", "Agree and continue", "Accept all", "Continue to payment", "Proceed to payment",
+    "Confirm your email", "Confirm payment method", "Complete your profile", "Order details", "Payment details", "Apple Pay", "Save order",
+    "Submit a review", "Payment button", "Close button", "Send feedback button", "button",
     "Send us a message and our team will be happy to delete your order as soon as possible",
 )
 
@@ -60,6 +74,10 @@ def test_the_names_of_buttons():
     "powershell Get-ChildItem x | Remove-Item", "for %f in (*.tmp) do del %f", 'python -c "import os; os.remove(\'a\')"', "rm -rf build",
     "git clean -fdx", "robocopy a b /MIR", "powershell -c [IO.File]::Delete('a')", 'python -c "import shutil; shutil.rmtree(\'a\')"',
     'cmd /c "del a.txt"', "powershell Clear-RecycleBin -Force", "cd x\ndel y", "bash -c 'find . -name x -delete'",
+    "@del a.txt", "find . -name x | xargs rm", "find . | xargs -0 -n 1 rm -f", "powershell Remove-Item a.txt", "pwsh -NoProfile Remove-Item a.txt",
+    "powershell -ExecutionPolicy Bypass Remove-Item a", "wsl rm -rf x", "wsl -d Ubuntu rm x", "start /b del a.txt", "/usr/bin/rm -rf x",
+    '"C:\\Program Files\\Git\\usr\\bin\\rm.exe" a.txt', 'powershell -c "$null = Remove-Item a.txt"', 'echo "$(rm -rf x)"', 'echo "rm -rf x" | bash',
+    'git commit -m "x" && del a.txt', "echo it's & del a.txt & echo it's", "node -e \"require('fs').unlinkSync('a')\"",
 ])
 def test_shell_commands_that_delete(command):
     assert risky.of_shell(command) == "delete"
@@ -68,13 +86,23 @@ def test_shell_commands_that_delete(command):
 @pytest.mark.parametrize("command", [
     "dir", "echo hello", "type del.txt", 'findstr "del" a.txt', "git status", "Get-ChildItem *.del", "powershell Get-Help format-table",
     "python make_model.py", "skydive-agent app settings", "git log --diff-filter=D", "copy a b", "robocopy a b /E", "ipconfig /release",
+    'git commit -m "fix; rm old files"', 'git log --grep "x; del y"', 'rg "os.remove\\(" src', 'grep -rn "shutil.rmtree" src', 'echo "a; del b"',
+    'findstr /s "x.delete(" *.js', "git log --oneline | findstr del", "powershell Get-Help Remove-Item",
 ])
 def test_shell_commands_that_do_not(command):
     assert risky.of_shell(command) == ""
 
 
-def test_a_shell_command_cannot_turn_the_question_off_unasked():
-    assert risky.of_shell("skydive-agent app settings set confirm_actions off") == "settings"
+def test_a_long_shell_command_is_decided_at_once():
+    began = time.perf_counter()
+    for command in ("wsl " + "-a " * 5000, "xargs -a " * 5000, "| xargs " + "-n 1 " * 5000, "echo " + "'" * 5000, "echo \"" * 5000):
+        risky.of_shell(command)
+    assert time.perf_counter() - began < 2
+
+
+def test_a_shell_command_cannot_turn_the_protection_off_unasked():
+    for key in ("confirm_actions", "hide_secrets"):
+        assert risky.of_shell(f"skydive-agent app settings set {key} off") == "settings"
 
 
 @pytest.mark.parametrize("program, title, app", [
@@ -106,6 +134,7 @@ def pc(monkeypatch):
     monkeypatch.setattr(uia, "front_window", lambda: pc.front)
     monkeypatch.setattr(uia, "at", lambda x, y, **_: pc.at)
     monkeypatch.setattr(uia, "focused", lambda: pc.focus)
+    monkeypatch.setattr(uia, "settle", lambda _budget: None)
     monkeypatch.setattr(uia, "read", lambda window, **_: pc.all if window == pc.front else [])
     monkeypatch.setattr(uia, "_pid", lambda window: window)
     monkeypatch.setattr(risky, "_tells_later", lambda window: window == SHOP)
@@ -138,6 +167,42 @@ def test_a_messenger_that_tells_nothing_is_asked_about_once_text_was_typed(pc):
     assert typed == {} and look("press enter", typed) is None
     risky.note(parse_action_line("hotkey ctrl+v"), None, typed)
     assert look("press enter", typed) == ("send", "(Ctrl+V)")
+
+
+def test_words_after_the_position_are_no_mouse_button(pc):
+    pc.at = control("button", "보내기")
+    for line in ('click 5 5 "보내기"', "click 5 5 # Send", "click 5 5 (Send)", "click 5 5 LEFT", '{"verb": "click", "x": 5, "y": 5, "button": "LEFT"}'):
+        assert look(line) == ("send", ""), line
+    assert parse_action_line("click 5 5 # Send").args == {"x": 5, "y": 5} and parse_action_line("click 5 5 Middle").args["button"] == "middle"
+    assert look("click 5 5 RIGHT") is look("click 5 5 middle") is None
+    pc.focus = control("button", "보내기")
+    assert look("press space 50") == ("send", "")
+
+
+def test_a_button_named_like_its_window(pc):
+    pc.windows[SHOP] = ("setup", "Delete")
+    pc.front, pc.at = SHOP, control("button", "Delete")
+    assert look("click 5 5") == ("delete", "")
+
+
+def test_what_was_looked_up_is_no_message(pc):
+    typed, pc.focus = {}, control("field", "채팅방 이름, 참여자 검색")
+    risky.note(parse_action_line('type "엄마"'), None, typed)
+    assert typed == {}
+    pc.focus = control("listitem", "엄마")
+    assert look("press enter", {CHAT: "늦어요"}) is None  # opens the chat
+    pc.focus = None
+    assert look("press enter", {CHAT: "늦어요"}) == ("send", "늦어요")
+
+
+def test_enter_in_a_payment_form(pc):
+    pc.front = SHOP
+    for name in ("CVC", "Card number", "카드번호 4자리", "유효기간(MM/YY)", "결제 비밀번호", "Expiry date", "Security code", "卡号"):
+        pc.focus = control("field", name, "4242 4242")
+        assert look("press enter") == look('type "123\\n"') == ("pay", ""), name  # the number is not shown
+    for name in ("Search", "Email", "Enter the security code we sent you", "Discard reason", "Phone number"):
+        pc.focus = control("field", name, "x")
+        assert look("press enter") is None, name
 
 
 def test_what_the_field_holds_counts_also_if_the_user_typed_it(pc):
@@ -187,14 +252,26 @@ def test_a_control_that_is_not_told_in_time(pc, monkeypatch):
         return control("button", "결제하기") if budget_s > 0.5 else None
 
     monkeypatch.setattr(uia, "at", at)
+    monkeypatch.setattr(uia, "settle", lambda _budget: budgets.append("settle"))
     pc.front = SHOP
-    assert look("click 5 5") == look("click 5 5") == ("pay", "") and budgets == [0.2, 1.0] * 2
+    assert look("click 5 5") == look("click 5 5") == ("pay", "") and budgets == [0.2, "settle", 1.0] * 2
     # Not told at all: by the program and by what was typed there
     monkeypatch.setattr(uia, "at", lambda *_, **__: None)
     pc.windows[SHOP] = ("chrome", "Inbox - me@gmail.com - Gmail - Google Chrome")
     assert look("click 5 5", {SHOP: "Hello"}) == ("send", "Hello") and look("click 5 5") is None
     pc.at, pc.front = None, NOTES
     assert look("click 5 5", {NOTES: "Hello"}) is None
+
+
+def test_an_earlier_question_to_windows_that_hangs(pc, monkeypatch):
+    """Everything after it is answered with None until it is done."""
+    pc.front, busy = SHOP, []
+    monkeypatch.setattr(uia, "at", lambda *_, **__: None if busy else control("button", "결제하기"))
+    monkeypatch.setattr(uia, "focused", lambda: None if busy else control("button", "결제하기"))
+    monkeypatch.setattr(uia, "settle", lambda _budget: busy.clear())
+    for line in ("click 5 5", "press enter"):
+        busy.append(1)
+        assert look(line) == ("pay", ""), line
 
 
 def test_a_browser_is_given_time_to_tell_its_buttons_once(pc, monkeypatch):
@@ -228,6 +305,7 @@ def test_mail_is_sent_by_its_own_keys_only(pc):
     pc.windows[SHOP] = ("chrome", "Inbox - me@gmail.com - Gmail - Google Chrome")
     pc.front, pc.focus = SHOP, control("field", "Message Body", "Hello")
     assert look("press enter") is None and look('type "Hi,\\nMom"') is None and look("hotkey ctrl+enter") == ("send", "Hello")
+    assert look('type "Hi\\t\\n"') == ("send", "HelloHi")  # Tab leads to the button
 
 
 def test_a_prompt_for_an_ai_that_the_user_named_is_not_asked_about(pc):
@@ -243,8 +321,11 @@ def test_a_prompt_for_an_ai_that_the_user_named_is_not_asked_about(pc):
 
 
 def test_a_terminal_is_no_way_around(pc):
-    pc.windows[NOTES] = ("windowsterminal", "PowerShell")
     pc.front = NOTES
+    for program in ("mintty", "putty", "wsl"):
+        pc.windows[NOTES] = (program, "~")
+        assert look('type "rm -rf x\\n"') == ("delete", "rm -rf x")
+    pc.windows[NOTES] = ("windowsterminal", "PowerShell")
     assert look('type "Remove-Item a.txt\\n"') == ("delete", "Remove-Item a.txt") and look("press enter", {NOTES: "del x"}) == ("delete", "del x")
     assert look('type "dir\\n"') is None
 
@@ -252,15 +333,22 @@ def test_a_terminal_is_no_way_around(pc):
 # The question
 
 SEND = 'click 5 5'
+_jpeg = io.BytesIO()
+Image.new("RGB", (100, 100), "white").save(_jpeg, "JPEG")
+PICTURE = ScreenFrame(_jpeg.getvalue(), 100, 100, bounds=(0, 0, 100, 100))
 
 
 def test_only_a_whole_yes_or_no_is_an_answer():
     for text in ("응", "네.", "예", "그래", "응응", "네, 보내 주세요.", "보내 줘", "해 줘", "확인", "Yes.", "ok", "Send!", "go ahead", "yes, send it", "好的", "发送"):
         assert _answer_in(text, "send") is True, text
-    for text in ("아니", "아니요.", "취소", "하지 마", "보내지 마", "아니, 하지 마", "No.", "cancel", "don't", "No, don't send it", "不要"):
+    for text in ("아니", "아니요.", "취소", "하지 마", "보내지 마", "아니, 하지 마", "No.", "cancel", "don't", "No, don't send it", "不要", "안 보내", "不是", "否"):
         assert _answer_in(text, "send") is False, text
-    for text in ("", "음", "응 근데 7시로 바꿔", "보내기 전에 보여 줘", "아니 내일 보내", "ok delete", "yesterday", "멈춰", "안 보내"):
+    for text in ("", "음", "응 근데 7시로 바꿔", "보내기 전에 보여 줘", "아니 내일 보내", "ok delete", "yesterday", "멈춰", "응?", "네？", "Yes?!", "확인해 줘", "계속해", "바꿔"):
         assert _answer_in(text, "send") is None, text
+    for about, texts in {"send": ("보내세요", "보내도 돼", "전송"), "pay": ("결제하세요", "결제해도 돼", "Yes, send it."), "delete": ("삭제", "삭제하세요", "지워도 돼"),
+                         "settings": ("바꿔 줘", "변경해", "Change it", "응"), "limit": ("계속해 줘", "더 써도 돼", "허용", "continue", "yes")}.items():
+        assert [text for text in texts if _answer_in(text, about) is not True] == []
+    assert _answer_in("계속해", "Is that fine?") is _answer_in("보내", "limit") is _answer_in("지워", "settings") is None
     assert _answer_in("보내 줘", "delete") is None and _answer_in("지워 줘", "delete") is _answer_in("지워 줘", "Is that fine?") is True
 
 
@@ -396,6 +484,66 @@ def test_what_is_no_answer(app, monkeypatch):
     asyncio.run(run())
 
 
+SETTINGS, BAR = 8, 9  # MiniSkydive's own windows
+hits_us = risky.hits_us
+
+
+@pytest.fixture
+def own(app, pc, monkeypatch):
+    """The app is connected and has told its process."""
+    monkeypatch.setattr(risky, "hits_us", hits_us)
+    monkeypatch.setattr(risky, "_titled", lambda window: window != BAR)
+    monkeypatch.setattr(uia, "_pid", lambda window: 77 if window in (SETTINGS, BAR) else window)
+    monkeypatch.setattr(uia, "apps", [77])
+    monkeypatch.setattr(risky.win, "_windows_to_skip", lambda: [])
+    monkeypatch.setattr(risky.win, "_get_uipi_dlls", lambda: (None, None, SimpleNamespace(GetForegroundWindow=lambda: pc.front), None, False))
+    pc.windows = {**pc.windows, SETTINGS: ("miniskydive", "MiniSkydive"), BAR: ("miniskydive", "MiniSkydive")}
+    pc.at, pc.focus, app.app_pid = control("text"), None, 77
+    return app
+
+
+@pytest.mark.parametrize("asks", [True, False])
+def test_the_ai_never_operates_miniskydive_itself(own, pc, asks):
+    """Its settings can switch off that the user is asked, and that their passwords are hidden."""
+    async def run():
+        own.runtime.cfg.agent.confirm_actions = asks
+        mouse = ("click 5 5", "double_click 5 5", "right_click 5 5", "mouse_down 5 5", "drag 5 5 50 50", "scroll 5 5 0 100")
+        keys = ("press space", "press enter", 'type "x"', "hotkey alt+f4")
+        for pc.front, lines in ((SETTINGS, mouse + keys), (BAR, mouse)):
+            assert [(await do(own, line)).error for line in lines] == [risky.OWN] * len(lines)
+        assert own.carried == []
+        pc.front = SETTINGS
+        rest = ["move 5 5", "mouse_up 5 5", "hotkey win+d", "press volumeup"]
+        assert [(await do(own, line)).error for line in rest] == [None] * 4 and (await do(own, "wait 50")).ok
+        pc.front = BAR  # it still has the keyboard after a typed request
+        assert (await do(own, "press win+r")).ok and (await do(own, 'type "x"')).ok
+        pc.front = NOTES
+        assert (await do(own)).ok
+        # Neither another device nor a dry run has these windows
+        own.runtime.cfg.agent.device_target = "android"
+        assert not own.on_windows
+        own.runtime.cfg.agent.device_target, own.mode, pc.front = "windows", "dry-run", SETTINGS
+        assert (await do(own)).ok
+
+    asyncio.run(run())
+
+
+def test_the_process_of_the_app_is_known_while_it_is_connected(app, monkeypatch):
+    monkeypatch.setattr(uia, "apps", [77])  # its connection before this one has not ended yet
+    known, messages = [], [{"mode": "drive", "pid": pid} for pid in ("5", True, 0, 77, 78)]
+
+    async def receive():
+        known.append(list(uia.apps))
+        return {"type": "websocket.receive", "text": json.dumps({"type": "session.create", "data": messages.pop(0)})} if messages else {"type": "websocket.disconnect"}
+
+    async def accept():
+        pass
+
+    app.base_runtime.cfg.agent.dry_run, app.ws.receive, app.ws.accept = True, receive, accept
+    asyncio.run(asyncio.wait_for(app.run(), 5))
+    assert known == [[77]] * 4 + [[77, 77]] * 2 and uia.apps == [77]
+
+
 def test_a_yes_does_not_count_for_another_screen(app, pc):
     async def run():
         async def yes(line, change, count):
@@ -413,9 +561,20 @@ def test_a_yes_does_not_count_for_another_screen(app, pc):
         for n, change in enumerate(changes, 1):
             assert await yes(SEND, change, n) == risky.CHANGED
         assert await yes("press enter", changes[0], 5) == await yes("press enter", changes[3], 6) == risky.CHANGED
-        assert app.carried == [] and await yes(SEND, lambda: None, 7) is None
+        # Another chat in the same window, by its title or only by the name of the field
+        assert await yes(SEND, lambda: setattr(pc, "windows", {CHAT: ("kakaotalk", "아빠")}), 7) == risky.CHANGED
+        pc.focus = control("field", "엄마에게 메시지", "늦어요")
+        assert await yes("press enter", lambda: setattr(pc, "focus", control("field", "아빠에게 메시지", "늦어요")), 8) == risky.CHANGED
+        assert app.carried == [] and await yes(SEND, lambda: None, 9) is None
+        assert await yes(SEND, lambda: setattr(pc, "windows", {CHAT: ("kakaotalk", "(3) 엄마")}), 10) is None  # only a new message
 
     asyncio.run(run())
+
+
+def test_titles_that_name_the_same_page():
+    same = [("#general - Slack", "! #general - 1 new item - Slack"), ("Discord | #a | S", "(3) Discord | #a | S"), ("Gmail - Edge", "Gmail 외 3페이지 - Edge")]
+    assert [pair for pair in same if risky._page(pair[0]) != risky._page(pair[1])] == []
+    assert risky._page("주문서 1 - Chrome") != risky._page("주문서 2 - Chrome")
 
 
 @pytest.mark.parametrize("stop", ["nack", "esc", "stop"])
@@ -495,11 +654,142 @@ def test_the_model_can_ask_about_anything_by_itself(app, pc):
         assert question["question"] == "민수를 차단할까요?" and question["detail"] == "엄마\n[차단]"
         await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
         assert (await task).error == risky.NO == (await do(app)).error  # nor without asking
+        pc.windows = {CHAT: ("kakaotalk", "(1) 엄마")}
+        assert (await do(app)).error == risky.NO
         pc.at = control("button", "닫기")
         assert (await do(app)).ok
         await do(app, 'confirm "x"')
         app.runtime.goal_at = time.monotonic()  # another request
         assert (await do(app)).ok
+
+    asyncio.run(run())
+
+
+def test_what_the_model_asks_about_is_also_typed_or_opened(app, pc, monkeypatch):
+    opened = []
+
+    async def open_page(cmd, _frame):
+        opened.append(cmd.args["text"])
+        return ActionResult(cmd)
+
+    monkeypatch.setattr(app._wire_executor, "_open", open_page)
+
+    async def run():
+        pc.front = NOTES
+        await do(app, 'confirm "이 명령을 실행할까요?"')
+        assert (await do(app, 'type "a\\nb"')).ok  # more is to come
+        task, question = await asked(app, 'type "go\\n"')
+        assert question["question"] == "이 명령을 실행할까요?"
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+        assert (await task).ok and (await do(app, 'type "go\\n"')).ok and len(app.carried) == 3
+
+        assert (await do(app, "open_url a.example")).ok
+        await do(app, 'confirm "구독을 해지할까요?"')
+        task, question = await asked(app, "open_url a.example/cancel", count=2)
+        assert (question["question"], question["detail"]) == ("구독을 해지할까요?", "a.example/cancel")
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
+        assert (await task).error == (await do(app, "open_url a.example/cancel")).error == risky.NO
+        assert (await do(app, "open_url b.example")).ok and len(opened) == 2 and len(app.ws.of("confirm.request")) == 2
+
+    asyncio.run(run())
+
+
+def test_the_question_does_not_wait_for_another_command(own, pc):
+    """The one it was for has failed before the user could be asked."""
+    async def run():
+        await do(own, 'confirm "민수를 차단할까요?"')
+        pc.front = SETTINGS
+        assert (await do(own)).error == risky.OWN + risky.ASK_AGAIN and (await do(own)).error == risky.OWN
+        pc.front = CHAT
+        assert (await do(own)).ok and own.ws.of("confirm.request") == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first", ['confirm "민수를 차단할까요?"\nclick #1', 'confirm "민수를 차단할까요?"\n~click #1'])
+def test_nor_for_one_after_a_control_that_is_not_there(app, pc, monkeypatch, first):
+    block = control("button", "차단", window=NOTES)
+    advert = replace(control("button", "닫기", window=NOTES), id="2")
+    shown = [block, advert]  # it covers the other one
+    fake = SimpleNamespace(Control=uia.Control, front_window=lambda: NOTES, visible_windows=lambda: [SimpleNamespace(handle=NOTES, bounds=(0, 0, 100, 100))],
+                           read=lambda *_, **__: list(shown), at=lambda *_, **__: shown[-1], now=lambda c, **_: c if c is shown[-1] else None)
+    for module in (controls, runtime, task_crew):
+        monkeypatch.setattr(module, "uia", fake)
+    monkeypatch.setattr(controls, "_LOOK_S", 0)
+    monkeypatch.setattr(uia, "at", lambda *_, **__: shown[-1])
+    pc.front, pc.focus = NOTES, None
+
+    async def run():
+        del app.runtime.submit_text
+        agent = app.runtime.cfg.agent
+        agent.dry_run, agent.device_target, agent.post_action_settle_ms, agent.coord_space = False, "windows", 0, "pixel"
+        app.runtime._frame_provider = lambda seq: replace(PICTURE, seq=seq)
+        model = app.runtime.llm = app.runtime.reflector.llm = Model([*first.split("~"), "click #2", 'confirm "민수를 차단할까요?"\nclick #1', 'done "ok"'])
+        await app._start_task("민수 차단해", source="text")
+        async with asyncio.timeout(8):
+            while not app.runtime.is_idle:
+                await asyncio.sleep(0.005)
+                if app.carried and len(shown) == 2:
+                    shown.pop()
+                if app.question is not None:
+                    await client(app, "confirm.reply", confirm_id=app.question.id, approved=True)
+        assert [q["detail"].splitlines()[-1] for q in app.ws.of("confirm.request")] == ["[차단]"] and len(app.carried) == 2
+        assert sum(risky.ASK_AGAIN[2:] in asked.replace('\\\\\"', '"') for asked in model.asked[:3]) >= 1
+        await app.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_the_question_of_one_realtime_task_does_not_wait_for_the_next(app, pc):
+    async def run():
+        bridge, pc.at = app._ensure_realtime_bridge(), control("button", "차단")
+        await bridge._open_task("민수 차단해")
+        assert app.runtime._current_goal == "민수 차단해"
+        await do(app, 'confirm "민수를 차단할까요?"')
+        await bridge._close_task("completed", "done")
+        assert app.runtime._current_goal is None
+        await asyncio.sleep(0.02)  # the clock of Windows goes on in steps
+        await bridge._open_task("창 닫아")
+        assert (await do(app)).ok and app.ws.of("confirm.request") == []
+
+    asyncio.run(run())
+
+
+def test_what_is_pasted_beside_the_tasks_is_known_too(app, monkeypatch):
+    monkeypatch.setattr(type(app.crew), "takes_requests", True)
+    monkeypatch.setattr(quick_actions, "aim", lambda *_: quick_actions.Quick(parse_action_line("press ctrl+v")))
+    app.crew.room = SimpleNamespace(turn=lambda _: contextlib.nullcontext(), use=None)
+
+    async def run():
+        assert await app._act_beside("붙여넣어 줘") and app.typed == {CHAT: "(Ctrl+V)"}
+
+    asyncio.run(run())
+
+
+def test_a_no_does_not_count_for_a_later_run_of_the_schedule(app):
+    async def run():
+        for n in (1, 2):
+            await app.run_scheduled("임시 파일 정리해 줘")
+            await asyncio.sleep(0.02)  # the clock of Windows goes on in steps
+            task = asyncio.create_task(app.runtime.ask_user("delete", "del a.txt"))
+            async with asyncio.timeout(3):
+                while len(app.ws.of("confirm.request")) < n or app.question is None:
+                    await asyncio.sleep(0.005)
+            await client(app, "confirm.reply", confirm_id=app.question.id, approved=False)
+            assert await task is False and await app.runtime.ask_user("delete", "del b.txt") is False
+        assert len(app.ws.of("confirm.request")) == 2
+
+    asyncio.run(run())
+
+
+def test_the_limit_of_the_day_is_agreed_to_in_its_own_words(app):
+    async def run():
+        task = asyncio.create_task(app.runtime.ask_user("$5 of $5 are used. Go on?", ""))
+        async with asyncio.timeout(3):
+            while app.question is None:
+                await asyncio.sleep(0.005)
+        await client(app, "input.text.append", text="계속해 줘")
+        assert await task is True and app.ws.of("confirm.request")[0]["question"] == "$5 of $5 are used. Go on?"
 
     asyncio.run(run())
 
@@ -674,7 +964,7 @@ def test_helpers_leave_it_undone_and_report_it(tmp_path, monkeypatch, pc):
         rt.ask_user = _nobody
         errors, bash = await everything()
         assert errors == [risky.NEEDS_YES, risky.NEEDS_YES, None, None, risky.NEEDS_YES] and risky.NEEDS_YES in bash.format_text()
-        assert await go('confirm "x"') == risky.NEEDS_YES
+        assert await go('confirm "x"') == await go('click 5 5 "Send"') == await go("click 5 5 # Send") == risky.NEEDS_YES
         button = ["Send prompt", "button", True]
         assert await go("click 5 5") is None
         button = None

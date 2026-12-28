@@ -273,7 +273,7 @@ class SkyDiveRuntime:
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
-        self.goal_at = math.inf  # when the user began to ask for what is done now, inf = it did not come through `submit_text`
+        self.goal_at = math.inf  # when the user began to ask for what is done now, inf = nobody has, as for a screen watch
         self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
         self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
         self._model_moved = ""  # the model has clicked, scrolled or pressed something: in an "early" step or for a "request"
@@ -762,6 +762,10 @@ class SkyDiveRuntime:
 
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         return self._capture_if_enabled(label)
+
+    def _unasked(self) -> str:
+        """What the model is told if a command that it had put a `confirm` before is not carried out, "" = it had not."""
+        return getattr(self.executor, "unasked", str)() if self.asks_first else ""
 
     @property
     def asks_first(self) -> bool:
@@ -1850,7 +1854,7 @@ class SkyDiveRuntime:
                         if cmd.verb != "mouse_up":  # always let through, or the button would stay pressed
                             last = next((r for r in reversed(step_results) if r.command.verb not in _NON_GUI_VERBS | {"wait"}), None)
                             if not left_out and last is not None and (why := await self._breaks_off(last, cmd, seen)):
-                                left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}"
+                                left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}{self._unasked()}"
                             if left_out or self._cancel_event.is_set():
                                 continue
                         if step_results and step_results[-1].command.verb in ("quick_open", "confirm") and not step_results[-1].ok:
@@ -1880,7 +1884,7 @@ class SkyDiveRuntime:
                         if control is not None:
                             cmd, why = await self._point_at(cmd, control, frame)
                             if why:
-                                step_results.append(ActionResult(command=cmd, ok=False, error=why))
+                                step_results.append(ActionResult(command=cmd, ok=False, error=why + self._unasked()))
                                 continue
                         self._early_on_screen = self._early_on_screen or early_partial
                         if cmd.verb in _MOVING_VERBS | _KEY_VERBS and cmd is not instant:

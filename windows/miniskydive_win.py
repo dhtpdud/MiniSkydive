@@ -1573,6 +1573,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         "ts": 0.0,
                         "data": {
                             "client": "MiniSkydive-Windows/0.1",
+                            "pid": os.getpid(),  # so that the AI is kept out of this app's own windows
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
