@@ -73,11 +73,12 @@
     <string name="lbl_termux">Termux 连接</string>
     <string name="btn_connect">自动连接</string>
     <string name="connecting_termux">正在连接 Termux…</string>
-    <string name="desc_termux">使用本设备 Termux 中安装的 Claude Code 工作。无需 API 密钥，用量计入你的 Claude 套餐额度。\n\n点击“自动连接”后，应用会打开 Termux 完成设置并返回，确认连接后即使用此配置工作。首次可能需要几分钟。如果尚未登录 Claude，请在打开的页面中登录。\n\nTermux 必须是 F-Droid 版本，并已在其中安装 Claude Code。如果经常断开，请将 Termux 的电池用量设为“无限制”。</string>
+    <string name="desc_termux">使用本设备 Termux 中的 Claude Code 工作。无需 API 密钥，用量计入你的 Claude 套餐额度。\n\n点击“自动连接”后，应用会打开 Termux，在缺少 Claude Code 时自动安装，然后返回，确认连接后即使用此配置工作。首次约需下载 170 MB，请使用 Wi-Fi。如果尚未登录 Claude，请在打开的页面中登录。\n\nTermux 必须是 F-Droid 版本。如果经常断开，请将 Termux 的电池用量设为“无限制”。</string>
     <string name="setup_copied">无法自动输入，已复制命令。请粘贴到 Termux 并按 Enter。</string>
     <string name="termux_needs_permission">请先开启所需权限（无障碍服务），然后回到这里。</string>
     <string name="termux_failed">Termux 设置失败：%1$s</string>
-    <string name="need_termux">请先安装 Termux，并在其中安装 Claude Code。</string>
+    <string name="need_termux">请先安装 Termux，其余由应用完成。</string>
+    <string name="termux_slow">Termux 用时过长。请查看 Termux 的画面，然后再次点击“自动连接”。</string>
     <string name="claude_code_closed">无法连接 Termux 中的 Claude Code。请打开一次 Termux 后重试</string>
     <string name="lbl_effort">推理强度</string>
     <string name="effort_none">关闭</string>

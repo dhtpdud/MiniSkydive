@@ -111,7 +111,9 @@ class SettingsForm(
 
     fun resume() {
         if (saves != AppPreferences.saves) return ui.recreate() // the AI has changed them, and saving this draft would undo it
+        val said = status.text // while this was in the background, for example about Termux
         change {} // a voice may have been enrolled meanwhile, an agent made by the AI, or a task finished
+        say(said)
         val use = connectLater ?: return
         if (MiniSkydiveAccessibilityService.activeInstance != null && ui.packageManager.getLaunchIntentForPackage(TERMUX) != null) connectTermux(use)
     }
@@ -435,10 +437,15 @@ class SettingsForm(
         }
         val run = (1000..9999).random().toString()
         val command = TermuxSetup.command(key, run) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
+        var typed = false
         val outcome = service.runInTermux(command, TERMUX_SETUP_MS) { screen ->
+            typed = true
             // The user may have gone elsewhere, for example to sign in.
             TermuxSetup.outcome(screen, run) ?: if (screen.isEmpty() && withContext(Dispatchers.IO) { TermuxSetup.takes(key) }) "OK" else null
         }
+        // The page of the sign-in may be in front.
+        if (typed) service.startActivity(Intent(ui, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        if (outcome == null && typed) return ui.getString(R.string.termux_slow)
         if (outcome == null) { // the user has to paste it
             val clip = ClipData.newPlainText("MiniSkydive", command)
             clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
@@ -457,8 +464,7 @@ class SettingsForm(
     /** Runs a request to the edited profile's server and shows what came of it below the buttons. */
     private fun probe(busy: Int, ask: suspend () -> String) {
         change {}
-        status.setText(busy)
-        status.visibility = View.VISIBLE
+        say(ui.getString(busy))
         scope.launch {
             val result = try {
                 ask()
@@ -471,9 +477,13 @@ class SettingsForm(
             } catch (e: IllegalArgumentException) { // an address that no request can be made for
                 ui.getString(R.string.need_url, edited.name)
             }
-            status.text = result
-            status.visibility = if (result.isEmpty()) View.GONE else View.VISIBLE
+            say(result)
         }
+    }
+
+    private fun say(result: CharSequence) {
+        status.text = result
+        status.visibility = if (result.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private suspend fun pickModel(): String {
@@ -667,6 +677,6 @@ class SettingsForm(
 
     private companion object {
         const val MAX_FILE_CHARS = 1_000_000
-        const val TERMUX_SETUP_MS = 600_000L // it may have to install Python, and the user may have to sign in
+        const val TERMUX_SETUP_MS = 1_200_000L // it may have to install Claude Code, and the user may have to sign in
     }
 }

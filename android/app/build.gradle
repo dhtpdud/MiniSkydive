@@ -62,7 +62,7 @@ android {
         debug {
             applicationIdSuffix ".debug"
             ndk {
-                abiFilters "x86" // the emulator's TV images
+                abiFilters "x86", "x86_64" // the emulator's images
             }
         }
     }

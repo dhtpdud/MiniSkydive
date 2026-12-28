@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -372,6 +374,44 @@ async def _bridge_request(server, ask, *, key="secret", stream=True, timeout=20.
     host, port = server.sockets[0].getsockname()
     async with httpx.AsyncClient(timeout=timeout) as app:
         return await app.post(f"http://{host}:{port}/v1/messages", json=body, headers={"x-api-key": key})
+
+
+@pytest.mark.parametrize(("cpu", "program", "said"), [
+    ("aarch64", "echo 9.9.9", "OK"),
+    ("aarch64", "echo changed on the way", "Claude Code could not be installed"),
+    ("aarch64", "exit 3", "Claude Code could not be installed"),
+    ("arm", "echo 9.9.9", "Claude Code needs a 64-bit device"),
+])
+def test_the_setup_in_termux_installs_only_the_published_claude_code(tmp_path, cpu, program, said):
+    bash = "bash"
+    if sys.platform == "win32":  # where a plain `bash` may be the one of WSL
+        bash = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[2] / "bin" / "bash.exe"
+    published = "exit 3\n" if program == "exit 3" else "echo 9.9.9\n"
+    checksum = hashlib.sha256(published.encode()).hexdigest()
+    for name, text in {
+        "sent": program + "\n", "manifest.json": json.dumps({"platforms": {"linux-arm64": {"checksum": checksum}}}),
+        "usr/etc/resolv.conf": "", "usr/etc/hosts": "", "usr/glibc/etc/rpc": "", "usr/bin/x": "",
+        "usr/glibc/lib/ld-linux-aarch64.so.1": '#!/bin/sh\nexec sh "$1"\n',
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, newline="\n")
+    stand_ins = f'''
+        export HOME=$PWD PREFIX=$PWD/usr PATH=/usr/bin:/bin
+        chmod +x usr/glibc/lib/*
+        dpkg() {{ echo {cpu}; }}
+        pkg() {{ :; }}
+        pkill() {{ false; }}
+        apt-get() {{ :; }}
+        python() {{ "{Path(sys.executable).as_posix()}" "$@"; }}
+        zstd() {{ mv "$bin.new.zst" "$bin.new"; }}
+        curl() {{ case ${{@: -1}} in */stable) echo 9.9.9 ;; */9.9.9/manifest.json) cat manifest.json ;; */linux-arm64/claude.zst) cp sent "$bin.new.zst" ;; esac; }}
+    '''
+    setup = (ROOT / "android" / "termux" / "setup.sh").read_text(encoding="utf-8").partition("claude auth status")[0]
+    (tmp_path / "setup.sh").write_text(f"{stand_ins}\n{setup}\nsay OK\n", newline="\n")
+    out = subprocess.run([bash, "setup.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert f"MiniSkydive: {said} " in out.stdout, out
+    installed = [(tmp_path / name).exists() for name in (".miniskydive/claude", "usr/bin/claude")]
+    assert installed == [said == "OK"] * 2, "a broken one would count as installed the next time"
 
 
 def test_the_bridge_in_termux_answers_only_the_app(started):
