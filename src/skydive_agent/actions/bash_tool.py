@@ -229,7 +229,7 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
-    open_before = {window.handle for window in uia.visible_windows()}
+    open_before = {window.handle for window in uia.visible_windows(hidden=True)}
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=str(cwd),
@@ -251,7 +251,7 @@ async def run_safe_bash(
         )
     except asyncio.CancelledError:  # the user has stopped it
         if proc.returncode is None:
-            if _is_windows() and {window.handle for window in uia.visible_windows()} <= open_before:
+            if _is_windows() and {window.handle for window in uia.visible_windows(hidden=True)} <= open_before:
                 # With the programs it has started. It takes a second, and finds them only while the shell is there
                 subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  creationflags=subprocess.CREATE_NO_WINDOW)

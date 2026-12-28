@@ -276,7 +276,7 @@ class TaskCrew:
             while not lead.runtime.is_idle:  # it has just ended its last run
                 await asyncio.sleep(0.02)
             task.outcome, lead.working = "", True  # from here on it can be stopped like any other
-            await s.open_card(task.id, task.title)
+            await s.open_card(task.id, task.title, source)
             self.room.join(lead.name)
         try:
             if self.shares():  # or its first click goes to where its window was in an older screenshot

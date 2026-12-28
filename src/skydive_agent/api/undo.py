@@ -14,7 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from ..actions import quick_actions, risky, uia
+from ..actions import quick_actions, risky, secret_cover, uia
 from ..actions import windows_executor as win
 from ..actions.parser import _resolve_instant_target
 from ..agent.runtime import _LOOKUP_VERBS, _OVERLAY_VERBS
@@ -32,7 +32,7 @@ _CLOSING_S = 2.0  # until a window that closes without a question is gone
 _ANSWERS_S = 0.8  # so long an app may take to undo something
 _JUST_NOW_S = 30.0  # so long "undo that" is about what was asked last, like the volume, and not about a task that goes on meanwhile
 _FRESH_S = 600.0  # so long it is plain that they mean it, and a key may do it
-_REQUESTS, _COMMANDS, _LISTED = 30, 200, 40  # that are remembered, those of one request, and those the AI is told of
+_REQUESTS, _COMMANDS, _LISTED = 200, 200, 40  # that are remembered, those of one request, and those the AI is told of
 _MOST_KEYS = 20  # for what one request has typed
 _TITLE_BAR = 100  # pixels, with a toolbar in it
 
@@ -63,20 +63,20 @@ _SAID = {
     "ko": {
         "type": "입력한 글을 지웠어요.", "open": "열었던 창을 닫았어요.", "scroll": "스크롤을 되돌렸어요.", "sound": "소리를 되돌렸어요.",
         "ink": "화면에 그린 것을 지웠어요.", "key": "Ctrl+Z를 눌렀어요.", "stopped": "멈췄어요. 아직 해 놓은 일은 없었어요.",
-        "none": "더 되돌릴 것이 없어요.", "later": "지금 하는 작업이 끝나야 되돌릴 수 있어요. 그때 다시 말해 주세요.",
+        "none": "더 되돌릴 것이 없어요.", "later": "지금 하는 작업이 끝나기 전에는 되돌릴 수 없어요.",
         "media_prev": "이전 곡 키를 눌렀어요.", "media_next": "다음 곡 키를 눌렀어요.", "play_pause": "재생/일시 정지 키를 눌렀어요.",
         "open?": "창을 닫으려 했는데 아직 열려 있어요. 저장할지 묻고 있다면 직접 골라 주세요.", "rest": "그 전에 한 일은 그대로예요."},
     "zh": {
         "type": "已撤销输入的文字。", "open": "已关闭刚才打开的窗口。", "scroll": "已滚动回去。", "sound": "已恢复音量。",
         "ink": "已清除屏幕上的标注。", "key": "已按下 Ctrl+Z。", "stopped": "已停止，还没有做任何操作。",
-        "none": "没有可以撤销的操作了。", "later": "要等正在进行的任务结束才能撤销，到时请再说一次。",
+        "none": "没有可以撤销的操作了。", "later": "正在进行的任务结束之前无法撤销。",
         "media_prev": "已按下“上一首”键。", "media_next": "已按下“下一首”键。", "play_pause": "已按下“播放/暂停”键。",
         "open?": "我想关闭窗口，但它还开着。如果它在问是否保存，请您自己选择。", "rest": "之前做的操作保持不变。"},
     "en": {
         "type": "I took back the typed text.", "open": "I closed the window that was opened.", "scroll": "I scrolled back.",
         "sound": "I changed the sound back.", "ink": "I cleared what was drawn on the screen.", "key": "I pressed Ctrl+Z.",
         "stopped": "I stopped. Nothing had been done yet.", "none": "There is nothing more to take back.",
-        "later": "I can only take that back once the running task has ended. Please say it again then.",
+        "later": "I cannot take that back while a task is running.",
         "media_prev": "I pressed the previous track key.", "media_next": "I pressed the next track key.",
         "play_pause": "I pressed the play/pause key.",
         "open?": "I asked the window to close, but it is still open. If it asks whether to save, please decide that yourself.",
@@ -135,6 +135,7 @@ class _Did:
     new: bool = False  # ... and it did not exist before
     pid: int = 0
     title: str = ""  # "" = not known
+    held: dict[str, str] | None = None  # what its fields held by themselves, by their ids. None = not known
     text: str = ""
     field: uia.Control | None = None  # as the typing left it
     frame: ScreenFrame | None = None
@@ -249,7 +250,15 @@ class Undo:
             return
         did.done, did.window, did.new, did.desk = True, window, new, desk
         did.pid = next((x.pid for x in desk.windows() if x.handle == window), 0)
-        asyncio.get_running_loop().call_later(_LOADED_S, lambda: setattr(did, "title", desk.title(window)))
+        loop = asyncio.get_running_loop()
+
+        def loaded() -> None:
+            did.title = desk.title(window)
+            uia.typed(window)
+            time.sleep(0.5)  # a browser tells of its page only a little after the first time it is asked
+            did.held = {c.id: c.value for c in uia.typed(window) or []}
+
+        loop.call_later(_LOADED_S, lambda: loop.run_in_executor(None, loaded))
 
     def final(self, cmd: ActionCommand, what: str) -> None:
         """The user has agreed that `cmd` sends, pays or deletes something."""
@@ -287,11 +296,14 @@ class Undo:
         title, manager = self._session._tasks[task_id]["title"], self._session.crew.manager
         if self._session.stops(title):
             return
-        request = self._undoing.pop(task_id, None)  # not None: it goes on, with what its helpers have found
+        again, undo = task_id in self._undoing, match_undo(title, target="windows")
+        request = self._undoing.pop(task_id, None)  # not None: it is still at it
         # shortcut: a task that is at work already when the manager tells it to take something back is not among them,
         # nor one that it gives another title, if it has more to do in this round. Let it mark them if that happens often
-        if request or match_undo(title, target="windows") or manager is not None and manager.busy and manager._request == self._told:
+        if request or undo and self._told and not again or manager is not None and manager.busy and manager._request == self._told:
             self._undoing[task_id] = request or (self._given.pop(0) if self._given else None)
+            return
+        if undo:  # it may put something back, or was told to do something else since. Noted once it does
             return
         parts = [r for r in self._requests if (r.key == task_id or not r.key and r.began >= since) and r not in self._in_hand]
         for r in parts:
@@ -330,7 +342,7 @@ class Undo:
 
     @property
     def under_way(self) -> bool:
-        return self._lock.locked()
+        return bool(self._askers)  # nobody holds the lock for a moment when one lets go of it and the next is waiting
 
     async def asked(self, text: str, *, sure: bool = True) -> bool:
         """Take back what the user means by `text`. False = it asks for something else, or is for whoever is at work to judge.
@@ -369,12 +381,12 @@ class Undo:
             return False
         print("[UNDO] Asked for", flush=True)
         if _AGAIN_RE.match(text) and time.monotonic() - self._ended < _JUST_NOW_S and all(r.began < self._ended for r in self._requests):
-            await self._give(text, _AGAIN.format(said=text, request=self._was or "not known"))
+            await self._give(text, _AGAIN.format(said=text, request=self._was or "not known"), noted=True)
         elif busy and (len(running) > 1 or s.crew.deciding):
             await (self._hand_over(text, last, []) if last is not None else self._give(text, text))
         elif busy:
             await self._stop()
-            last = next(r for r in there if r.key in running)
+            last = next(r for r in reversed(there) if r.key in running)
             if last.did:
                 await self._take_back(text, last)
             else:  # and not the request before it, which they did not mean
@@ -388,9 +400,9 @@ class Undo:
 
     def _drop(self, request: _Request) -> None:
         """It is taken back, as far as that goes. Those after it that are over and have left nothing no longer matter."""
-        running = self._running
+        running, request.did, request.tried = self._running, [], False
         self._requests = deque(
-            (r for r in self._requests if r is not request and (r.did or r.at <= request.at or r.key in running)), maxlen=_REQUESTS)
+            (r for r in self._requests if r.key in running or r is not request and (r.did or r.at <= request.at)), maxlen=_REQUESTS)
         self._ended, self._was = time.monotonic(), request.text
 
     async def _stop(self) -> None:
@@ -454,25 +466,29 @@ class Undo:
         back = f"What came after that is taken back already: {' '.join(_SAID['en'][what] for what in done)}\n" if done else ""
         if request.tried and not done:
             back = "Somebody has begun to take it back before, so some of it may be back already.\n"
-        request.tried = True
+        tried, request.tried = request.tried, True
         self._given.append(request)
-        await self._give(text, (_FOR_THE_MANAGER if crew.takes_requests else _FOR_THE_AI).format(
+        given = await self._give(text, (_FOR_THE_MANAGER if crew.takes_requests else _FOR_THE_AI).format(
             said=text, request=request.text or "not known", ago=round((time.monotonic() - request.at) / 60), back=back,
             did="\n".join([*lines, *map(str, request.did[-_LISTED:])]), task=f" (task {request.key})" if crew.knows(request.key) else ""))
+        request.tried = given or tried
 
-    async def _give(self, text: str, told: str) -> None:
-        """`text` is for the AI, which gets `told`: the task manager if something is going on, else a task of its own."""
+    async def _give(self, text: str, told: str, *, noted: bool = False) -> bool:
+        """`text` is for the AI, which gets `told`: the task manager if something is going on, else a task of its own. False = not now.
+        `noted`: what it does then can be taken back like anything else."""
         s = self._session
+        self._told = "" if noted else told
         if s.crew.takes_requests:
-            self._told = told
             s.crew.hear(told)
             await s.set_label("Working", detail="Planning")
         elif s._busy:  # that task would end the one that runs
             self._given.clear()
             await self._tell(text, ["later"], "not now")
+            return False
         else:
             await s._start_task(told, source="undo", title=text)
             self.decided()  # a realtime model has no task here whose end could be waited for
+        return True
 
     def _turn(self, steps: list[_Did]) -> Any:
         crew = self._session.crew
@@ -510,13 +526,14 @@ class Undo:
     def _holds_work(did: _Did, typed: set[str]) -> bool:
         """Whether text or other pages would be lost with its window. Also if it does not tell."""
         there = next((x for x in did.desk.windows() if x.handle == did.window), None)
-        if there is None or did.desk.program(there.pid) in quick_actions._TERMINALS:  # which does not tell what runs in it
-            return True
+        if there is None or did.desk.program(there.pid) in quick_actions._TERMINALS or secret_cover._class(there) == "ConsoleWindowClass":
+            return True  # it does not tell what runs in it
         found, written = uia.read(did.window, budget_s=1.0), uia.typed(did.window, budget_s=1.0)  # the second: also what is scrolled away
         if found is None or written is None:
             return True
         found = [c for c in found if c.window == did.window]
-        fields = [c for c in written if c.kind == "field"]
+        # Lists and number fields mostly hold something from the start
+        fields = [c for c in written if c.kind == "field" or c.password or c.kind != "text" and did.held is not None and c.value != did.held.get(c.id, "")]
         if not _is_browser(did.desk, there):
             if all(c.bounds[1] < there.rect[1] + _TITLE_BAR for c in found):  # many apps tell of nothing but their title bar
                 return True
@@ -600,7 +617,8 @@ class Undo:
         if window is None:
             return await self._tell(text, ["none"], "nothing is known")
         if quick_actions._desk().program(window.pid) in quick_actions._TERMINALS | {"explorer.exe"}:
-            return await self._give(text, _NOTHING_KNOWN.format(said=text))
+            await self._give(text, _NOTHING_KNOWN.format(said=text))
+            return
         press = ActionCommand("press", {"keys": ["ctrl", "z"]}, "press ctrl+z")
         done = await quick_actions.act(quick_actions.Quick(press, window=window.handle), self._do)
         await self._tell(text, ["key" if done.ok else "none"], "in the window the user is in")
