@@ -1,7 +1,7 @@
 """The microphone without what this PC plays, so that a video which says the wake word does not wake the assistant.
 
-For every output the user chose, Windows' own Voice Capture DSP compares the microphone with what that output plays
-and takes it out: one after the other, because each has its own way through the room.
+For every output the user chose, the microphone is compared with what that output plays, and that is taken out: one
+output after the other, because each has its own way through the room.
 """
 from __future__ import annotations
 
@@ -12,15 +12,17 @@ from collections import deque
 from typing import Any, Callable, Iterable, Iterator
 from uuid import UUID
 
+import numpy as np
+
 if __package__:
-    from .ui_glass import P, U, _invoke, _Refs, _release
+    from .ui_glass import P, U, _invoke, _Refs
 else:
-    from ui_glass import P, U, _invoke, _Refs, _release
+    from ui_glass import P, U, _invoke, _Refs
 
 RATE = 16000  # mono PCM16
 DEFAULT_OUTPUT = "default"  # stands for the output that Windows uses at the moment
 _BLOCK = RATE // 25 * 2  # 40 ms, in bytes
-_FRAME = RATE // 100 * 2  # 10 ms, in bytes: what the DSP works with
+_FRAME = RATE // 100 * 2  # 10 ms, in bytes
 _SAMPLE = 10_000_000 // RATE  # in the 100 ns units of Windows' audio clock
 _FRAME_TIME = _FRAME // 2 * _SAMPLE
 _LATE = 1_000_000  # 100 ms: what an output has not reported by then, it did not play
@@ -29,11 +31,19 @@ _CHECK_S = 2.0  # how often to look for other devices or another choice
 
 Piece = tuple[int, bytes]  # when it was recorded or played, and the sound
 
-_IUNKNOWN = UUID("00000000-0000-0000-c000-000000000046")
-_IMEDIABUFFER = UUID("59eff8b9-938c-4a26-82f2-95cb84cdc837")
-_AUDIO, _PCM = "73647561-0000-0010-8000-00aa00389b71", "00000001-0000-0010-8000-00aa00389b71"
-_WAVEFORMATEX = "05589f81-c356-11ce-bf01-00aa0055595a"
-_I4, _BOOL, _TEXT = 3, 11, 31  # VARENUM
+# How the sound of an output is taken out. In samples:
+_FIT = RATE  # the filter is fitted to the last second: a mixer's delay wanders too much for more
+_TAPS = 512  # the length of the filter, 32 ms: the loudest part of the echo. A longer one follows the user's voice more
+_LONGEST = RATE // 2  # the longest delay, through mixers, the speaker and the air
+_LEAD = 80  # the filter begins this much before the loudest echo
+_QUIET = 1e-3  # an output that stays below this plays nothing
+_SURE = 12  # how far the right delay stands out from all others: 18 to 30, and by chance up to 7
+_LEFT = 0.4  # what remains is speech in the room if it is louder than this share of the echo that was taken out
+_PIECE = 4  # frames that are worked on at once: 40 ms, as they are delivered
+_APART = 32  # 2 ms: the first times jitter as much, and to follow them would bend the sound. The filter evens it out
+_FIT_FFT, _DELAY_FFT = 18432, 2 * _FIT  # longer than what is put in, and quick to compute
+_BAND = np.abs(np.fft.rfftfreq(_DELAY_FFT, 1 / RATE) - 2600) < 2400  # 200 to 5000 Hz: speech
+_TEXT = 31  # VT_LPWSTR
 
 
 def _guid(text: str) -> Any:
@@ -54,81 +64,7 @@ class _WaveFormat(ct.Structure):
                 ("block", ct.c_uint16), ("bits", ct.c_uint16), ("extra", ct.c_uint16)]
 
 
-class _MediaType(ct.Structure):
-    _fields_ = [("major", ct.c_ubyte * 16), ("sub", ct.c_ubyte * 16), ("fixed", ct.c_int), ("temporal", ct.c_int),
-                ("sample_size", U), ("format_type", ct.c_ubyte * 16), ("unknown", P), ("size", U), ("format", P)]
-
-
-class _Result(ct.Structure):
-    _fields_ = [("buffer", P), ("status", U), ("time", ct.c_int64), ("length", ct.c_int64)]
-
-
 _WAVE = _WaveFormat(1, 1, RATE, RATE * 2, 2, 16, 0)
-
-
-class _Buffer:
-    """An IMediaBuffer. The DSP may keep one after the call it was given in, so it lives until its last reference is gone."""
-
-    _alive: dict[int, _Buffer] = {}
-    _table: Any = None
-
-    def __init__(self, sound: bytes = b"", size: int = 0) -> None:
-        if _Buffer._table is None:
-            _Buffer._table = _Buffer._methods()
-        self._data = ct.create_string_buffer(sound, max(len(sound), size))
-        self._length, self._references = len(sound), 1
-        self._object = P(ct.addressof(self._table))
-        self.pointer = P(ct.addressof(self._object))
-        self._alive[self.pointer.value] = self
-
-    def take(self) -> bytes:
-        sound, self._length = self._data.raw[: self._length], 0
-        return sound
-
-    @staticmethod
-    def _methods() -> Any:
-        alive = _Buffer._alive
-
-        def query(this: int, iid: Any, out: Any) -> int:
-            if UUID(bytes_le=ct.string_at(iid, 16)) not in (_IUNKNOWN, _IMEDIABUFFER):
-                out[0] = None
-                return -2147467262  # E_NOINTERFACE
-            out[0] = this
-            add(this)
-            return 0
-
-        def add(this: int) -> int:
-            alive[this]._references += 1
-            return alive[this]._references
-
-        def release(this: int) -> int:
-            alive[this]._references -= 1
-            return alive[this]._references or alive.pop(this)._references
-
-        def set_length(this: int, length: int) -> int:
-            alive[this]._length = length
-            return 0
-
-        def max_length(this: int, out: Any) -> int:
-            out[0] = len(alive[this]._data)
-            return 0
-
-        def get(this: int, data: Any, length: Any) -> int:
-            if data:
-                data[0] = ct.addressof(alive[this]._data)
-            if length:
-                length[0] = alive[this]._length
-            return 0
-
-        hr, func = ct.c_int32, ct.WINFUNCTYPE
-        methods = (
-            func(hr, P, P, ct.POINTER(P))(query), func(U, P)(add), func(U, P)(release),
-            func(hr, P, U)(set_length), func(hr, P, ct.POINTER(U))(max_length),
-            func(hr, P, ct.POINTER(P), ct.POINTER(U))(get),
-        )
-        table = (P * len(methods))(*(ct.cast(method, P) for method in methods))
-        table.methods = methods  # or Python would free them
-        return table
 
 
 def _create(refs: _Refs, class_id: str, iid: str) -> P:
@@ -271,20 +207,24 @@ class _Line:
 
 
 class _Output:
-    """One output, and the DSP that takes its sound out of the microphone.
+    """One output, and the filter that takes its sound out of the microphone.
 
-    The DSP needs both in step to a fraction of a millisecond, and every device has a clock of its own.
+    Between the two lie mixers, the speaker and the room. Their delay jumps and wanders while a video plays, which a
+    filter that learns bit by bit cannot follow. So this one is fitted to the last second again for every piece.
     """
 
     def __init__(self, enumerator: P, ident: str):
-        self._refs, self._result = _Refs(), _Buffer(size=RATE * 2)
+        self._refs = _Refs()
         self._played, self._in_step = _Line(), False
         self._heard: deque[Piece] = deque()  # until it is known what was played then
-        self._times: deque[int] = deque()  # of what the DSP has, for what it gives back
-        self._cleaned, self._fed = bytearray(), 0
+        self._pairs: list[tuple[int, bytes, bytes]] = []  # when, what was heard, what was played
+        self._reference, self._microphone = np.zeros(_FIT + _LONGEST + _TAPS), np.zeros(_FIT)
+        self._filter, self._delay, self._pieces = np.zeros(_TAPS), None, 0
+        self._share: float | None = None  # how loud the echo is compared with what is played, once there was one
+        self._remains = self._removed = 0.0  # loudness, over about 200 ms
+        self._open = 0  # for so many pieces it lets through what remains
+        self._playing_now = False
         try:
-            self._dsp = _create(self._refs, "745057c7-f353-4f2d-a7ee-58434477730e", "d8ad0f58-5494-4102-97c5-ec798e59bcf4")
-            self._configure()
             self._playing = _Capture(self._refs, _device(self._refs, enumerator, ident), playing=True)
         except OSError:
             self.close()
@@ -292,32 +232,6 @@ class _Output:
 
     def close(self) -> None:
         self._refs.close()
-        _release(self._result.pointer)
-
-    def _configure(self) -> None:
-        store = self._refs.query(self._dsp, "886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")
-        for key, kind, value in (
-            (2, _I4, 0),  # echo cancellation for one microphone
-            (3, _BOOL, 0),  # it gets the sound from us instead of opening devices, as it can open only one output
-            (5, _BOOL, 0xFFFF),  # allow the settings below
-            # Noise suppression and centre clipping also ate the wake word when it was said over a video
-            (7, _I4, 1024),  # ms of echo: virtual mixers and Bluetooth play late
-            (8, _I4, 0),  # noise suppression
-            (12, _BOOL, 0),  # centre clipping
-        ):
-            name = _PropertyKey(_guid("6f52c567-0360-4bd2-9617-ccbf1421c939"), key)
-            _invoke(store, 6, ct.pointer(name), ct.pointer(_PropVariant(type=kind, value=value)))
-        media = _MediaType(_guid(_AUDIO), _guid(_PCM), 1, 0, 2, _guid(_WAVEFORMATEX), None, ct.sizeof(_WAVE), ct.addressof(_WAVE))
-        for slot, stream in ((8, 0), (8, 1), (9, 0)):  # microphone, output, result
-            _invoke(self._dsp, slot, U(stream), ct.pointer(media), U(0))
-        _invoke(self._dsp, 18)  # AllocateStreamingResources
-
-    def _feed(self, stream: int, sound: bytes) -> None:
-        buffer = _Buffer(sound)
-        try:
-            _invoke(self._dsp, 21, U(stream), buffer.pointer, U(7), ct.c_int64(self._fed), ct.c_int64(_FRAME_TIME))
-        finally:
-            _release(buffer.pointer)
 
     def _played_at(self, begin: int) -> bytes:
         """The frame that was played at that time: silence while the output is idle."""
@@ -334,9 +248,9 @@ class _Output:
                 line.sound[:0] = bytes(-behind * 2)
             else:
                 del line.sound[: behind * 2]
-        elif behind > 2:  # the clocks drift apart: follow by one sample, too little to disturb the DSP
+        elif behind > _APART:  # the clocks drift apart: follow by one sample
             del line.sound[:2]
-        elif behind < -2:
+        elif behind < -_APART:
             line.sound[:0] = line.sound[:2]
         return line.take()
 
@@ -345,22 +259,91 @@ class _Output:
         for piece in self._playing.read():
             self._played.add(*piece)
         self._heard += heard
-        cleaned = []
         while self._heard and (self._heard[0][0] + _FRAME_TIME <= self._played.end or self._heard[0][0] < now - _LATE):
             begin, sound = self._heard.popleft()
-            self._feed(1, self._played_at(begin))
-            self._feed(0, sound)
-            self._fed += _FRAME_TIME
-            self._times.append(begin)
-            result, status, more = _Result(self._result.pointer), U(), True
-            while more:
-                _invoke(self._dsp, 22, U(0), U(1), ct.pointer(result), ct.pointer(status))
-                self._cleaned += self._result.take()
-                more = bool(result.status & 0x01000000)  # INCOMPLETE
-            while len(self._cleaned) >= _FRAME:
-                cleaned.append((self._times.popleft(), bytes(self._cleaned[:_FRAME])))
-                del self._cleaned[:_FRAME]
+            self._pairs.append((begin, sound, self._played_at(begin)))
+        cleaned = []
+        while len(self._pairs) >= (_PIECE if self._playing_now else 1):
+            pairs, self._pairs = self._pairs[:_PIECE], self._pairs[_PIECE:]
+            sound = b"".join(sound for _begin, sound, _played in pairs)
+            self._reference = _append(self._reference, b"".join(played for _begin, _sound, played in pairs))
+            self._microphone = _append(self._microphone, sound)
+            before, self._playing_now = self._playing_now, bool(np.abs(self._reference).max() > _QUIET)
+            if self._playing_now and not before:
+                self._delay = None  # a mixer may start with another one each time
+            if self._playing_now:
+                sound = self._without_echo(len(sound) // 2)
+            cleaned += [(begin, sound[i * _FRAME: (i + 1) * _FRAME]) for i, (begin, *_) in enumerate(pairs)]
         return cleaned
+
+    def _without_echo(self, count: int) -> bytes:
+        """The last `count` samples of the microphone without the echo, or silence if there was nothing else."""
+        self._pieces += 1
+        # Every 0.24 s, once it has played for most of a second: with less, a wrong delay stands out as much
+        if self._pieces % 6 == 0 and np.abs(self._reference[-_FIT: -_FIT * 3 // 4]).max() > _QUIET:
+            self._find_delay()
+        sound = self._microphone[-count:]
+        if self._delay is None:
+            rest = sound
+            if self._share is None:
+                speech = self._pieces > 25  # not found within a second: it does not come back, as with headphones
+            else:
+                speech = np.abs(sound).max() > 3 * self._share * np.abs(self._reference[-_LONGEST:]).max()
+        else:
+            end = len(self._reference) - self._delay
+            reference = self._reference[end - _FIT - _TAPS: end]
+            self._fit(reference)
+            reference = reference[-count - _TAPS + 1:]
+            echo = np.convolve(reference, self._filter, "valid")
+            rest = sound - echo
+            self._share = max(0.999 * (self._share or 0), np.abs(echo).max() / max(np.abs(reference).max(), _QUIET))
+            self._remains = 0.8 * self._remains + rest @ rest
+            self._removed = 0.8 * self._removed + echo @ echo
+            speech = self._remains >= _LEFT * self._removed
+        # What is left of an echo is still words to the speech recognition, however soft
+        self._open = 5 if speech else self._open - 1
+        return np.clip(np.rint(rest * 32768), -32768, 32767).astype(np.int16).tobytes() if self._open > 0 else bytes(count * 2)
+
+    def _find_delay(self) -> None:
+        """Where the microphone resembles what was played (cross-correlation, every frequency counting the same)."""
+        window = np.hanning(_FIT)
+        played = np.fft.rfft(self._reference[-_FIT:] * window, _DELAY_FFT)
+        both = np.fft.rfft(self._microphone * window, _DELAY_FFT) * np.conj(played)
+        alike = np.abs(np.fft.irfft(both / (np.abs(both) + 1e-12) * _BAND))[:_LONGEST]
+        best = int(alike.argmax())
+        delay = max(0, best - _LEAD)
+        if alike[best] > _SURE * np.sqrt(np.mean(alike**2)) and (self._delay is None or abs(delay - self._delay) > _LEAD):
+            self._delay, self._filter, self._remains, self._removed = delay, np.zeros(_TAPS), 0.0, 0.0
+
+    def _fit(self, reference: Any) -> None:
+        """The filter that makes the last second of the microphone out of `reference`, as far as that is possible.
+
+        Least squares by conjugate gradients. They start from the filter before, so a few steps are enough.
+        """
+        played = np.fft.rfft(reference, _FIT_FFT)
+        heard = np.fft.rfft(np.r_[np.zeros(_TAPS), self._microphone], _FIT_FFT)
+        own = np.fft.irfft(np.abs(played) ** 2, _FIT_FFT)[:_TAPS]
+        spectrum = np.fft.rfft(np.r_[own, 0, own[:0:-1]]).real + 1e-3 * own[0] + 1e-9  # it stays small where nothing was played
+        taps = self._filter
+
+        def times(vector: Any) -> Any:
+            return np.fft.irfft(spectrum * np.fft.rfft(vector, 2 * _TAPS))[:_TAPS]
+
+        error = np.fft.irfft(heard * np.conj(played), _FIT_FFT)[:_TAPS] - times(taps)
+        step, size = error, error @ error
+        for _ in range(10):
+            if size < 1e-18:
+                break
+            change = times(step)
+            length = size / (step @ change)
+            taps, error = taps + length * step, error - length * change
+            before, size = size, error @ error
+            step = error + size / before * step
+        self._filter = taps
+
+
+def _append(history: Any, sound: bytes) -> Any:
+    return np.r_[history, np.frombuffer(sound, np.int16) / 32768][-len(history):]
 
 
 class EchoCancelledMic:
