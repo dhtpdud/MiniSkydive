@@ -1421,11 +1421,12 @@ class SkydiveAppSession:
 
     def _with_previous(self, text: str, started_at: float) -> str:
         """`text` after the voice command it continues, or just `text` if it stands on its own."""
+        quick = self.runtime.quick_action
         if (
             not self._voice_goal
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
-            or not self._busy and self.runtime.quick_action(text)  # "아래로" and once more "아래로" are two
+            or quick(text) and (not self._busy or quick(self._voice_goal))  # "아래로" and once more "아래로" are two
         ):
             return text
         silence = started_at - self._voice_ended_at
@@ -1442,14 +1443,16 @@ class SkydiveAppSession:
         return self.runtime._state == "running" or self.crew.takes_requests
 
     def _done_already(self, goal: str, added: str) -> bool:
-        """The first part of `goal` was a quick action, and what they `added` is the rest of the same words: "뒤로", "가 줘"."""
+        """The first part of `goal` was a quick action, and what they `added` are only the last words of that: "뒤로", "가 줘"."""
         quick = self.runtime.quick_action
         return goal != added and not _AGAIN_RE.search(added) and quick(self._voice_goal) is not None and quick(goal) is not None
 
-    async def _act_beside(self, text: str) -> bool:
+    async def _act_beside(self, text: str, *, sure: bool = True) -> bool:
         """Do a quick action while tasks go on, without ending or asking any of them. False = it is not one for that."""
         wish = self.runtime.quick_action(text) if self._busy and not _STOP_PHRASE_RE.fullmatch(text) else None
         if wish is None or not wish.is_sound and not self.crew.takes_requests:  # alone, the AI may be at work in that very window
+            return False
+        if not sure and not wish.is_sound and not wish.do.startswith("scroll "):  # "close the tab" may come from a video
             return False
         agent, execute = self.runtime.cfg.agent, functools.partial(self._wire_executor._execute, beside=True)
         try:
@@ -1738,8 +1741,8 @@ class SkydiveAppSession:
                         if self._done_already(goal, transcript):
                             self._voice_ended_at = ended_at
                             return await self._settle_label()
-                        if await self._act_beside(goal):
-                            return
+                        if await self._act_beside(goal, sure=sure):
+                            return await self._settle_label()
                         # The rest of a command goes where its first part went
                         if goal == transcript:
                             self._voice_sure = sure

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -298,6 +299,38 @@ def test_said_several_times_each_one_counts(tmp_path, desk):
     asyncio.run(run())
 
 
+def test_an_early_step_on_the_first_words_is_no_running_task(tmp_path, desk):
+    async def run():
+        session, llm = _scripted_session(tmp_path, *['<gate>\nscroll 5 5 0 300'] * 4)
+        session.runtime.cfg.agent.early_action_on_partial = True
+        session.runtime.cfg.voice.auto_standby = False
+        lines = _hands(session)
+        for first, whole in (("소리 조금만", "소리 조금만 줄여 줘"), *[("스크롤 좀", "스크롤 좀 내려 줘")] * 2):
+            before = len(llm.prompts)
+            await session.runtime.submit_partial_speech(first)
+            await _until(lambda: len(llm.prompts) > before)  # speech recognition has heard no more than that yet, and the model thinks
+            await _say(session, whole)
+            await _until(lambda: session._active_task_id is None)
+        assert [line.split()[-1] for line in lines] == ["volume_down+volume_down", "480", "480"] and len(llm.prompts) == 3
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_what_it_only_overhears_presses_no_keys_beside_the_tasks(tmp_path, desk, monkeypatch):
+    async def run():
+        session, _ = _scripted_session(tmp_path)
+        lines = _hands(session)
+        monkeypatch.setattr(type(session.crew), "takes_requests", True)
+        session.crew.room = SimpleNamespace(turn=lambda _: contextlib.nullcontext(), owner=lambda _: None)
+        assert not await session._act_beside("탭 닫아 줘", sure=False) and not await session._act_beside("창 최소화", sure=False)
+        assert await session._act_beside("아래로", sure=False) and await session._act_beside("탭 닫아 줘")
+        assert [line.split()[-1] for line in lines] == ["480", "ctrl+w"]
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
 def test_the_volume_changes_while_the_ai_goes_on_working(tmp_path, desk):
     async def run():
         session, llm = _scripted_session(tmp_path, '<gate>\ndone "ok"', 'done "ok"', wake=False)
@@ -365,5 +398,11 @@ def test_the_volume_changes_although_an_administrators_window_is_in_front(monkey
     monkeypatch.setattr(hands, "_send_inputs", sent.append)
     assert asyncio.run(hands.execute(parse_action_line("press volume_down+volume_down"), None)).ok
     assert posted == [(0x0319, 9)] * 2 and not sent
+    monkeypatch.setattr(win, "check_windows_uipi_target", lambda *_: (True, None))
+    assert asyncio.run(hands.execute(parse_action_line("press volume_down+volume_down"), None)).ok
+    pressed = [event.u.ki for events in sent for event in events]
+    assert [(key.wVk, bool(key.dwFlags & 2)) for key in pressed][:2] == [(0xAE, False)] * 2 and len(posted) == 2
+    monkeypatch.setattr(win, "check_windows_uipi_target", lambda *_: (False, "Windows UIPI blocked"))
+    sent.clear()
     refused = asyncio.run(hands.execute(parse_action_line("press f5"), None))
     assert not refused.ok and "UIPI" in refused.error and not sent
