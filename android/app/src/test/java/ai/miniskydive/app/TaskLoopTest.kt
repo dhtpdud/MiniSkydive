@@ -15,8 +15,10 @@ import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
 import ai.miniskydive.app.brain.TaskRoutes
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
@@ -49,6 +51,9 @@ class TaskLoopTest {
     private var plans: (String) -> String = { verdict(done = true) }
     private var succeeds = true
     private var onTv = false
+    private var screen: suspend () -> Boolean = { true }
+    private var wentOff: () -> Boolean = { false }
+    private var locked = false
 
     private fun verdict(done: Boolean = false, next: Boolean = false, plan: String = "") =
         """{"task_completed": $done, "should_continue": $next, "next_action_plan": "$plan"}"""
@@ -56,6 +61,9 @@ class TaskLoopTest {
     private val bridge = object : ExecutorBridge {
         override val isTv get() = onTv
         override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
+        override val isLocked get() = locked
+        override val screenWentOff get() = wentOff()
+        override suspend fun awaitScreen() = screen()
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1)
         override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
             executed += cmd.raw
@@ -128,6 +136,75 @@ class TaskLoopTest {
         val examples = Regex("`(press [a-z_ ]+)`").findAll(MobilePrompts.TV_RULES).map { it.groupValues[1] }.toList()
         assertTrue("press down right right center" in examples)
         for (line in examples) assertEquals(line, line.split(" ").drop(1), ActionParser.parseLine(line)!!.keys)
+    }
+
+    @Test
+    fun aTaskWaitsWhileTheScreenIsOffAndThenGoesOn() = runTest {
+        acts = { n -> if (n <= 3) "click $n 5" else "done \"끝\"" }
+        screen = {
+            if (actionCalls.size == 2) delay(60_000L)
+            true
+        }
+        brain().onUserUtterance("설정 열어 줘")
+        advanceTimeBy(30_000L)
+        assertEquals("nobody asks the AI about a screen that is off", 2, actionCalls.size)
+        advanceUntilIdle()
+        assertEquals(3, executed.size)
+        assertEquals("끝", spoken.last())
+    }
+
+    @Test
+    fun aTaskEndsWhenTheScreenWasOffForLong() = runTest {
+        acts = { n -> "click $n 5" }
+        screen = { actionCalls.size < 2 }
+        val brain = brain()
+        brain.onUserUtterance("설정 열어 줘")
+        advanceUntilIdle()
+        assertEquals(2, actionCalls.size)
+        assertEquals(listOf("res:${R.string.brain_screen_was_off}"), spoken)
+        assertFalse(brain.isRunning())
+        assertEquals(BrainState.LISTENING, states.last())
+    }
+
+    @Test
+    fun whatWasChosenBeforeTheScreenWentOffIsChosenAgain() = runTest {
+        acts = { n -> if (n <= 2) "open_app \"Settings\"" else "done \"끝\"" }
+        wentOff = { actionCalls.size == 1 }
+        brain().onUserUtterance("설정 열어 줘")
+        advanceUntilIdle()
+        assertEquals("once, and not taken for a repeated launch", listOf("open_app \"Settings\""), executed)
+        assertTrue("because the screen was off" in actionCalls[1].second)
+        assertEquals(0, plannerCalls.size)
+        assertEquals("끝", spoken.last())
+    }
+
+    @Test
+    fun whatIsSaidWhileTheScreenIsOffCountsForTheNextAction() = runTest {
+        acts = { n -> if (n == 1) "click 5 5" else "done \"끝\"" }
+        lateinit var brain: SkydiveMobileBrain
+        screen = {
+            if (actionCalls.size == 1) brain.onSpeech("검색창도 눌러", 20.0, 21.0)
+            true
+        }
+        brain = brain()
+        brain.onSpeech("크롬 열어 줘", 0.0, 0.0)
+        advanceUntilIdle()
+        assertTrue("검색창도 눌러" in actionCalls[1].second)
+    }
+
+    @Test
+    fun aLockedPhoneTakesNoNewTaskByVoice() = runTest {
+        locked = true
+        val brain = brain()
+        brain.onSpeech("크롬 열어 줘", 0.0, 0.0)
+        advanceUntilIdle()
+        assertFalse(brain.isRunning())
+        assertEquals(0, actionCalls.size)
+        assertEquals(listOf("res:${R.string.brain_locked}"), spoken)
+        locked = false
+        brain.onSpeech("설정 열어 줘", 1.0, 1.0)
+        advanceUntilIdle()
+        assertTrue("설정 열어 줘" in actionCalls.single().second && "크롬" !in actionCalls.single().second)
     }
 
     @Test

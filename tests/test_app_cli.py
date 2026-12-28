@@ -73,6 +73,12 @@ def test_a_profile_is_made_changed_and_used_by_an_agent(app):
     assert app.saved["common_instructions"] == "" and app.saved["modes"][0]["common_instructions"] == "먼저 물어봐."
 
 
+def test_the_deepest_efforts_can_be_set(app):
+    for effort in ("xhigh", "max"):
+        assert app("profile", "set", "오푸스", "--effort", effort)["effort"] == effort
+        assert app.client._post_config.call_args.args[0]["effort"] == effort
+
+
 def test_a_profile_moved_to_another_server_does_not_take_its_key_along(app):
     assert app("profile", "set", "오푸스", "--url", "https://elsewhere.example/v1")["has_key"] is False
     payload = app.client._post_config.call_args.args[0]

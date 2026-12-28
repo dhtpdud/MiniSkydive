@@ -1104,6 +1104,7 @@ class SkydiveAppSession:
         if self.runtime._state != "running" and not self.crew.working:  # who works goes on showing it
             await self.emit("live.activity", who="user", active=True)
             await self.set_label("Listening")
+            await self.runtime.get_ready()
 
     def _after_wake_word(self, text: str) -> str | None:
         """What follows the wake word in `text`, or None if `text` does not call us."""
@@ -1901,6 +1902,11 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            await self.runtime.get_ready()
+            return
+
+        if etype == "input.text.begin":
+            await self.runtime.get_ready()
             return
 
         if etype == "media.monitor":

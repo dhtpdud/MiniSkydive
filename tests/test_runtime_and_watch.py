@@ -1081,6 +1081,96 @@ def test_full_wait_when_a_change_cannot_tell(monkeypatch, tmp_path, timeline, ho
     assert 0.38 <= waited < 0.6
 
 
+def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05, **agent):
+    """What is done of `reply`, and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
+    shown: list[tuple[float, int]] = [(0.0, 240)]
+
+    def thumbnail(_monitor=None) -> Image.Image:
+        return Image.new("L", (320, 180), [shade for at, shade in shown if time.monotonic() >= at][-1])
+
+    async def execute(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        ran.append(cmd.raw)
+        if cmd.raw in changes:
+            shown.append((time.monotonic() + after, 240 - 60 * len(shown)))
+        return ActionResult(command=cmd, ok=cmd.raw not in fails, error="no" if cmd.raw in fails else None)
+
+    class OneReplyLLM(_ToggleLLM):
+        async def stream_fast_action(self, messages):
+            self.fast_messages.append(list(messages))
+            yield reply if len(self.fast_messages) == 1 else 'done "ok"\n'
+
+        stream_deep_action = stream_fast_action
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", thumbnail)
+    cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(
+        **{"dry_run": False, "device_target": "windows", "post_action_settle_ms": 200, **agent}))
+    ran: list[str] = []
+    rt = SkyDiveRuntime(cfg, llm=(llm := OneReplyLLM()), asr=MockASR(), executor=CallbackExecutor(execute),
+                        history=HistoryStore(tmp_path, session_id="reply"),
+                        frame_provider=lambda seq: ScreenFrame(_total_steps_jpeg(), 800, 500, seq=seq))
+    assert asyncio.run(rt.submit_text("fill it in", wait=True))["status"] == "completed"
+    return ran[:-1], next(m["content"] for m in llm.fast_messages[1] if m["role"] == "assistant")
+
+
+_FORM = ["click 10 10", 'type "Kim"', "click 10 50", "press tab", 'type "Seoul"']
+
+
+def test_a_reply_of_several_commands_is_carried_out_in_order(monkeypatch, tmp_path):
+    ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join(_FORM))
+    assert ran == _FORM and "NOT carried out" not in seen
+
+
+@pytest.mark.parametrize("reply", [
+    ["scroll 10 10 0 -500"] * 3,  # zooming, a long list
+    ["press space", "press a", "press space"],  # a game
+    ["click 10 10", 'rhythm 90 860 d=410 f=470'],  # the click starts the song
+    ["stroke 10 10 90 90", "circle 50 50 20", "stroke 10 90 90 10"],
+    ["mouse_down 10 10", "move 50 50", "move 90 90", "mouse_up 90 90"],
+], ids=["scroll", "game", "rhythm", "drawing", "held"])
+def test_what_changes_the_screen_all_the_time_is_carried_out_to_its_end(monkeypatch, tmp_path, reply):
+    ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join(reply), changes=reply)
+    assert ran == reply and "NOT carried out" not in seen
+
+
+def test_the_mouse_button_is_let_go_whatever_failed(monkeypatch, tmp_path):
+    ran, _ = _carry_out(monkeypatch, tmp_path, "mouse_down 10 10\nmove 50 50\nmove 90 90\nmouse_up 90 90\nclick 5 5", fails=["move 50 50"])
+    assert ran == ["mouse_down 10 10", "move 50 50", "mouse_up 90 90"]
+
+
+@pytest.mark.parametrize("after", [0.0, 0.05], ids=["at-once", "later"])
+@pytest.mark.parametrize("reply, how, done", [
+    (_FORM, {"fails": _FORM[:1]}, 1),
+    (["click 10 10", 'say "Saved."', 'done "saved"'], {"fails": ["click 10 10"]}, 1),  # or the user is told that it worked
+    (_FORM, {"changes": _FORM[:1]}, 1),  # a dialog has come up over the other fields
+    (_FORM, {"changes": _FORM[1:2]}, 2),  # suggestions below the field
+    (["click 10 10", "wait 60", "click 10 50"], {"changes": ["click 10 10"]}, 1),  # `wait` never gets to the executor
+    (["scroll 10 10 0 500"] * 2 + ["click 10 50"], {"changes": ["scroll 10 10 0 500"]}, 2),
+    (["click 10 10"] * 2, {"changes": ["click 10 10"]}, 1),  # another button may be there now
+    (["hotkey ctrl+n", 'type "Kim"'], {"changes": ["hotkey ctrl+n"]}, 1),
+    (['open_app "Notepad"', "wait 60", 'type "Kim"'], {}, 1),
+], ids=["failed", "failed-say", "dialog", "suggestions", "wait", "scrolled", "same-click", "hotkey", "opened"])
+def test_a_reply_ends_where_the_screen_is_no_longer_the_one_it_was_made_for(monkeypatch, tmp_path, reply, how, done, after):
+    ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join(reply), after=after, **how)
+    real = [line for line in reply if not line.startswith("wait")]
+    assert ran == real[:done]
+    assert seen.startswith(reply[0]) and f"\n# `{real[done]}` and the lines after it were NOT carried out: " in seen
+
+
+def test_deep_mode_still_waits_for_the_result_of_its_move(monkeypatch, tmp_path):
+    t0 = time.monotonic()
+    ran, seen = _carry_out(monkeypatch, tmp_path, "click 10 10\nwait 700\n", changes=["click 10 10"], mode="deep")
+    assert ran == ["click 10 10"] and "NOT carried out" not in seen and time.monotonic() - t0 >= 0.7
+
+
+def test_several_commands_at_once_only_in_the_fast_mode_on_windows():
+    """Elsewhere nothing would notice between them that the screen has changed."""
+    assert "up to 6 in all" in _FAST_OUTPUT and all("exactly one GUI command" in rule for rule in (_ONE_OUTPUT, _DEEP_OUTPUT))
+    for target in ("macos", "windows", "linux", "android"):
+        prompt = build_system_prompt(target)
+        assert ("EXACTLY ONE** executable" in prompt, "What is hard to undo" in prompt) == ((False, True) if target == "windows" else (True, False))
+        assert "you emit ONE GUI command in a reply" in prompt.partition("3. `[MODE: DEEP_ACTION]`")[2]
+
+
 def test_click_waits_in_full_when_the_screen_cannot_be_read(monkeypatch, tmp_path):
     def locked(_monitor) -> Image.Image:
         raise RuntimeError("desktop is locked")
@@ -1490,7 +1580,7 @@ from PIL import Image
 
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent.prompts import build_system_prompt
-from skydive_agent.agent.runtime import _DEEP_OUTPUT, _FAST_OUTPUT, SkyDiveRuntime
+from skydive_agent.agent.runtime import _DEEP_OUTPUT, _FAST_OUTPUT, _ONE_OUTPUT, SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, LLMConfig, VADConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
@@ -1619,7 +1709,7 @@ def test_every_game_move_is_chosen_by_the_planner(tmp_path):
         assert "turn-based game or puzzle" in prompt and "`escalate \"my turn" in prompt
 
 
-def _run_keys(tmp_path, turns, screens, executor=None, **agent):
+def _run_keys(tmp_path, turns, screens, executor=None, tall=32, **agent):
     """`screens(n)`: where the game character stands after the nth screenshot."""
     async def _run():
         cfg = AppConfig(
@@ -1632,7 +1722,7 @@ def _run_keys(tmp_path, turns, screens, executor=None, **agent):
         def screen(seq):
             im = Image.new("RGB", (1280, 720), (30, 36, 48))
             x = screens(next(shots))
-            im.paste((230, 200, 40), (x, 600, x + 32, 632))  # as small as a character gets
+            im.paste((230, 200, 40), (x, 632 - tall, x + 32, 632))  # as small as a character gets
             im.save(buf := io.BytesIO(), format="JPEG", quality=65)
             return ScreenFrame(buf.getvalue(), 1280, 720, seq=seq)
 
@@ -1647,8 +1737,8 @@ def _run_keys(tmp_path, turns, screens, executor=None, **agent):
 
 
 def test_the_same_key_again_is_a_loop_only_if_the_screen_stays_the_same(tmp_path):
-    def checks(name, turns, screens):
-        return _run_keys(tmp_path / name, turns, screens)[1].checks
+    def checks(name, turns, screens, **how):
+        return _run_keys(tmp_path / name, turns, screens, **how)[1].checks
 
     moves, still = (lambda n: 40 + n * 30), (lambda n: 40)
     assert checks("moves", ["press right\n"] * 8, moves) == [9]  # only once all is done
@@ -1665,7 +1755,11 @@ def test_the_same_key_again_is_a_loop_only_if_the_screen_stays_the_same(tmp_path
     refused = CallbackExecutor(refuse)
     assert _run_keys(tmp_path / "refused", ["press right 20\n"] * 4, moves, refused)[1].checks == [2, 4, 5]
     changing = [f"press right {n}\n" for n in range(20, 50)]
-    assert _run_keys(tmp_path / "refused-12", changing, moves, refused)[1].checks == [12, 24, 31]
+    assert _run_keys(tmp_path / "refused-24", changing, moves, refused)[1].checks == [24, 31]
+    # A long page takes the same `scroll` many times, and its end is reached when nothing moves any more
+    assert checks("scroll", ["scroll 10 10 0 500\n"] * 8, moves, tall=200) == [9]
+    assert checks("scroll-end", ["scroll 10 10 0 500\n"] * 4, still, tall=200) == [2, 4, 5]
+    assert checks("scroll-spinner", ["scroll 10 10 0 500\n"] * 4, moves) == [2, 4, 5]  # something small moves beside it
     # A click repeats because it missed, whatever else moves on the screen
     assert checks("click", ["click 10 10\n"] * 4, moves) == [2, 4, 5]
     assert checks("click-key", ["click 10 10\n", "press down\n"] * 2, moves) == [4, 5]
@@ -1675,10 +1769,10 @@ def test_a_real_time_game_takes_several_keys_a_turn_and_is_seldom_interrupted(tm
     turn = "press right 20\npress space\npress left+space 10\n"
     res, llm = _run_keys(tmp_path / "game", [turn] * 80, lambda n: 40 + n * 13 % 1200)
     assert [a["raw"] for a in res["steps"][0]["actions"]] == turn.splitlines()
-    assert llm.checks == [36, 72, 81]  # not every 12 steps, but it never plays on unchecked for ever
+    assert llm.checks == [36, 72, 81]  # not every 24 steps, but it never plays on unchecked for ever
     # Ordinary keyboard work is checked as before
     res, llm = _run_keys(tmp_path / "work", ["press down\n"] * 30, lambda n: 40 + n * 13 % 1200)
-    assert llm.checks == [12, 24, 31]
+    assert llm.checks == [24, 31]
 
 
 def test_held_keys_are_followed_by_the_next_screenshot_without_a_pause(tmp_path):

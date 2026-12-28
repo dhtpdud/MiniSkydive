@@ -287,6 +287,143 @@ def test_claude_reply_that_was_all_thinking_is_asked_again_at_low_effort():
     assert [b["output_config"]["effort"] for b in fake.bodies] == ["high", "low"]
 
 
+@pytest.mark.parametrize("url, high, deepest", [("https://api.openai.com/v1", (16000, 6144), 32000),
+                                                ("https://api.anthropic.com/v1", (32000, 16000), 64000),
+                                                ("claude-code://local", (32000, 16000), 64000)])
+def test_the_deepest_efforts_get_more_room_and_time(url, high, deepest):
+    for effort, tokens, wait in (("high", high, 240), ("xhigh", (deepest, deepest), 600), ("max", (deepest, deepest), 600)):
+        waits = []
+
+        def reply(request):
+            waits.append(request.extensions["timeout"]["read"])
+            return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}], "type": "", "content": []})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+                llm = UnifiedDualModeLLM(_cfg(url, reflect_reasoning_effort=effort), http_client=http)
+                payloads = llm.build_fast_action_payload([], effort), llm.build_low_reflect_payload([])
+                assert [(p["reasoning_effort"], p["max_tokens"]) for p in payloads] == [(effort, n) for n in tokens]
+                await llm.reflect_low_thinking([{"role": "user", "content": "hi"}])
+                assert [c async for c in llm.stream_deep_action([{"role": "user", "content": "hi"}])] == []
+                assert llm.build_fast_action_payload([])["max_tokens"] < 16000  # one that hardly thinks is not affected
+
+        asyncio.run(run())
+        assert waits[-2:] == [wait, wait]
+    # A model on the user's own server would run out of its context
+    local = UnifiedDualModeLLM(_cfg("http://127.0.0.1:8000/v1", dialect="deepseek", reflect_reasoning_effort="max"))
+    assert local.build_low_reflect_payload([])["max_tokens"] == 6144
+    asyncio.run(local.aclose())
+
+
+def _refusing(refusal):
+    """A server that answers with the 400 text of `refusal(body)`, if any. Returns what it was sent, and a client for it."""
+    bodies = []
+
+    def reply(request):
+        if not request.content:
+            return httpx.Response(404)
+        bodies.append(body := json.loads(request.content))
+        if text := refusal(body):
+            return httpx.Response(400, json={"error": {"message": text}})
+        if body["stream"]:
+            return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "ok"}}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    return bodies, httpx.MockTransport(reply)
+
+
+async def _plan_and_act(transport, times=1, **cfg):
+    async with httpx.AsyncClient(transport=transport) as http:
+        llm = UnifiedDualModeLLM(_cfg("http://10.0.0.2:8000/v1", **{"reflect_reasoning_effort": "max", **cfg}), http_client=http)
+        for _ in range(times):
+            assert (await llm.reflect_low_thinking([{"role": "user", "content": "hi"}])).content == "ok"
+            assert "".join([c async for c in llm.stream_deep_action([{"role": "user", "content": "hi"}])]) == "ok"
+
+
+def test_a_chat_template_that_refuses_the_deepest_efforts_gets_a_lower_one():
+    def template(body):
+        effort = body["chat_template_kwargs"]["reasoning_effort"]
+        return f"Unsupported reasoning_effort: {effort}" if effort in ("max", "xhigh") else ""
+
+    bodies, transport = _refusing(template)
+    asyncio.run(_plan_and_act(transport, dialect="deepseek"))  # it says the effort nowhere else
+    assert [b["chat_template_kwargs"]["reasoning_effort"] for b in bodies] == ["max", "xhigh", "high", "high"]
+    bodies, transport = _refusing(lambda body: "Unsupported reasoning_effort")
+    with pytest.raises(RuntimeError, match="HTTP 400"):  # and not for ever
+        asyncio.run(_plan_and_act(transport, dialect="deepseek"))
+    assert len(bodies) == 3
+
+
+def test_an_answer_that_ran_out_of_tokens_is_not_asked_for_again_with_fewer():
+    bodies, transport = _refusing(lambda body: "Could not finish the message because max_tokens or model output limit was reached.")
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        asyncio.run(_plan_and_act(transport))
+    assert [b["max_tokens"] for b in bodies] == [32000]
+
+
+@pytest.mark.parametrize("name", ["max_tokens", "max_completion_tokens"])
+def test_a_server_that_does_not_allow_so_many_tokens_gets_fewer(name):
+    def size(body):
+        if name not in body:
+            return "Use max_completion_tokens instead"
+        return f"{name} is too large: this model supports at most 16384 completion tokens" if body[name] > 16384 else ""
+
+    bodies, transport = _refusing(size)
+    asyncio.run(_plan_and_act(transport, times=2))
+    assert [b[name] for b in bodies if name in b][-4:] == [16000] * 4
+    assert {b["reasoning_effort"] for b in bodies} == {"max"}
+    assert len(bodies) == 4 + (1 if name == "max_tokens" else 2)
+
+
+@pytest.mark.parametrize("text, lost, effort", [
+    ("Failed to deserialize the JSON body: reasoning_effort: unknown variant `max`", set(), "xhigh"),
+    ("temperature is not supported with reasoning models", {"temperature"}, "max"),
+])
+def test_a_refusal_costs_only_the_field_that_it_names(text, lost, effort):
+    bodies, transport = _refusing(lambda body: text if body["reasoning_effort"] == "max" and (not lost or lost & set(body)) else "")
+    asyncio.run(_plan_and_act(transport))
+    assert bodies[1]["reasoning_effort"] == effort and set(bodies[0]) - set(bodies[1]) == lost
+
+
+@pytest.mark.parametrize("dialect", ["openai", "qwen4"])
+@pytest.mark.parametrize("refused, used", [(["max"], "xhigh"), (["xhigh"], "max"), (["max", "xhigh"], "high"), (None, None)])
+def test_an_effort_that_a_model_refuses_becomes_the_next_lower_one(refused, used, dialect):
+    messages = [{"role": "user", "content": "hi"}]
+
+    async def run(srv):
+        llm = UnifiedDualModeLLM(_cfg(srv.url, dialect=dialect, reflect_reasoning_effort="max"))
+        try:
+            for _ in range(2):
+                assert "".join([c async for c in llm.stream_deep_action(messages)]) == srv.reply
+                assert (await llm.reflect_low_thinking(messages)).content == srv.reply
+        finally:
+            await llm.aclose()
+
+    with FakeServer({"reasoning_effort": refused, "max_tokens": None if dialect == "openai" else []}) as srv:
+        asyncio.run(run(srv))
+        *tries, a, b, c, d = srv.chats()
+        assert [x.get("reasoning_effort") for x in (a, b, c, d)] == [used] * 4
+        assert len(tries) == (dialect == "openai") + {"xhigh": 1, "max": 0, "high": 2, None: 3}[used]  # each is refused only once
+        if dialect == "openai":
+            room = 32000 if used in ("max", "xhigh") else 16000
+            assert [x["max_completion_tokens"] for x in (a, b, c, d)] == [room] * 4
+        elif used:
+            assert {x["chat_template_kwargs"]["reasoning_effort"] for x in (a, b, c, d)} == {used}
+
+
+def test_a_warm_up_stays_small_at_the_deepest_effort():
+    with FakeServer() as srv:
+        llm = UnifiedDualModeLLM(_cfg(srv.url, dialect="deepseek", reflect_reasoning_effort="max"))
+        llm._supports_template_kwargs = lambda: False  # as on a hosted server with the dialect that is set at first
+
+        async def run():
+            await llm.prefill_cache([{"role": "user", "content": "hi"}])
+            await llm.aclose()
+
+        asyncio.run(run())
+        assert [b["max_tokens"] for b in srv.chats()] == [1, 1]
+
+
 def test_each_role_thinks_at_its_own_effort():
     def sent(url, dialect="openai", effort="high"):
         llm = UnifiedDualModeLLM(_cfg(url, dialect=dialect, reflect_reasoning_effort=effort))

@@ -15,6 +15,7 @@ os.environ["SKYDIVE_TASK_ROUTES"] = os.path.join(tempfile.mkdtemp(), "task_route
 os.environ["SKYDIVE_NOTES_DIR"] = tempfile.mkdtemp()
 
 import pytest  # noqa: E402
+from PIL import Image  # noqa: E402
 
 from skydive_agent.actions import windows_executor  # noqa: E402
 from skydive_agent.agent_screen import AgentScreen, browser  # noqa: E402
@@ -51,6 +52,8 @@ def nothing_real(request, monkeypatch):
     monkeypatch.setattr(AgentScreen, "start", no_screen)
     monkeypatch.setattr("skydive_agent.api.skydive_session.Alone", _Straight)
     monkeypatch.setattr("skydive_agent.api.skydive_session.UsersDesk", lambda: None)
+    # Something that moves on the developer's screen would stop a reply halfway
+    monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", lambda *_: Image.new("L", (64, 36)))
     # One monitor, however many this machine has. tests/test_several_monitors.py has more
     monkeypatch.setattr(windows_executor, "get_windows_virtual_bounds", lambda: windows_executor.get_windows_primary_bounds())
 

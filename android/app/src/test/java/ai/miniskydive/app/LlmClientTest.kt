@@ -65,6 +65,88 @@ class LlmClientTest {
     }
 
     @Test
+    fun anEffortThatTheModelRefusesBecomesTheNextLowerOne() {
+        for ((refused, used, tokens) in listOf(
+            Triple(setOf("max"), "xhigh", 32000), Triple(setOf("xhigh"), "max", 32000), Triple(setOf("max", "xhigh"), "high", 16000),
+            Triple(setOf("max", "xhigh", "high"), "", 16000),
+        )) {
+            requests.clear()
+            val client = client { body ->
+                when {
+                    body.has("max_tokens") -> Triple(400, "application/json", """{"error": {"message": "Use max_completion_tokens instead"}}""")
+                    body.optString("reasoning_effort") in refused ->
+                        Triple(400, "application/json", """{"error": {"message": "bad reasoning_effort"}}""")
+                    else -> Triple(200, "application/json", chat("{}"))
+                }
+            }
+            val llm = LlmConfig("https://api.openai.com/v1", "m", "key", effort = "max")
+            repeat(2) {
+                assertEquals("{}", client.reflect(llm, messages))
+                assertEquals(used, requests.last().second.optString("reasoning_effort"))
+                assertEquals(tokens, requests.last().second.getInt("max_completion_tokens"))
+            }
+            val refusals = 1 + if (used == "max") 0 else refused.size
+            assertEquals("each is refused only once", refusals + 2, requests.size)
+        }
+    }
+
+    @Test
+    fun aChatTemplateThatRefusesTheDeepestEffortsGetsALowerOne() {
+        val client = client { body ->
+            val effort = body.getJSONObject("chat_template_kwargs").getString("reasoning_effort")
+            if (effort == "high") Triple(200, "application/json", chat("{}"))
+            else Triple(400, "application/json", """{"error": {"message": "Unsupported reasoning_effort: $effort"}}""")
+        }
+        assertEquals("{}", client.reflect(LlmConfig("http://10.0.0.2:8000/v1", "m", dialect = "deepseek", effort = "max"), messages))
+        assertEquals(3, requests.size)
+    }
+
+    @Test
+    fun aServerThatDoesNotAllowSoManyTokensGetsFewer() {
+        val client = client { body ->
+            if (body.getInt("max_tokens") <= 16384) Triple(200, "application/json", chat("{}"))
+            else Triple(400, "application/json", """{"error": {"message": "max_tokens is too large, at most 16384 completion tokens"}}""")
+        }
+        repeat(2) { assertEquals("{}", client.reflect(LlmConfig("https://api.example.com/v1", "m", "key", effort = "max"), messages)) }
+        assertEquals(listOf(32000, 16000, 16000), requests.map { it.second.getInt("max_tokens") })
+        assertEquals("max", requests.last().second.getString("reasoning_effort"))
+    }
+
+    @Test
+    fun anAnswerThatRanOutOfTokensIsNotAskedForAgainWithFewer() {
+        val client = client { Triple(400, "application/json", """{"error": {"message": "Could not finish the message because max_tokens or model output limit was reached."}}""") }
+        repeat(2) {
+            assertThrows(IOException::class.java) { client.reflect(LlmConfig("https://api.example.com/v1", "m", "key", effort = "max"), messages) }
+        }
+        assertEquals(listOf(32000, 32000), requests.map { it.second.getInt("max_tokens") })
+    }
+
+    @Test
+    fun aRefusalCostsOnlyTheFieldThatItNames() {
+        val client = client { body ->
+            if (body.getString("reasoning_effort") != "max") Triple(200, "application/json", chat("{}"))
+            else Triple(400, "application/json", """{"error": {"message": "Bad JSON body: reasoning_effort: unknown variant max"}}""")
+        }
+        client.reflect(LlmConfig("https://api.example.com/v1", "m", "key", effort = "max"), messages)
+        assertTrue(requests.last().second.has("response_format"))
+    }
+
+    @Test
+    fun theDeepestEffortsGetMoreRoom() {
+        fun tokens(url: String, effort: String, dialect: String = "openai") = LlmConfig(url, "m", "key", dialect, effort).let {
+            listOf(OpenAICompatibleClient.actionPayload(it, messages), OpenAICompatibleClient.reflectPayload(it, messages))
+                .map { sent -> sent.getInt("max_tokens") }
+        }
+        for (effort in listOf("xhigh", "max")) {
+            assertEquals(listOf(64000, 64000), tokens("https://api.anthropic.com/v1", effort))
+            assertEquals(listOf(32000, 32000), tokens("https://api.openai.com/v1", effort))
+        }
+        assertEquals(listOf(32000, 16000), tokens("https://api.anthropic.com/v1", "high"))
+        assertEquals(listOf(16000, 6144), tokens("https://api.openai.com/v1", "high"))
+        assertEquals("the user's own server", tokens("http://10.0.0.2:8000/v1", "high", "qwen4"), tokens("http://10.0.0.2:8000/v1", "max", "qwen4"))
+    }
+
+    @Test
     fun anErrorThatIsNotAboutAFieldIsReportedWithoutTheKey() {
         val client = client { Triple(401, "application/json", """{"error": {"message": "Incorrect API key: sk-123"}}""") }
         val error = assertThrows(IOException::class.java) { client.reflect(LlmConfig("https://api.openai.com/v1", "m", "sk-123"), messages) }

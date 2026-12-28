@@ -92,7 +92,7 @@ class LLMConfig:
     timeout_s: float = 60.0
     action_max_tokens: int = 4096  # Room for a picture of about 60 strokes; ordinary actions stop far earlier
     reflect_max_tokens: int = 6144
-    reflect_reasoning_effort: str = "low"  # "none" (off, or "low" where it cannot be turned off) | low | medium | high
+    reflect_reasoning_effort: str = "low"  # "none" (off; "low" where it cannot be turned off, with Sonnet 5.6 also asked to hardly think) | low | medium | high | xhigh | max
     reflect_effort_int: int | None = 25
     instructions: str = ""  # The user's own words for this model, after the system prompt
     web_search: bool = False  # Let Claude search the web on Anthropic's servers; other servers ignore it
@@ -221,7 +221,7 @@ class ModeProfile:
 @dataclass
 class AgentConfig:
     max_steps_per_task: float = math.inf  # No limit: a task goes on while the planner says work is left
-    fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
+    fast_burst_max_steps: int = 24  # Fast closed-loop steps before escalating to slow planner/verifier
     mode: str = "normal"  # "normal" (`llm.fast` acts, `llm` plans and checks) | "deep" (`llm` picks every action)
     common_instructions: str = ""  # The user's own words for every model
     own_screen: bool = True  # An agent that needs a mouse and keyboard may open the AI's own screen for it (Windows)

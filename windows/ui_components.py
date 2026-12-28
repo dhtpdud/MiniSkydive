@@ -35,6 +35,7 @@ from skydive_agent.actions.windows_executor import (
     windows_monitor_at,
 )
 from skydive_agent.llm.claude_code import is_claude_code
+from skydive_agent.llm.client import thinks_least
 from skydive_agent.llm.providers import EFFORTS, PRESETS, Preset, url_origin
 
 KEY_COLOR = "#010203"
@@ -527,7 +528,7 @@ class RichWindowsUIMixin:
         for widget in (self.entry, self._placeholder):  # hovering opened the bar without taking the focus
             widget.bind("<Button-1>", lambda _e: self.entry.focus_force())
         self.entry.bind("<Return>", self._rich_submit_entry)
-        self.entry.bind("<FocusIn>", lambda _e: self._redraw_rich_bar())
+        self.entry.bind("<FocusIn>", self._begin_to_type)
         self.entry.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
         self._draft.trace_add("write", lambda *_: self._redraw_rich_bar())
         self._glint_timer = None
@@ -923,6 +924,10 @@ class RichWindowsUIMixin:
         text = self._draft.get().strip()
         if text and self._send_task(text):
             self._draft.set("")
+
+    def _begin_to_type(self, _event):
+        self._redraw_rich_bar()
+        self._post_net("json", {"type": "input.text.begin", "data": {}})  # the AI's program can start meanwhile
 
     def _send_task(self, text):
         if self._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
@@ -2527,10 +2532,16 @@ class RichWindowsUIMixin:
         self._button(row, t("btn_models"), lambda: self._probe("models"), kind="link").pack(side="right", padx=(sp(6), 0))
         self._combo(row, self._models, variable=f["model"])
         if not realtime:
-            # Claude and Gemini cannot turn thinking off.
+            # Claude and Gemini cannot turn thinking off. One of them can be asked to hardly think
             always = is_claude_code(url) or "api.anthropic.com" in url or "generativelanguage.googleapis.com" in url
-            effort = "low" if always and f["effort"].get() == "none" else f["effort"].get()
-            self._segmented(titled(group, "lbl_effort"), [(e, t("effort_" + e)) for e in EFFORTS[always:]], effort, pick("effort"))
+            if always and f["effort"].get() == "none" and not thinks_least(url, f["model"].get()):
+                f["effort"].set("low")  # as shown: or it would turn into the least once such a model is chosen
+            for least in (False, True):
+                part = self._part_while(group, "model", lambda least=least: thinks_least(url, f["model"].get()) == least)
+                self._frame(part).pack()  # so that the row draws a line above itself
+                choices = [(e, t("effort_least" if least and e == "none" else "effort_" + e)) for e in EFFORTS[always and not least:]]
+                effort = f["effort"].get()
+                self._segmented(titled(part, "lbl_effort"), choices, effort if effort in dict(choices) else "low", pick("effort"))
         if "api.anthropic.com" in url:  # searches on its own servers
             self._segmented(titled(group, "lbl_web_search"), [("0", t("opt_off")), ("1", t("opt_on"))],
                             f["web_search"].get(), pick("web_search"))

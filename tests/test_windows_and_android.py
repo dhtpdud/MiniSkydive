@@ -403,7 +403,9 @@ def test_android_screencap_shell_fallback_and_live_hotswitch_no_desktop_ink(tmp_
         async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
             self.turn += 1
             if self.turn == 1:
-                yield 'open_app "微信"\nclick 288 640\ntype "你好MiniSkydive"\ncircle 288 640 60\npress back\n'
+                yield 'open_app "微信"\n'  # it has to see the app before it goes on
+            elif self.turn == 2:
+                yield 'click 288 640\ntype "你好MiniSkydive"\ncircle 288 640 60\npress back\n'
             else:
                 yield 'done "ok"\n'
 
