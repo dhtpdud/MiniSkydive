@@ -1036,7 +1036,7 @@ class SkydiveAppSession:
         self._fresh_frame_futures[req_id] = fut
         try:
             await self.emit("media.frame.request", request_id=req_id)
-            # Where a page with secrets was scrolled, only a wait of half a second tells where they are now (`secret_cover.py`)
+            # It can take most of a second until it is sure where secrets are on a page that has moved (`secret_cover.py`)
             hides = self.runtime.cfg.agent.hide_secrets and self._resolved_target() == "windows"
             fresh = await asyncio.wait_for(fut, timeout=1.8 if hides else 0.9)
             await self.emit(

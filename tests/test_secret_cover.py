@@ -34,7 +34,7 @@ def screen(monkeypatch):
 
     def look():
         s.now += 0.02
-        return secret_cover.cover(lambda: s.shown(s.now), SCREEN)
+        return secret_cover.cover(lambda: s.shown(s.now), lambda full: full, SCREEN)
 
     s.look = look
     monkeypatch.setattr(secret_cover, "time", types.SimpleNamespace(monotonic=lambda: s.now, sleep=sleep))
@@ -85,14 +85,17 @@ def test_a_secret_is_black_and_the_rest_is_as_it_was(screen):
     im = screen.look()
     assert not _count(im, PINK) and im.getpixel((150, 110)) == BLACK
     assert im.crop((0, 130, 400, 300)).tobytes() == _page(100).crop((0, 130, 400, 300)).tobytes()
+    screen.now += 5  # until then the place counts as new
+    screen.look()
     asked = screen.asked
     assert screen.look().tobytes() == im.tobytes() and screen.asked == asked  # nothing has changed, so nobody is asked
 
 
+@pytest.mark.parametrize("every", [0.5, 1.7])
 @pytest.mark.parametrize("wait", [0.02, 0.1, 0.2, 0.3, 0.45, 0.6])
 @pytest.mark.parametrize("last_s", [0.0, 0.25, 0.9])
-def test_no_secret_shows_while_a_page_is_scrolled(screen, wait, last_s):
-    """As in Chrome: the places are told every half second, however long the page has been moving."""
+def test_no_secret_shows_while_a_page_is_scrolled(screen, every, wait, last_s):
+    """As in Chrome: the places are told every half second, however long the page has been moving. On a slow PC it is still less often."""
     screen.look()
     began = screen.now
 
@@ -100,13 +103,66 @@ def test_no_secret_shows_while_a_page_is_scrolled(screen, wait, last_s):
         return round(100 + 90 * (min(1.0, (t - began) / last_s) if last_s else t > began))
 
     screen.shown = lambda t: _page(top(t))
-    screen.told = lambda t: [_field(top(began + (t - began) // 0.5 * 0.5)), PAGE]
+    screen.told = lambda t: [_field(top(began + (t - began) // every * every)), PAGE]
     screen.now += wait
     while screen.now < began + 2.5:
+        before = screen.now
         im = screen.look()
-        assert not _count(im, PINK)
+        assert not _count(im, PINK) and _count(im, BLACK) < 9000  # only the field
+        assert screen.now - before < 0.1  # nobody waits
         screen.now += 0.1
-    assert im.getpixel((150, 200)) == BLACK and _count(im, BLACK) < 9000  # in the end only the field
+    assert im.getpixel((150, 200)) == BLACK
+
+
+def test_without_text_to_go_by_time_tells(screen):
+    def blank(y):
+        im = Image.new("RGB", SCREEN[2:], "white")
+        ImageDraw.Draw(im).rectangle((50, y, 249, y + 19), fill=PINK)
+        return im
+
+    screen.shown = lambda t: blank(100)
+    screen.look()
+    began = screen.now
+    screen.shown = lambda t: blank(190)
+    screen.told = lambda t: [_field(190 if t > began + 0.5 else 100), PAGE]
+    im = screen.look()
+    assert not _count(im, PINK) and _count(im, BLACK) < 9000 and screen.now - began > 0.5
+
+
+def test_a_page_is_scrolled_behind_another_window(screen):
+    def shown(y):
+        im = _page(y)
+        im.paste("lime", (0, 60, 400, 150))
+        return im
+
+    screen.windows = [Window(2, 2, (0, 60, 400, 90)), Window(1, 1, SCREEN)]
+    screen.shown = lambda t: shown(100)  # hidden by the other window
+    screen.look()
+    screen.shown = lambda t: shown(190)
+    im = screen.look()  # Windows still tells the old place
+    assert not _count(im, PINK) and _count(im, (0, 255, 0)) == 400 * 90
+
+
+def test_how_far_a_page_was_scrolled():
+    def lines(texts, skip=0, box=None):
+        im = Image.new("RGB", (120, 300), "white")
+        for i, text in enumerate(texts):
+            ImageDraw.Draw(im).text((5, 20 * i - skip), text, fill="black")
+        if box:
+            im.paste(*box)
+        return im
+
+    texts, header = [f"{i * 7919 % 1000} {i}" for i in range(40)], ("navy", (0, 0, 120, 30))
+    scrolled = secret_cover._scrolled
+    assert scrolled(lines(texts), lines(texts, 73), 100, 120, []) == -73 and scrolled(lines(texts, 73), lines(texts), 100, 120, []) == 73
+    assert scrolled(lines(texts, 0, header), lines(texts, 40, header), 100, 120, []) == -40  # the header stays
+    assert scrolled(lines(texts), lines(texts, 0, ("red", (0, 102, 120, 118))), 100, 120, []) == 0  # something typed into the field
+    assert scrolled(lines(["same"] * 40), lines(["same"] * 40, 30), 100, 120, []) is None
+    assert scrolled(lines(texts), lines(texts[::-1]), 100, 120, []) is None
+    # Only the part with the field was scrolled
+    part = lines(texts)
+    part.paste(lines(texts, 7).crop((0, 60, 120, 160)), (0, 60))
+    assert scrolled(lines(texts), part, 100, 120, []) is None
 
 
 def test_a_field_scrolled_in_is_hidden(screen):
@@ -157,7 +213,7 @@ def test_nothing_is_looked_for_if_the_user_does_not_want_it(monkeypatch):
     monkeypatch.setattr(win, "_display", lambda bounds: SCREEN)
     monkeypatch.setattr(win, "_grab_without_overlays", lambda bounds: _page(100))
     asked = []
-    monkeypatch.setattr(secret_cover, "cover", lambda take, display: asked.append(display) or take())
+    monkeypatch.setattr(secret_cover, "cover", lambda take, shrink, display: asked.append(display) or shrink(take()))
     win.capture_windows_screen(hide_secrets=False)
     assert not asked
     win.capture_windows_screen()

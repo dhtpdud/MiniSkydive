@@ -1076,9 +1076,9 @@ def capture_windows_screen(
 
         if rgb is None:
             rgb = _grab_display(display)
-        if edit is not None:
-            rgb = edit(rgb)
+        return rgb if edit is None else edit(rgb)
 
+    def shrink(rgb: Image.Image) -> Image.Image:
         pw, ph = rgb.size
         longest = max(pw, ph)
         if 0 < max_edge < longest:
@@ -1089,9 +1089,9 @@ def capture_windows_screen(
     if hide_secrets:
         from .secret_cover import cover  # which needs this module
 
-        rgb = cover(take, display)
+        rgb = cover(take, shrink, display)
     else:
-        rgb = take()
+        rgb = shrink(take())
 
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
