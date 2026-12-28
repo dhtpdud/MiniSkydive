@@ -81,6 +81,9 @@ class AgentTeam(
     /** The user went on speaking: stops what was begun for the first part of `request`. */
     fun takeBack(request: String) = end(orders.filter { request.startsWith(it.request.trimEnd('.', '。', ' ')) })
 
+    /** What is being done, by request, and how to end it. */
+    fun underway(): List<Pair<String, () -> Unit>> = orders.map { order -> order.request to { end(listOf(order)) } }
+
     private fun end(some: List<Order>) {
         val everything = some.size == orders.size
         some.forEach { it.job.cancel() }
@@ -152,17 +155,20 @@ class AgentTeam(
         "($outcome) ${flat(job)} => ${flat(said.joinToString(" / ")).take(4000).ifEmpty { "no report" }}"
     }
 
-    /** For the instructions of the one who can call the helpers. */
-    fun prompt(): String {
+    private fun ai(p: LlmProfile) = "`${p.name}` (${p.model})"
+
+    /** Those that can be given a job, one per line. */
+    fun agents(): String {
         val s = settings()
-        fun ai(p: LlmProfile) = "`${p.name}` (${p.model})"
-        val agents = (s.agents + made.values).joinToString("") { a ->
+        return (s.agents + made.values).joinToString("") { a ->
             val how = if (a.deep || s.planningOf(a) == s.actingOf(a)) "${ai(s.actingOf(a))} alone"
             else "${ai(s.actingOf(a))} acts, ${ai(s.planningOf(a))} plans and checks"
             "\n  - `${a.name}`${if (a.id == s.agent.id) " (you)" else ""}: $how${if (a.useFor.isEmpty()) "" else ". For: ${a.useFor}"}"
         }
-        return RULES.replace("__MOST__", most.toString()).replace("__AGENTS__", agents).replace("__AIS__", s.profiles.joinToString { ai(it) })
     }
+
+    /** For the instructions of the one who can call the helpers. */
+    fun prompt() = RULES.replace("__MOST__", most.toString()).replace("__AGENTS__", agents()).replace("__AIS__", settings().profiles.joinToString { ai(it) })
 
     companion object {
         /** The planners' own agents, by name, for as long as the app runs. The user can keep them in the settings. */

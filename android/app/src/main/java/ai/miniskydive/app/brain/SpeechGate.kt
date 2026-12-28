@@ -137,13 +137,18 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         return Heard.Command(whole, continued)
     }
 
-    /** The command that [judge] would find in `said` if it ended here, without keeping anything. Null = there is none, or a running task takes it. */
-    fun peek(said: String, startedAt: Double, running: Boolean): Heard.Command? {
+    /** What of `said` is for the assistant, and whether it was called by the wake word in it. Null = nothing so far. */
+    fun meant(said: String): Pair<String, Boolean>? {
         val cfg = settings()
         val parts = if (cfg.wakeEnabled) splitWakeWord(said.trim(), cfg.wakeWords) else null
         val addressed = parts != null && (!isAwake || isVoiceFiller(parts.first))
         val text = if (addressed) parts!!.second else said.trim()
-        if (!addressed && !isAwake || isVoiceFiller(text)) return null
+        return if (!addressed && !isAwake || isVoiceFiller(text)) null else text to addressed
+    }
+
+    /** The command that [judge] would find in `said` if it ended here, without keeping anything. Null = there is none, or a running task takes it. */
+    fun peek(said: String, startedAt: Double, running: Boolean): Heard.Command? {
+        val (text, addressed) = meant(said) ?: return null
         val whole = if (addressed) text else withPrevious(text, startedAt)
         return if (running && whole == text) null else Heard.Command(whole, continued = whole != text)
     }

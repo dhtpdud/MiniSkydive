@@ -56,6 +56,9 @@
     <string name="brain_model_not_configured">First enter an API address and a model in the MiniSkydive settings</string>
     <string name="brain_capture_failed">Cannot see the screen. First turn on the MiniSkydive accessibility service</string>
     <string name="brain_watch_over">I have stopped watching the screen for: %1$s</string>
+    <string name="brain_does_next">⏭ Will do this next: %1$s</string>
+    <string name="brain_looks_up">⚙ I will look that up meanwhile and tell you</string>
+    <string name="brain_task_dropped">Dropped that task</string>
     <string name="brain_screen_was_off">The screen was off for too long, so I could not check whether the task is done. Please say it again if something is left</string>
     <string name="brain_locked">I start no new task while the phone is locked. Unlock it and say it again</string>
     <string name="brain_done">Done: %1$s</string>
@@ -122,6 +125,7 @@
     <string name="desc_use_for">The default agent reads this when it chooses an agent for a job.</string>
     <string name="state_watching">watching the screen</string>
     <string name="state_helpers">%1$d working in the background</string>
+    <string name="state_waiting">%1$d waiting</string>
     <string name="lbl_edited_agent">Agent to edit</string>
     <string name="mark_default">(default)</string>
     <string name="btn_add_agent">Add agent</string>
