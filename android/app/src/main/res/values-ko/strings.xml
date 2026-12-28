@@ -29,6 +29,7 @@
     <string name="bubble_voice">음성: %1$s</string>
     <string name="notification_channel">MiniSkydive 실시간 음성 도우미</string>
     <string name="notification_text">캡슐 실행 중 · 언제든지 중지하거나 종료할 수 있습니다</string>
+    <string name="notification_waiting">10분 안에 화면을 켜고 잠금을 풀면 작업을 이어서 합니다</string>
     <string name="notification_stop">작업 중지</string>
     <string name="notification_exit">캡슐 종료</string>
     <string name="bubble_need_mic">MiniSkydive 앱에서 마이크 권한을 먼저 허용해 주세요</string>
@@ -51,6 +52,8 @@
     <string name="brain_model_error">모델 호출 오류: %1$s</string>
     <string name="brain_model_not_configured">MiniSkydive 설정에서 API 주소와 모델을 먼저 입력해 주세요</string>
     <string name="brain_capture_failed">화면을 캡처할 수 없습니다. MiniSkydive 접근성 서비스를 먼저 켜 주세요</string>
+    <string name="brain_screen_was_off">화면이 오래 꺼져 있어 작업을 마쳤는지 확인하지 못했습니다. 남은 일이 있으면 다시 말해 주세요</string>
+    <string name="brain_locked">잠긴 동안에는 새 작업을 시작하지 않습니다. 잠금을 풀고 다시 말해 주세요</string>
     <string name="brain_done">완료: %1$s</string>
     <string name="lbl_profile">편집할 프로필</string>
     <string name="btn_add_profile">프로필 추가…</string>

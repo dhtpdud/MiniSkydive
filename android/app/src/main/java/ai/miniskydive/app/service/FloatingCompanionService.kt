@@ -14,6 +14,7 @@ import ai.miniskydive.app.ui.Box
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.MainActivity
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,6 +31,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -42,6 +45,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 class FloatingCompanionService : Service(), ExecutorBridge {
@@ -71,12 +75,21 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     /** More than 0 while the assistant itself touches the screen. */
     private var agentTouches = 0
 
+    private val power by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
+    private val keyguard by lazy { getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager }
+
+    /** Lets the AI finish its answer after the user has turned the screen off. */
+    private val cpuLock by lazy {
+        power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "miniskydive:task").apply { setReferenceCounted(false) }
+    }
+
     @Volatile
     private lateinit var settings: AgentSettings
 
     private val idleCheck = object : Runnable {
         override fun run() {
             brain.sleepIfIdle(voiceController.isBusy)
+            if (!screenUsable()) screenWentOff = true
             mainHandler.postDelayed(this, 500L)
         }
     }
@@ -164,6 +177,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()
+        cpuLock.release()
         removeOverlayWindows()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -178,6 +192,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         mainHandler.removeCallbacksAndMessages(null)
         voiceController.release()
         brain.shutdown()
+        cpuLock.release()
         removeOverlayWindows()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -191,7 +206,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(text: Int = R.string.notification_text, update: Boolean = false) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -222,13 +237,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.notification_text))
+            .setContentText(getString(text))
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, getString(R.string.notification_stop), interruptIntent).build())
             .addAction(Notification.Action.Builder(null, getString(R.string.notification_exit), stopIntent).build())
             .setOngoing(true)
             .build()
 
+        if (update) return nm.notify(NOTIF_ID, notif)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission()) {
             try {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -574,20 +590,49 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         hideBubbleRunnable?.let { mainHandler.removeCallbacks(it) }
         card.text = message
         card.visibility = View.VISIBLE
-        val r = Runnable { card.visibility = View.GONE }
+        var left = autoHideMs // of the time in which somebody can see it
+        val r = object : Runnable {
+            override fun run() {
+                left = if (screenUsable()) left - 500L else autoHideMs
+                if (left > 0) mainHandler.postDelayed(this, 500L) else card.visibility = View.GONE
+            }
+        }
         hideBubbleRunnable = r
-        mainHandler.postDelayed(r, autoHideMs)
+        mainHandler.postDelayed(r, 500L)
     }
 
     // MARK: - ExecutorBridge
 
+    override val isLocked get() = keyguard.isKeyguardLocked
+
+    override var screenWentOff = false
+        get() = field || !screenUsable()
+        private set
+
+    private fun screenUsable() = power.isInteractive && !isLocked
+
+    override suspend fun awaitScreen(): Boolean {
+        if (screenUsable()) return true
+        val since = SystemClock.elapsedRealtime()
+        promoteToForeground(R.string.notification_waiting, update = true)
+        try {
+            while (!screenUsable()) delay(500L)
+        } finally {
+            if (isRunningService) promoteToForeground(update = true) // else it would bring back what the exit has removed
+        }
+        delay(700L) // for the app behind the lock screen to be drawn
+        return SystemClock.elapsedRealtime() - since < GOES_ON_WITHIN_MS
+    }
+
     override suspend fun captureScreen(): ScreenSnapshot? {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return null
+        screenWentOff = false
         return svc.captureScreenSnapshot()
     }
 
     override suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean {
         val svc = MiniSkydiveAccessibilityService.activeInstance ?: return false
+        if (!screenUsable()) return false // or it would act on the lock screen
         agentTouches++
         try {
             return svc.performCommand(cmd, snapshot) { px, py ->
@@ -614,6 +659,9 @@ class FloatingCompanionService : Service(), ExecutorBridge {
 
     override fun onStateChanged(state: BrainState) {
         mainHandler.post {
+            val busy = state == BrainState.WORKING || state == BrainState.PLANNING
+            rootContainer?.keepScreenOn = busy
+            if (busy) cpuLock.acquire(CPU_LOCK_MS) else cpuLock.release()
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
                 BrainState.LISTENING -> Triple(getString(R.string.state_listening), "#10B981", "#10B981")
@@ -626,11 +674,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             badge.text = title
             badge.setTextColor(Color.parseColor(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
-            stopButton?.visibility = if (state == BrainState.WORKING || state == BrainState.PLANNING) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+            stopButton?.visibility = if (busy) View.VISIBLE else View.GONE
         }
     }
 
@@ -655,6 +699,13 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     companion object {
         private const val CHANNEL_ID = "miniskydive_companion"
         private const val NOTIF_ID = 8790
+
+        /** Longer than any answer of the AI takes, see `mostPatientClient`. */
+        private const val CPU_LOCK_MS = 15 * 60_000L
+
+        /** After more than this the user has something else in mind when they unlock the phone. */
+        private const val GOES_ON_WITHIN_MS = 10 * 60_000L
+
         const val ACTION_STOP_SERVICE = "ai.miniskydive.app.STOP_COMPANION"
         const val ACTION_INTERRUPT_TASK = "ai.miniskydive.app.INTERRUPT_TASK"
         const val ACTION_ENROLL_VOICE = "ai.miniskydive.app.ENROLL_VOICE"

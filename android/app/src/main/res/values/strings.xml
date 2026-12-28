@@ -30,6 +30,7 @@
     <string name="bubble_voice">语音: %1$s</string>
     <string name="notification_channel">MiniSkydive 实时语音助手</string>
     <string name="notification_text">悬浮胶囊运行中 · 点击可随时停止或退出</string>
+    <string name="notification_waiting">10 分钟内点亮并解锁屏幕，将继续当前任务</string>
     <string name="notification_stop">停止操作</string>
     <string name="notification_exit">退出悬浮窗</string>
     <string name="bubble_need_mic">请先在 MiniSkydive 主界面授予麦克风权限</string>
@@ -52,6 +53,8 @@
     <string name="brain_model_error">调用模型出错：%1$s</string>
     <string name="brain_model_not_configured">请先在 MiniSkydive 设置中填写接口地址与模型</string>
     <string name="brain_capture_failed">无法截取当前屏幕，请先开启 MiniSkydive 无障碍控屏服务</string>
+    <string name="brain_screen_was_off">屏幕关闭太久，无法确认任务是否已完成。如还有未完成的事，请再说一遍</string>
+    <string name="brain_locked">锁屏时不会开始新任务，请解锁后再说一遍</string>
     <string name="brain_done">已完成：%1$s</string>
     <string name="lbl_profile">正在编辑的配置</string>
     <string name="btn_add_profile">添加配置…</string>

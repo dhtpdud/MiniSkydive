@@ -29,6 +29,7 @@ Of the standalone app:
 
 - **AI Profiles**: Save several AIs and use one to act and another to plan. **Deep mode** lets the planning model decide every move, for games and other hard tasks. API keys are encrypted with the Android Keystore, and a key is only ever sent to the server it was saved for.
 - **Hands-Free Without Mishaps**: Wake word, automatic standby before sound plays, and a running task that carries on while people talk nearby.
+- **Keeps the Screen On While It Works**: If you turn it off anyway, the AI finishes its answer and goes on once the phone is unlocked again within 10 minutes. It cannot touch apps while the screen is off or locked. Where Android hides floating windows, such as permission dialogs, the usual display timeout may still apply.
 - **Learns What Worked**: Keeps the steps of finished tasks as short notes on the phone, without typed text, and uses them for similar requests.
 - **Shared Settings File**: Export the settings here and import them in the Windows app, or the other way around. API keys are included only if you ask for it.
 

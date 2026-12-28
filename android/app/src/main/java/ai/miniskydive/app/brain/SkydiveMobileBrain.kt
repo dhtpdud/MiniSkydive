@@ -35,6 +35,13 @@ enum class BrainState {
 }
 
 interface ExecutorBridge {
+    val isLocked: Boolean get() = false
+
+    /** True = the screen was off or locked at some time since the last [captureScreen]. */
+    val screenWentOff: Boolean get() = false
+
+    /** Returns once the screen is on and unlocked. False = only after so long that the task must not simply go on. */
+    suspend fun awaitScreen(): Boolean = true
     suspend fun captureScreen(): ScreenSnapshot?
     suspend fun executeAction(cmd: ActionCommand, snapshot: ScreenSnapshot?): Boolean
     fun onOverlayCommand(cmd: ActionCommand, snapshot: ScreenSnapshot?)
@@ -196,6 +203,12 @@ class SkydiveMobileBrain(
             return null
         }
 
+        if (voice && bridge.isLocked) { // anybody can speak to it, and unlocking would carry it out
+            gate.forgetCommand() // or it would be joined to what the owner says next
+            bridge.onAssistantSay(bridge.getString(R.string.brain_locked))
+            return null
+        }
+
         cancelTask()
         requestsJob?.cancel() // out of date now
         if (!continued) bridge.clearTemporaryOverlay()
@@ -205,6 +218,8 @@ class SkydiveMobileBrain(
                 runTask(text, voice, continued)
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: ScreenWasOff) {
+                bridge.onAssistantSay(bridge.getString(R.string.brain_screen_was_off))
             } catch (e: Exception) {
                 val msg = (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140)
                 bridge.onAssistantSay(bridge.getString(R.string.brain_model_error, msg))
@@ -262,17 +277,17 @@ class SkydiveMobileBrain(
             bridge.onStateChanged(BrainState.WORKING)
             step++
             burst++
-            speechSignal.tryReceive()
-            overheard?.takeIf { it.isNotEmpty() }?.let { said ->
-                heard.addAll(said)
-                said.clear()
-                goal = "$request\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" }
-            }
 
             val screen = capture()
             if (screen == null) {
                 bridge.onAssistantSay(bridge.getString(R.string.brain_capture_failed))
                 return
+            }
+            speechSignal.tryReceive()
+            overheard?.takeIf { it.isNotEmpty() }?.let { said ->
+                heard.addAll(said)
+                said.clear()
+                goal = "$request\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" }
             }
             val prompt = StringBuilder("$modeTag\n")
             if (step == 1) {
@@ -305,6 +320,11 @@ class SkydiveMobileBrain(
                 bridge.onAssistantSay(prose.take(240))
                 outcome = Outcome.COMPLETED
                 break
+            }
+
+            if (bridge.screenWentOff && commands.any { !it.isOverlay && it.verb !in TALK_VERBS }) { // it chose them for the screen from before
+                previous = "nothing of your last reply was carried out except what it said or drew, because the screen was off meanwhile. Look at it again"
+                continue
             }
 
             val repeatsLaunch = commands.firstOrNull { it.verb == "open_app" || it.verb == "open_url" }
@@ -423,10 +443,16 @@ class SkydiveMobileBrain(
     }
 
     /** Android refuses a screenshot that follows the previous one too soon, so one failure means nothing. */
-    private suspend fun capture(): ScreenSnapshot? = bridge.captureScreen() ?: run {
-        delay(1000L)
-        bridge.captureScreen()
+    private suspend fun capture(): ScreenSnapshot? {
+        repeat(2) { attempt ->
+            if (attempt > 0) delay(1000L)
+            if (!bridge.awaitScreen()) throw ScreenWasOff()
+            bridge.captureScreen()?.let { return it }
+        }
+        return null
     }
+
+    private class ScreenWasOff : Exception()
 
     private suspend fun reflect(llm: LlmConfig, messages: JSONArray): String = withContext(ioDispatcher) { transport.reflect(llm, messages) }
 
