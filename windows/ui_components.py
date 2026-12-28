@@ -185,10 +185,13 @@ _FILE_GENERAL = {
     "theme": "auto|light|dark|glass", "ui_language": r"[\w-]+", "virtual_cursor": bool, "keep_requests": bool,
     "route_replies_to_captions": bool, "show_in_recordings": bool, "show_thoughts": bool,
     "route_min_actions": int, "route_max_mb": int, "history_days": int,
+    "read_controls": bool, "hide_secrets": bool, "confirm_actions": bool, "daily_limit_usd": float,
 }
 _GENERAL_ATTR = {"theme": "theme_pref", "ui_language": "ui_language_pref", "virtual_cursor": "virtual_cursor_enabled",
                  "keep_requests": "keep_requests_enabled"}  # the others are named alike
-_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_actions", "route_max_mb", "history_days")
+_BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_actions", "route_max_mb", "history_days",
+                "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
+_PROTECTIONS = ("confirm_actions", "hide_secrets")  # only the user themselves turns these off, in the settings window
 
 
 def read_settings_file(text):
@@ -196,6 +199,8 @@ def read_settings_file(text):
     def fits(value, kind):
         if isinstance(kind, str):
             return isinstance(value, str) and re.fullmatch(kind, value, re.S)
+        if kind is float:  # an amount. JSON also knows NaN, and 5 for 5.0
+            return type(value) in (int, float) and 0 <= value < 1e9
         return type(value) is kind
 
     data = json.loads(text)
@@ -224,6 +229,9 @@ class RichWindowsUIMixin:
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _commanded = False  # while a command of `skydive-agent app` is at the settings
     _export_keys = False  # ticked anew each time
+    read_controls = hide_secrets = confirm_actions = True
+    daily_limit_usd = 5.0  # 0 = no limit
+    knows_price = True  # whether the brain can tell what the AI in use costs
 
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
@@ -1465,6 +1473,7 @@ class RichWindowsUIMixin:
                 if self._form is not f or self._notice != notice:
                     return
                 self._reachable = True
+                self.knows_price = cfg.get("knows_price", True)
                 if self._settings_win:
                     self._update_connection()
                 self._key_origin = url_origin(url)
@@ -1529,8 +1538,8 @@ class RichWindowsUIMixin:
                                                      headers={"Content-Type": "application/json"})
                         with self._opener_ref.open(req, timeout=3) as resp:
                             resp.read()
-                if "voice" in payload:
-                    self._sync_runtime_config_from_backend()  # the hints name the wake word
+                if "voice" in payload or "modes" in payload:  # the hints name the wake word, the daily limit unknown prices
+                    self._sync_runtime_config_from_backend()
                 ok = True
             except (OSError, ValueError):
                 ok = False
@@ -1919,6 +1928,8 @@ class RichWindowsUIMixin:
         question, days = t("import_confirm"), settings.get("history_days", 0)
         if self._deletes_more(days):
             question += "\n\n" + t("confirm_history_days", n=days)
+        if off := self._turns_off(settings):
+            question += "\n\n" + t("import_turns_off", what="\n".join("– " + t("sw_" + key) for key in off))
         if messagebox.askokcancel(t("lbl_import"), question, parent=win) and self._form is f and not self._saving:
             self._use_settings_file(settings, profiles, modes)
 
@@ -1947,6 +1958,9 @@ class RichWindowsUIMixin:
                 if self._settings_document() != args["was"]:
                     raise ValueError("The settings have changed in the meantime. Try again.")
                 settings, profiles, modes = read_settings_file(json.dumps(args["document"]))
+                if off := self._turns_off(settings):  # an AI may be asking, talked into it by a web page
+                    raise ValueError(f"Only the user can turn off {' and '.join(off)}, by hand in the settings window: {self._t('tab_general')} > "
+                                     f"{self._t('grp_safety')}. No command can. Do not try another way, tell the user.")
                 kept = {p["id"] for p in profiles}
                 for gone in [p for p in self._profiles if p["id"] not in kept]:
                     self._delete_profile(gone)  # with its key
@@ -2717,7 +2731,8 @@ class RichWindowsUIMixin:
         if tab == "general":
             return (self.theme_pref, self.ui_language_pref, f["device_target"].get(),
                     self.virtual_cursor_enabled, self.route_replies_to_captions, self.show_in_recordings, self.show_thoughts,
-                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days)
+                    self.keep_requests_enabled, self.route_min_actions, self.route_max_mb, self.history_days,
+                    self.read_controls, self.hide_secrets, self.confirm_actions, self.daily_limit_usd, self.knows_price)
         return ()
 
     def _is_stale(self, tab):
@@ -2827,18 +2842,29 @@ class RichWindowsUIMixin:
                     width=1).pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
         group = self._group(body, "grp_behavior")
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
+        self._switch(self._row(group, "sw_read_controls", 42, t("desc_read_controls")), "read_controls")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
         self._switch(self._row(group, "sw_thoughts", 42), "show_thoughts")
         self._switch(self._row(group, "sw_recordings", 42), "show_in_recordings")
         self._switch(self._row(group, "sw_keep_requests", 42, t("desc_keep_requests")), "keep_requests_enabled")
 
-        def choose(key):
+        def choose(key, kind=int):
             def apply(value):
-                setattr(self, key, int(value))
-                self._save_settings_fn({key: int(value)})
-                self._post_config({key: int(value)})
+                setattr(self, key, kind(value))
+                self._save_settings_fn({key: kind(value)})
+                self._post_config({key: kind(value)})
                 self._draw_settings()
             return apply
+
+        group = self._group(body, "grp_safety")
+        for key in _PROTECTIONS:
+            self._switch(self._row(group, "sw_" + key, 42, t("desc_" + key)), key)
+        limits = sorted({1, 5, 10, 20, self.daily_limit_usd} - {0})
+        self._segmented(self._row(group, "lbl_daily_limit_usd", 43, t("desc_daily_limit_usd")),
+                        [("0", t("opt_no_limit")), *((f"{n:g}", f"${n:g}") for n in limits)], f"{self.daily_limit_usd:g}",
+                        choose("daily_limit_usd", float))
+        if self.daily_limit_usd and not self.knows_price:
+            self._warning(group, "warn_price_unknown")
 
         def keep_for(value):
             from tkinter import messagebox
@@ -2875,6 +2901,10 @@ class RichWindowsUIMixin:
     def _deletes_more(self, days):
         """Whether history that is kept so far would be deleted for good."""
         return days > 0 and not 0 < self.history_days <= days
+
+    def _turns_off(self, settings):
+        """What protects the user now and would no longer."""
+        return [key for key in _PROTECTIONS if getattr(self, key) and settings.get(key) is False]
 
     def _permissions(self, body):
         sp, t = self._sp, self._t

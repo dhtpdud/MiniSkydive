@@ -379,6 +379,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("SKYDIVE_DS_ASR_API_KEY")
     ):
         cfg.asr.api_key_value = v
+    if not 0 < cfg.agent.daily_limit_usd < 1e9:  # `inf` in the file means no limit too, but JSON cannot say it
+        cfg.agent.daily_limit_usd = 0.0
     if cfg.asr.language == "system":
         cfg.asr.language = system_speech_language()
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):

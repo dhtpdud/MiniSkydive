@@ -41,6 +41,12 @@ from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
 
+try:
+    from ..llm.spending import knows_price
+except ImportError:  # shortcut: the daily limit itself is another change; once that is in, only the import above is needed
+    def knows_price(llm: LLMConfig) -> bool:
+        return True
+
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
@@ -238,6 +244,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "route_min_actions": rt.cfg.context.route_min_actions,
                 "route_max_mb": rt.cfg.context.route_max_mb,
                 "history_days": rt.cfg.context.history_days,
+                "read_controls": rt.cfg.agent.read_controls,
+                "hide_secrets": rt.cfg.agent.hide_secrets,
+                "confirm_actions": rt.cfg.agent.confirm_actions,
+                "daily_limit_usd": rt.cfg.agent.daily_limit_usd,
+                "knows_price": all(knows_price(llm) for llm in (rt.cfg.llm, rt.cfg.llm.fast) if llm),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -365,6 +376,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                         pass
             if type(body.get("history_days")) is int:
                 r.cfg.context.history_days = max(0, min(3650, body["history_days"]))
+            for key in ("read_controls", "hide_secrets", "confirm_actions"):
+                if isinstance(body.get(key), bool):
+                    setattr(r.cfg.agent, key, body[key])
+            limit = body.get("daily_limit_usd")
+            if type(limit) in (int, float) and 0 <= limit < 1e9:  # nothing else, as 0 would mean no limit
+                r.cfg.agent.daily_limit_usd = float(limit)
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
