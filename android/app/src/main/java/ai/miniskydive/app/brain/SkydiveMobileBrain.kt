@@ -38,6 +38,9 @@ interface ExecutorBridge {
     val isTv: Boolean get() = false
     val isLocked: Boolean get() = false
 
+    /** Something on the phone plays sound, which the microphone hears too. */
+    val soundPlays: Boolean get() = false
+
     /** True = the screen was off or locked at some time since the last [captureScreen]. */
     val screenWentOff: Boolean get() = false
 
@@ -128,7 +131,7 @@ class SkydiveMobileBrain(
 
     /** Call this regularly while the microphone is on. */
     fun sleepIfIdle(speaking: Boolean) {
-        if (gate.sleepIfIdle(isRunning(), speaking)) refreshState()
+        if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays)) refreshState()
     }
 
     private fun restingState() = when {
@@ -161,7 +164,10 @@ class SkydiveMobileBrain(
         cancelTask()
         requestsJob?.cancel() // or its late answer would bring back what is cleared here
         gate.forgetCommand()
-        if (wasActive) memory.recordUserCancellation(reason)
+        if (wasActive) {
+            memory.recordUserCancellation(reason)
+            gate.taskEnded(bridge.soundPlays)
+        }
         if (isShutdown.get()) return
         scope.launch(ioDispatcher) {
             if (failed != null) routes?.drop(failed.id)
@@ -188,6 +194,7 @@ class SkydiveMobileBrain(
 
     /** A request that was typed. */
     fun onUserUtterance(rawText: String): Job? {
+        if (liveListening) wake() // or it would be on standby as soon as the task ends
         gate.forgetCommand()
         return start(rawText.trim(), voice = false, continued = false)
     }
@@ -241,7 +248,12 @@ class SkydiveMobileBrain(
             routeInUse = null
         }
         activeJob = job
-        job.invokeOnCompletion { cause -> if (cause == null && activeJob === job) refreshState() }
+        job.invokeOnCompletion { cause ->
+            if (cause == null && activeJob === job) {
+                gate.taskEnded(bridge.soundPlays)
+                refreshState()
+            }
+        }
         return job
     }
 
@@ -552,7 +564,7 @@ class SkydiveMobileBrain(
         for ((i, cmd) in commands.withIndex()) {
             currentCoroutineContext().ensureActive()
             // `standby` may only be about sound; `done "resting"` is what the prompt asks for when the user wants rest.
-            if (cmd.isResting || (cmd.verb == "standby" && settings.autoStandby)) gate.standby()
+            if (cmd.isResting || (cmd.verb == "standby" && settings.autoStandby)) gate.standby(forSound = !cmd.isResting)
             if (cmd.isOverlay || cmd.verb in TALK_VERBS) continue
             if (cmd.verb == "wait") {
                 withTimeoutOrNull(cmd.ms.toLong().coerceAtLeast(50L)) { speechSignal.receive() }

@@ -54,6 +54,7 @@ class TaskLoopTest {
     private var screen: suspend () -> Boolean = { true }
     private var wentOff: () -> Boolean = { false }
     private var locked = false
+    private var soundPlays = false
     private val progress = mutableListOf<String>()
     private var look = ByteArray(0)
     private val apps = mapOf("" to "com.kakao.talk", "카카오톡" to "com.kakao.talk", "PotPlayer" to "com.pot", "계산기" to "com.calculator")
@@ -66,6 +67,7 @@ class TaskLoopTest {
         override val isTv get() = onTv
         override fun getString(resId: Int, vararg formatArgs: Any?) = "res:$resId"
         override val isLocked get() = locked
+        override val soundPlays get() = this@TaskLoopTest.soundPlays
         override val screenWentOff get() = wentOff()
         override suspend fun awaitScreen() = screen()
         override suspend fun captureScreen() = ScreenSnapshot(byteArrayOf(1), 576, 1280, 1080, 2400, seq = 1, look = look)
@@ -406,6 +408,7 @@ class TaskLoopTest {
         acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"틀었습니다\"" }
         val brain = brain()
         assertEquals(BrainState.STANDBY, states.last())
+        soundPlays = true
         brain.onSpeech("헤이 스카이, 노래 틀어 줘", 0.0, 1.0)
         advanceUntilIdle()
         assertEquals(listOf("click 5 5"), executed)
@@ -416,6 +419,62 @@ class TaskLoopTest {
         brain.onSpeech("헤이 스카이, 노래 틀어 줘", 50.0, 51.0)
         advanceUntilIdle()
         assertEquals(BrainState.LISTENING, states.last())
+    }
+
+    /** Checks that it still listens for the set time from now on, and no longer. */
+    private fun TestScope.listensForTheSetTime(brain: SkydiveMobileBrain) {
+        assertEquals(BrainState.LISTENING, states.last())
+        advanceTimeBy(settings.idleTimeoutS.toLong() * 1000 - 100)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals(BrainState.LISTENING, states.last())
+        advanceTimeBy(200)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals(BrainState.STANDBY, states.last())
+        advanceTimeBy(1000)
+        brain.sleepIfIdle(speaking = false)
+        assertEquals("it stays asleep", BrainState.STANDBY, states.last())
+    }
+
+    @Test
+    fun itGoesOnListeningAfterATypedRequest() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { n -> if (n == 1) "click 5 5" else "done \"ok\"" }
+        val brain = brain()
+        assertEquals(BrainState.STANDBY, states.last())
+        brain.onUserUtterance("설정 눌러 줘")
+        advanceUntilIdle()
+        listensForTheSetTime(brain)
+    }
+
+    @Test
+    fun itGoesOnListeningWhenTheExpectedSoundDoesNotCome() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { n -> if (n == 1) "standby\nclick 5 5" else "done \"열었습니다\"" }
+        val brain = brain()
+        brain.onSpeech("헤이 스카이, 게임 눌러 줘", 0.0, 1.0)
+        advanceUntilIdle()
+        listensForTheSetTime(brain)
+
+        // a video that takes its time to load
+        actionCalls.clear()
+        brain.onSpeech("헤이 스카이, 영상 틀어 줘", 50.0, 51.0)
+        advanceUntilIdle()
+        assertEquals(BrainState.LISTENING, states.last())
+        soundPlays = true
+        brain.sleepIfIdle(speaking = true) // the video itself
+        assertEquals(BrainState.STANDBY, states.last())
+        soundPlays = false
+        brain.sleepIfIdle(speaking = false)
+        assertEquals("a pause between two songs", BrainState.STANDBY, states.last())
+    }
+
+    @Test
+    fun itRestsWhenToldTo() = runTest {
+        settings = settings.copy(wakeEnabled = true)
+        acts = { "standby\ndone \"resting\"" }
+        brain().onSpeech("헤이 스카이, 이제 쉬어", 0.0, 1.0)
+        advanceUntilIdle()
+        assertEquals(BrainState.STANDBY, states.last())
     }
 
     @Test

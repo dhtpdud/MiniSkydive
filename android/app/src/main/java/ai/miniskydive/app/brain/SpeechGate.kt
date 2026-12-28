@@ -51,6 +51,9 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
     private var called = false
     private var awakeUntil = 0.0
     private var standbyAt = 0.0
+
+    /** On standby only for a sound that has not been heard yet. */
+    private var awaitsSound = false
     private var calledAt = Double.NEGATIVE_INFINITY
     private var command = ""
     private var commandBeganAt = 0.0
@@ -61,11 +64,13 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
 
     fun wake() {
         called = true
+        awaitsSound = false
         stayAwake()
     }
 
-    /** Requires the wake word from now on, also while the current task goes on. */
-    fun standby() {
+    /** Requires the wake word from now on, also while the current task goes on. `forSound`: see [taskEnded]. */
+    fun standby(forSound: Boolean = false) {
+        awaitsSound = forSound && (called || awaitsSound)
         called = false
         standbyAt = now()
     }
@@ -75,12 +80,22 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         command = ""
     }
 
+    /** From now on it listens for the set time, also after a standby for sound if nothing `sounds`: the AI only expects sound, and may be wrong. */
+    fun taskEnded(sounds: Boolean) {
+        if (awaitsSound) {
+            called = !sounds
+            awaitsSound = !sounds // it may still be loading
+        }
+        stayAwake()
+    }
+
     /** Call this regularly. True = it has just fallen asleep. */
-    fun sleepIfIdle(running: Boolean, speaking: Boolean): Boolean {
+    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false): Boolean {
         if (!called || !settings().wakeEnabled) return false
         if (running) stayAwake()
-        if (running || speaking || now() < awakeUntil) return false
-        called = false
+        val soundCame = awaitsSound && sounds // then `speaking` may be that sound
+        if (running || (!soundCame && (speaking || now() < awakeUntil))) return false
+        standby()
         return true
     }
 
