@@ -86,6 +86,9 @@ interface ExecutorBridge {
 
     /** So many helpers are at work in the background now. */
     fun onHelpers(working: Int) {}
+
+    /** While the screen is watched for something the user waits for, it has to stay on. */
+    fun onWatching(on: Boolean) {}
 }
 
 /**
@@ -158,6 +161,14 @@ class SkydiveMobileBrain(
     /** What the helpers have found out, by request, and the user has not been told yet. */
     private val reported = mutableListOf<Pair<String, String>>()
 
+    private var watch: ScreenWatch? = null
+        set(value) {
+            if ((field == null) != (value == null)) bridge.onWatching(value != null)
+            field = value
+        }
+    private var lookedAt = Double.NEGATIVE_INFINITY
+    private var lookJob: Job? = null
+
     /** What the user has typed for the running task since it last looked. Null = it does not take anything in. */
     private var added: MutableList<String>? = null
 
@@ -203,6 +214,7 @@ class SkydiveMobileBrain(
     fun sleepIfIdle(speaking: Boolean) {
         if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays)) refreshState()
         if (!speaking) tellReports()
+        if (!speaking) lookAgain()
         if (clock() - tidiedAt > 3600) tidyHistory()
     }
 
@@ -227,6 +239,7 @@ class SkydiveMobileBrain(
     /** Aborts in-flight HTTP streams and the running task. */
     private fun cancelTask() {
         transport.cancelActiveCall()
+        lookJob?.cancel()
         activeJob?.cancel()
         activeJob = null
         overheard = null
@@ -238,6 +251,45 @@ class SkydiveMobileBrain(
 
     private fun showHelpers() {
         if (!isShutdown.get()) bridge.onHelpers(team?.working ?: 0)
+    }
+
+    /** Has the AI see whether what the user waits for has happened. This stays out of the conversation, or it would push everything else out of it. */
+    private fun lookAgain() {
+        val watched = watch ?: return
+        if (isShutdown.get() || isRunning() || lookJob?.isActive == true || bridge.isLocked || clock() - lookedAt < ScreenWatch.LOOK_EVERY_S) return
+        if (clock() - watched.began > ScreenWatch.LONGEST_S) {
+            watch = null
+            bridge.onAssistantSay(bridge.getString(R.string.brain_watch_over, watched.what))
+            return
+        }
+        lookedAt = clock()
+        lookJob = scope.launch {
+            val screen = bridge.captureScreen() ?: return@launch
+            if (!watched.isDue(screen, clock())) return@launch
+            val question = ConversationMemory().apply { appendUser(watched.question(), *listOfNotNull(watched.seen, screen).toTypedArray()) }
+            watched.askedAt = clock()
+            watched.asked++
+            val reply = try {
+                withContext(ioDispatcher) { transport.streamAction(settingsProvider().acting, question.buildOpenAIMessages(""), null) {} }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (++watched.failed >= ScreenWatch.MOST_FAILURES) {
+                    watch = null
+                    bridge.onAssistantSay(
+                        bridge.getString(R.string.brain_watch_over, watched.what) + "\n" +
+                            bridge.getString(R.string.brain_model_error, (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140))
+                    )
+                }
+                return@launch
+            }
+            watched.failed = 0
+            watched.seen = screen
+            if (reply.isBlank() || "noop" in reply.lowercase()) return@launch // in doubt the task looks for itself
+            watch = null
+            launchTask(watched.happened(), voice = false, continued = false, watched = watched)
+        }
     }
 
     /** Has the AI tell the user what the helpers have found out, once it does nothing else. */
@@ -252,10 +304,11 @@ class SkydiveMobileBrain(
      * never auto-resume, and ends their ongoing requests.
      */
     fun interrupt(reason: String = "user_stop") {
-        val wasActive = isRunning() || team?.busy == true
+        val wasActive = isRunning() || team?.busy == true || watch != null
         val failed = routeInUse
         cancelTask()
         team?.stop()
+        watch = null
         reported.clear()
         requestsJob?.cancel() // or its late answer would bring back what is cleared here
         gate.forgetCommand()
@@ -381,12 +434,13 @@ class SkydiveMobileBrain(
         return launchTask(text, voice, continued)
     }
 
-    /** `reports`: `text` is not a request of the user, but what the helpers have found out. */
-    private fun launchTask(text: String, voice: Boolean, continued: Boolean, reports: Boolean = false): Job {
+    /** `text` is not a request of the user, but with `reports` what the helpers have found out, and with `watched` that this seems to have happened. */
+    private fun launchTask(text: String, voice: Boolean, continued: Boolean, reports: Boolean = false, watched: ScreenWatch? = null): Job {
         cancelTask()
         overheard = mutableListOf()
-        history?.add(if (reports) "HELPERS" else "USER", text)
-        val task = if (reports) recent.firstOrNull { it.request == reported.first().first } else TaskItem(text).also {
+        history?.add(if (reports) "HELPERS" else if (watched != null) "WATCHED" else "USER", watched?.what ?: text)
+        val before = watched?.request ?: if (reports) reported.first().first else null
+        val task = if (before != null) recent.firstOrNull { it.request == before } else TaskItem(text).also {
             if (continued && recent.firstOrNull()?.let { text.startsWith(it.request.trimEnd('.', '。', ' ')) } == true) recent.removeAt(0) // the first part of it
             recent.add(0, it)
             if (recent.size > MOST_RECENT) recent.removeAt(MOST_RECENT)
@@ -395,7 +449,7 @@ class SkydiveMobileBrain(
         val job = scope.launch {
             var outcome: Outcome? = Outcome.COMPLETED
             val failure = try {
-                if (reports || !openAtOnce(text)) outcome = runTask(text, voice, continued, reports)
+                if (before != null || !openAtOnce(text)) outcome = runTask(text, voice, continued, reports, watched)
                 if (outcome == null) "" else null // it has said why
             } catch (e: CancellationException) {
                 throw e
@@ -454,7 +508,7 @@ class SkydiveMobileBrain(
     }
 
     /** Null = it could not even begin, and the user has been told why. */
-    private suspend fun runTask(request: String, voice: Boolean, continued: Boolean, reports: Boolean = false): Outcome? {
+    private suspend fun runTask(request: String, voice: Boolean, continued: Boolean, reports: Boolean = false, watched: ScreenWatch? = null): Outcome? {
         val settings = settingsProvider()
         val deep = settings.deepMode || reports // to weigh them takes thought, and nobody waits for it
         val helpers = team?.takeIf { it.ready }
@@ -478,6 +532,7 @@ class SkydiveMobileBrain(
             (if (isHelper) AgentTeam.HELPER_RULES else helpers?.prompt().orEmpty()) +
             (if (history == null) "" else History.RULES) +
             (if (app == null) "" else AppCommands.RULES) +
+            (if (isHelper) "" else ScreenWatch.rules(watch)) +
             OpenAICompatibleClient.userInstructions(settings.commonInstructions) +
             withContext(ioDispatcher) { notes?.prompt(request, openedSkills, ::shownTarget).orEmpty() }
         var instructions = instructions()
@@ -605,7 +660,15 @@ class SkydiveMobileBrain(
                 }
                 (if (refused == null) cmd else cmd.copy(raw = "${cmd.raw} ($refused)")) to (refused == null)
             }
-            val noted = started + renamed + commands.filter { it.verb in NOTE_VERBS && it !in renaming }
+            val watching = commands.filter { it.verb == "watch" }.map { cmd ->
+                val allowed = !isHelper && !reports
+                if (allowed) {
+                    watch = if (cmd.text.isBlank() || cmd.text.equals("off", ignoreCase = true)) null
+                    else ScreenWatch(watched?.request ?: request, cmd.text, watched?.began ?: clock()).also { it.asked = watched?.asked ?: 0 }
+                }
+                (if (allowed) cmd else cmd.copy(raw = "${cmd.raw} (only for a request of the user)")) to allowed
+            }
+            val noted = started + watching + renamed + commands.filter { it.verb in NOTE_VERBS && it !in renaming }
                 .map { changeNotes(it, shownRoutes, instructions, seenOld, changed) }
             val lookedUp = noted.lastOrNull()?.takeIf { it.first.verb in LOOKUP_VERBS }
             if (lookedUp?.second == true && lookedUp.first.verb == "open_skill") openedSkills += lookedUp.first.noteId
@@ -633,7 +696,7 @@ class SkydiveMobileBrain(
             // `standby` on its own announces the action that starts the sound, so go on and get that action.
             // After a note on its own, the rest of the request may still be to do.
             val onlyUnseen = lookedUp != null || misnamed || (commands.isNotEmpty() && commands.all { it.verb == "standby" || it.verb in NOTE_VERBS }) ||
-                started.isNotEmpty() && done == null // it has not told the user yet, or the rest of the request comes next
+                started.size + watching.size > 0 && done == null // it has not told the user yet, or the rest of the request comes next
 
             val planning = repeated || escalated || done != null || (results.isEmpty() && !(onlyUnseen && burst < MAX_FAST_BURST)) ||
                 (!deep && (burst >= MAX_FAST_BURST || step - plannedAt >= 3 * MAX_FAST_BURST / 2))
@@ -654,7 +717,7 @@ class SkydiveMobileBrain(
             }
             if (answered) {
                 val noteShown = worked.isEmpty() && sinceCheck.any { (cmd, ok) -> ok && cmd.verb in setOf("remember", "forget", "quick_open") }
-                val summary = done?.takeIf { !it.isResting && !noteShown }?.text?.trim().orEmpty()
+                val summary = done?.takeIf { !it.isResting && !noteShown && !(watched != null && it.text == "watching") }?.text?.trim().orEmpty()
                 // Never let an internal `done "..."` log summary overwrite a real `say "..."` reply!
                 if (spoken.isEmpty() && settled == null && summary.isNotEmpty()) bridge.onAssistantSay((changed + summary).joinToString("\n"))
                 outcome = settled ?: Outcome.COMPLETED
@@ -746,7 +809,7 @@ class SkydiveMobileBrain(
 
         overheard = null
         added = null
-        if (reports) return outcome
+        if (reports || watched != null) return outcome
         // It did nothing else, so the user wanted it to rest, whatever words its `done` has. Unless it is about sound and the user has switched that off.
         if (standby && lastAction == null && (settings.autoStandby || !bridge.soundPlays)) gate.standby()
         settleRoutes(settings, request, outcome, plannerChecks, worked, instructions)
@@ -1066,7 +1129,7 @@ class SkydiveMobileBrain(
          * shortcut: a thought that names it without quotation marks shows it, mask by the typed commands once that is seen to happen.
          */
         fun withoutTyped(thought: String) = if (TYPING.containsMatchIn(thought)) QUOTED.replace(thought, "…") else thought
-        val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate", "play", "background")
+        val TALK_VERBS = NOTE_VERBS + setOf("say", "done", "noop", "standby", "escalate", "play", "background", "watch")
         val ENTER_KEYS = setOf("enter", "return", "search")
         val SETTLE_MS = mapOf(
             "click" to 320L, "double_click" to 320L, "right_click" to 320L, "type" to 240L, "open_app" to 1300L, "open_url" to 1300L,

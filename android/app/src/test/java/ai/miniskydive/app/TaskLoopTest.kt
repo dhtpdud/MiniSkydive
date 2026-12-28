@@ -61,6 +61,7 @@ class TaskLoopTest {
     private var wentOff: () -> Boolean = { false }
     private var locked = false
     private var soundPlays = false
+    private var watching = false
     private val progress = mutableListOf<String>()
     private var look = ByteArray(0)
     private var thoughts = emptyList<String>()
@@ -82,6 +83,10 @@ class TaskLoopTest {
         override val isLocked get() = locked
         override fun onHelpers(working: Int) {
             this@TaskLoopTest.working += working
+        }
+
+        override fun onWatching(on: Boolean) {
+            watching = on
         }
 
         override val soundPlays get() = this@TaskLoopTest.soundPlays
@@ -197,6 +202,81 @@ class TaskLoopTest {
         assertEquals("끝", spoken.last())
         assertEquals("every twelfth action", 3, plannerCalls.count { "User goal" in it.second })
         assertTrue("the acting model answers at once, the planner thinks", actionCalls.all { it.first.model == "fast" } && plannerCalls.all { it.first.model == "plan" })
+    }
+
+    /** Lets that many seconds pass, as the service does. */
+    private fun TestScope.pass(brain: SkydiveMobileBrain, seconds: Int) = repeat(seconds) {
+        advanceTimeBy(1000L)
+        brain.sleepIfIdle(speaking = false)
+        runCurrent()
+    }
+
+    private fun questions() = actionCalls.count { "So you watch the screen for: " in it.second }
+
+    @Test
+    fun itWatchesTheScreenAndTellsWhenItHasHappened() = runTest {
+        var over = false
+        look = ByteArray(100)
+        acts = {
+            val prompt = actionCalls.last().second
+            when {
+                "So you watch the screen for: " in prompt -> if (over) "now" else "noop"
+                "THE SCREEN YOU WATCH HAS CHANGED" in prompt -> "say \"다 받았어요\"\ndone \"ok\""
+                else -> "watch \"다운로드 완료\"\nsay \"지켜볼게요\"\ndone \"watching\""
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("다운로드 끝나면 알려줘")
+        advanceTimeBy(5000L)
+        runCurrent()
+        assertTrue(watching)
+        assertTrue("## Watching the screen" in systemPrompts.last())
+
+        pass(brain, 60)
+        assertEquals("the screen stays the same, so there is nothing to ask", 1, questions())
+        look = ByteArray(100) { 100 }
+        pass(brain, 10)
+        assertEquals(2, questions())
+        assertEquals(listOf("지켜볼게요"), spoken)
+        val conversation = brain.memory.buildOpenAIMessages("").toString()
+        assertFalse("So you watch the screen for: " in conversation)
+
+        over = true
+        look = ByteArray(100) { 50 }
+        pass(brain, 15)
+        assertEquals(listOf("지켜볼게요", "다 받았어요"), spoken)
+        assertFalse(watching)
+        assertEquals("one entry in the list", listOf("다운로드 끝나면 알려줘"), SkydiveMobileBrain.recent.map { it.request }.filter { "다운로드" in it })
+        look = ByteArray(100) { 100 }
+        pass(brain, 30)
+        assertEquals("it is over", 3, questions())
+        assertEquals(emptyList<String>(), executed)
+    }
+
+    @Test
+    fun aWatchCostsFewQuestionsAndEndsWithStopAndByItself() = runTest {
+        acts = { if ("So you watch the screen for: " in actionCalls.last().second) "noop" else "watch \"내 차례\"\nsay \"네\"\ndone \"watching\"" }
+        val brain = brain()
+        brain.onUserUtterance("내 차례 되면 알려줘")
+        advanceTimeBy(5000L)
+        runCurrent()
+        repeat(60) { second ->
+            look = ByteArray(100) { (second * 50 % 250).toByte() } // a video
+            pass(brain, 1)
+        }
+        assertTrue("${questions()} questions in a minute", questions() in 4..9)
+        brain.onUserUtterance("멈춰")
+        assertFalse(watching)
+        val before = questions()
+        look = ByteArray(100)
+        pass(brain, 30)
+        assertEquals(before, questions())
+
+        brain.onUserUtterance("내 차례 되면 알려줘")
+        look = ByteArray(100) { 100 }
+        pass(brain, 3700)
+        assertFalse(watching)
+        assertEquals("res:${R.string.brain_watch_over}", spoken.last())
     }
 
     @Test

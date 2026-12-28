@@ -830,13 +830,20 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
         onStateChanged(state)
     }
 
+    private var watching = false
+
+    override fun onWatching(on: Boolean) {
+        watching = on
+        onStateChanged(state)
+    }
+
     override fun onStateChanged(state: BrainState) {
         this.state = state
         mainHandler.post {
             // Else the keys that the assistant presses would go to the capsule.
             if (isTv && unfolded && brain.isRunning()) closeInputDrawer()
             val busy = state == BrainState.WORKING || state == BrainState.PLANNING
-            rootContainer?.keepScreenOn = busy
+            rootContainer?.keepScreenOn = busy || watching
             if (helpers > 0) cpuLock.acquire(HELPERS_LOCK_MS) else if (busy) cpuLock.acquire(CPU_LOCK_MS) else cpuLock.release()
             val badge = statusBadge ?: return@post
             val (title, fg, border) = when (state) {
@@ -847,11 +854,13 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
                 BrainState.PAUSED -> Triple(getString(R.string.state_paused), "#F59E0B", "#F59E0B")
                 BrainState.IDLE -> Triple(getString(R.string.state_idle), "#94A3B8", "#64748B")
             }
-            badge.text = if (helpers > 0) "$title  ⚙ $helpers" else title
-            badge.contentDescription = if (helpers > 0) "$title, ${getString(R.string.state_helpers, helpers)}" else title
+            badge.text = title + (if (watching) "  👁" else "") + (if (helpers > 0) "  ⚙ $helpers" else "")
+            badge.contentDescription = listOfNotNull(
+                title, if (watching) getString(R.string.state_watching) else null, if (helpers > 0) getString(R.string.state_helpers, helpers) else null,
+            ).joinToString()
             badge.setTextColor(Look.color(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
-            stopButton?.visibility = if (busy || helpers > 0) View.VISIBLE else View.GONE
+            stopButton?.visibility = if (busy || watching || helpers > 0) View.VISIBLE else View.GONE
             // Holding BACK opens the input field, and ends a running task, but not the helpers: the user may only want to ask for more.
             stopButton?.text = getString(if (isTv && brain.isRunning()) R.string.capsule_stop_tv else R.string.capsule_stop)
         }

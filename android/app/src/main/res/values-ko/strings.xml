@@ -54,6 +54,7 @@
     <string name="brain_model_error">모델 호출 오류: %1$s</string>
     <string name="brain_model_not_configured">MiniSkydive 설정에서 API 주소와 모델을 먼저 입력해 주세요</string>
     <string name="brain_capture_failed">화면을 캡처할 수 없습니다. MiniSkydive 접근성 서비스를 먼저 켜 주세요</string>
+    <string name="brain_watch_over">화면 지켜보기를 마쳤습니다: %1$s</string>
     <string name="brain_screen_was_off">화면이 오래 꺼져 있어 작업을 마쳤는지 확인하지 못했습니다. 남은 일이 있으면 다시 말해 주세요</string>
     <string name="brain_locked">잠긴 동안에는 새 작업을 시작하지 않습니다. 잠금을 풀고 다시 말해 주세요</string>
     <string name="brain_done">완료: %1$s</string>
@@ -118,6 +119,7 @@
     <string name="lbl_use_for">이럴 때 사용</string>
     <string name="ph_use_for">예: 간단한 검색과 가격 확인</string>
     <string name="desc_use_for">기본 에이전트가 일을 맡길 하위 에이전트를 고를 때 읽습니다.</string>
+    <string name="state_watching">화면 지켜보는 중</string>
     <string name="state_helpers">백그라운드 작업 %1$d개</string>
     <string name="lbl_edited_agent">편집할 에이전트</string>
     <string name="mark_default">(기본)</string>
