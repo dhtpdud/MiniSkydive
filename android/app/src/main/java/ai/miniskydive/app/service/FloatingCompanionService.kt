@@ -37,6 +37,7 @@ import android.content.res.Resources
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -101,6 +102,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
 
     private val power by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
     private val keyguard by lazy { getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager }
+    private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
     /** Lets the AI finish its answer after the user has turned the screen off. */
     private val cpuLock by lazy {
@@ -726,6 +728,8 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
     // MARK: - ExecutorBridge
 
     override val isLocked get() = keyguard.isKeyguardLocked
+
+    override val soundPlays get() = audio.isMusicActive || audio.mode != AudioManager.MODE_NORMAL // the latter is a call
 
     override var screenWentOff = false
         get() = field || !screenUsable()

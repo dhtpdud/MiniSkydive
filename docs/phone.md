@@ -44,7 +44,7 @@ Of the standalone app:
 
 - **Agent Profiles**: Save several agents and pick the one you talk to. Each has its own instructions and its own AIs: a **duo** has one model act and another plan, a **solo** has one model do it all. They come along when you import the settings file of the Windows app.
 - **Model Profiles**: Save several AIs for the agents to use. API keys are encrypted with the Android Keystore, and a key is only ever sent to the server it was saved for.
-- **Hands-Free Without Mishaps**: Wake word, automatic standby before sound plays, and a running task that carries on while people talk nearby.
+- **Hands-Free Without Mishaps**: Wake word, optional standby before sound plays, and a running task that carries on while people talk nearby.
 - **Keeps the Screen On While It Works**: If you turn it off anyway, the AI finishes its answer and goes on once the phone is unlocked again within 10 minutes. It cannot touch apps while the screen is off or locked. Where Android hides floating windows, such as permission dialogs, the usual display timeout may still apply.
 - **Remembers What Was Said and Done**: Requests, answers, actions and screenshots are kept encrypted on the phone, so you can ask about them later, even after a restart ("what was that price yesterday?"). Your AI gets a part of it only when it looks something up. The settings say for how long it is kept (for good by default, screenshots up to 500 MB), and list the recent tasks, each with a button to run it again.
 - **Helpers in the Background**: While you go on using the phone, up to 4 helpers look things up on web pages that you do not see. They can work with your other agents, by what you wrote under *Use it for*. They cannot operate other apps.
