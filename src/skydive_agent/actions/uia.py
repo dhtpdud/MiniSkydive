@@ -339,8 +339,9 @@ def _pid(window: int) -> int:
     return pid.value
 
 
-def visible_windows() -> list[Window]:
-    """All windows that can be seen, without the desktop and MiniSkydive's own, the topmost first."""
+def visible_windows(*, hidden: bool = False) -> list[Window]:
+    """All windows that can be seen, without the desktop and MiniSkydive's own, the topmost first. `hidden`: also the minimized ones
+    and those on another virtual desktop."""
     if sys.platform != "win32":
         return []
     user32, dwm, found = ctypes.windll.user32, ctypes.windll.dwmapi, []  # type: ignore[attr-defined]
@@ -348,12 +349,12 @@ def visible_windows() -> list[Window]:
 
     def visit(handle: int, _param: int) -> bool:
         window, rect, cloaked, name = wintypes.HWND(handle), wintypes.RECT(), wintypes.DWORD(), ctypes.create_unicode_buffer(16)
-        if not user32.IsWindowVisible(window) or user32.IsIconic(window) or not user32.GetWindowRect(window, ctypes.byref(rect)):
+        if not user32.IsWindowVisible(window) or user32.IsIconic(window) and not hidden or not user32.GetWindowRect(window, ctypes.byref(rect)):
             return True
         dwm.DwmGetWindowAttribute(window, 14, ctypes.byref(cloaked), 4)  # DWMWA_CLOAKED: on another virtual desktop, a sleeping app
         user32.GetClassNameW(window, name, 16)
         w, h, pid = rect.right - rect.left, rect.bottom - rect.top, _pid(handle)
-        if w > 0 and h > 0 and not cloaked.value and pid not in ours and name.value not in ("Progman", "WorkerW"):
+        if w > 0 and h > 0 and (hidden or not cloaked.value) and pid not in ours and name.value not in ("Progman", "WorkerW"):
             found.append(Window(handle, pid, (rect.left, rect.top, w, h)))
         return True
 

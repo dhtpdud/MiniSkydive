@@ -407,6 +407,22 @@ def test_the_planner_hands_out_jobs_and_gets_the_reports(tmp_path, monkeypatch, 
     asyncio.run(run())
 
 
+def test_only_work_that_was_handed_out_is_told_of(tmp_path, monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
+
+    async def run():
+        for plan, jobs in (("run_agents\n- 첫째 일", [["첫째 일"]]), ("stop_agents", [])):
+            rt, ordered = _owner(tmp_path / plan[:4], plan), []
+            rt.agents = AgentTeam(_Screen(), _NoWeb(), rt, lambda *_: asyncio.sleep(0))
+            rt.on_event(lambda ev, ordered=ordered: ordered.append(ev.data["jobs"]) if ev.type == "agents.ordered" else None)
+            await rt.submit_text("비교해줘")
+            assert ordered == jobs
+            await rt.agents.stop()
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
 def test_stopping_the_helpers_and_losing_the_screen(tmp_path, monkeypatch):
     monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
 

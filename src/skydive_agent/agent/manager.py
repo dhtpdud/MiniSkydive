@@ -235,6 +235,7 @@ class TaskManager:
                     warned, report = True, self._log(f"{json.dumps(actions, ensure_ascii=False)} -> {_NO_LEAD.format(names=names)}")
                     continue
                 report = await self._carry_out(actions, patient_until=since + _PATIENCE_S)
+            self._crew.session.undo.decided()
         except LimitReached as exc:
             if exc.asked or any(new.sure for new in said):  # else it was only overheard
                 await self._crew.manager_failed(str(exc))
