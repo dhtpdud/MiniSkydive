@@ -58,7 +58,7 @@ Of the standalone app:
 - **Shows What It Is Doing**: A short caption beside the capsule tells what the AI does and thinks. Captions never quote what it types; only a thought that mentions such text without quotation marks can show it. You can turn the captions off in the settings.
 - **Shared Settings File**: Export the settings here and import them in the Windows app, or the other way around. API keys are included only if you ask for it. Profiles that use Claude Code on the PC use the Claude Code in [Termux](https://termux.dev) here, and the app offers to connect it.
 
-What the Windows app can do and this one cannot: work on several apps at once or on a screen of its own (Android lets an app operate only what is in front), play rhythm games (screenshots come 1 to 3 times a second), hide captions from recordings, and run commands in a shell.
+What the Windows app can do and this one cannot: work on several apps at once or on a screen of its own (Android lets an app operate only what is in front), ask before it sends, pays or deletes something, paint over passwords and card numbers in screenshots, stop at a daily cost limit, do things at a set time, undo what it did, scroll, press keys or change the volume at once without asking the AI, play rhythm games (screenshots come 1 to 3 times a second), hide captions from recordings, and run commands in a shell.
 
 - **100% Bundled Offline Speech Engine**: Pre-packaged `SenseVoice-Small int8` + `Silero VAD` inside the `.apk` — works offline on all Android ROMs without Google Play Services or first-launch HuggingFace downloads.
 - **Automatic Orientation Sync**: Tracks portrait (`1080×2400`) and landscape (`2400×1080`) rotation automatically with subpixel touch mapping.

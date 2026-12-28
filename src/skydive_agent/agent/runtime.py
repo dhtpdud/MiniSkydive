@@ -479,7 +479,7 @@ class SkyDiveRuntime:
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
             app_control=self.app_control and self.cfg.agent.allow_slow_bash, controls=self.cfg.agent.read_controls,
-            asks_first=self.asks_first)
+            asks_first=self.asks_first, hides_secrets=self.cfg.agent.hide_secrets)
         return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (
             saved_notes.prompt(opens=self._resolved_target() == "windows") + schedules.prompt() if self._keeps_routes else "")
 

@@ -72,11 +72,13 @@ _PTR = ctypes.c_void_p
 _OUT = ctypes.POINTER(_PTR)
 # Of fields that show what they hold, such as after "show password"
 _SECRET_NAME = re.compile(
-    r"(?<![a-z])(?:card ?(?:number|num|no)|cc-?(?:number|num)|cvc2?|cvv2?|csc|(?:security|verification|one-?time) ?code|otp|pin"
-    r"|password|passcode|passphrase)(?![a-z])"
-    r"|카드 ?번호|비밀 ?번호|암호|보안 ?코드|인증 ?(?:번호|코드)|(?:银行|信用)?卡号|密[码碼]|[验驗][证證][码碼]|安全[码碼]", re.IGNORECASE)
+    r"(?<![a-z#])(?:card ?(?:number|num|no)|cc-?(?:number|num)|cvc2?|cvv2?|csc|(?:security|verification|one-?time) ?code|otp|pin"
+    r"|password(?! (?:length|hint))|passcode|passphrase)(?![a-z]|\.[a-z])"  # `#password-reset`, `password.py`
+    r"|카드 ?번호|비밀 ?번호(?! ?(?:찾기|검색|힌트|길이))|암호(?!화(?! ?키))|보안 ?코드|인증 ?(?:번호|코드)|(?:银行|信用)?卡号|密[码碼](?![学學])|[验驗][证證][码碼]|安全[码碼]", re.IGNORECASE)
 _CARDS = [re.compile(rf"(?<![\w/=.-])[2-69]{shape}(?!\d)") for shape in (  # not in a web address. 0, 1, 7 and 8 begin no payment card
     r"\d{12,18}", r"\d{3}(?:[\s-]\d{4}){2}[\s-]\d{1,4}", r"\d{3}(?:[\s-]\d{4}){3}[\s-]\d{1,3}", r"\d{3}[\s-]\d{6}[\s-]\d{4,5}")]
+# How cards of each length begin. The IMEI of a phone has 15 digits, and order numbers often begin with the year
+_ISSUED = re.compile(r"[3-69]\d{15,18}|3[47]\d{13}|3[0689]\d{12}|2(?:2[02-9]|[3-6]\d|7[01])\d{13}|2720\d{12}")
 
 
 class _Variant(ctypes.Structure):
@@ -87,12 +89,12 @@ class _Variant(ctypes.Structure):
 
 
 def _card_number(text: str) -> bool:
-    """Whether a payment card's number is in it: 13 to 19 digits, the last of which fits the others (Luhn)."""
+    """Whether a payment card's number is in it: 14 to 19 digits that begin like one, the last of which fits the others (Luhn)."""
     def fits(number: str) -> bool:
-        digits = [int(d) for d in reversed(re.sub(r"\D", "", number))]
-        return sum(digits[::2] + [d * 2 - 9 * (d > 4) for d in digits[1::2]]) % 10 == 0
+        digits = [int(d) for d in reversed(number)]
+        return bool(_ISSUED.fullmatch(number)) and sum(digits[::2] + [d * 2 - 9 * (d > 4) for d in digits[1::2]]) % 10 == 0
 
-    return any(fits(found[0]) for shape in _CARDS for found in shape.finditer(text))
+    return any(fits(re.sub(r"\D", "", found[0])) for shape in _CARDS for found in shape.finditer(text))
 
 
 def _method(number: int, *args: Any) -> Callable[..., Any]:
@@ -102,8 +104,8 @@ def _method(number: int, *args: Any) -> Callable[..., Any]:
 
 
 _element_from_handle = _method(10, wintypes.HWND, _PTR, _OUT)
-_element_from_point = _method(7, wintypes.POINT, _OUT)
-_focused_element = _method(8, _OUT)
+_element_from_point = _method(11, wintypes.POINT, _PTR, _OUT)
+_focused_element = _method(12, _PTR, _OUT)
 _control_walker = _method(14, _OUT)
 _cache_request = _method(20, _OUT)
 _condition = _method(23, ctypes.c_int, _Variant, _OUT)
@@ -257,17 +259,22 @@ class _Reader:
         user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
         window = user32.GetAncestor(wintypes.HWND(user32.WindowFromPoint(wintypes.POINT(x, y))), 2) or 0  # GA_ROOT
         with _Refs() as refs:
-            return self._outwards(refs, refs.get(_element_from_point, self.automation, wintypes.POINT(x, y)), window)
+            return self._outwards(refs, refs.get(_element_from_point, self.automation, wintypes.POINT(x, y), self.cache), window)
 
     def focused(self) -> list[Control]:
         with _Refs() as refs:
-            return self._outwards(refs, refs.get(_focused_element, self.automation), front_window() or 0, levels=1)
+            return self._outwards(refs, refs.get(_focused_element, self.automation, self.cache), front_window() or 0, levels=1)
 
     def _outwards(self, refs: _Refs, element: Any, window: int, levels: int = 8) -> list[Control]:
         controls: list[Control] = []
-        # Not in one call with the element: Windows leaves its place unscaled then if its program does not know display scaling
-        element = element and refs.get(_updated, element, self.cache)
-        if element and self._get(element, _PID) in _own_programs():
+        if not element:
+            return []
+        # Windows leaves the place that comes with it unscaled if its program does not know display scaling
+        with contextlib.suppress(OSError):  # The page has just replaced it. All but that place is still right
+            again = refs.get(_updated, element, self.cache)
+            if again and self._get(again, _PID):
+                element = again
+        if self._get(element, _PID) in _own_programs():
             return []
         while element and levels:
             if control := self._control(element, window, any_kind=not controls):
@@ -300,7 +307,7 @@ def _ask(question: Callable[[_Reader], _T], budget_s: float) -> _T | None:
     if sys.platform != "win32":
         return None
     with _guard:
-        if _hanging is not None and not _hanging.done():
+        if busy():
             return None
         answer = _pool.submit(job)
     try:
@@ -312,6 +319,11 @@ def _ask(question: Callable[[_Reader], _T], budget_s: float) -> _T | None:
     except Exception as exc:
         print(f"[UIA] {type(exc).__name__}: {exc}", flush=True)
     return None
+
+
+def busy() -> bool:
+    """Whether a call hangs that its caller has given up on. Until it is done, all others get None at once."""
+    return _hanging is not None and not _hanging.done()
 
 
 def settle(budget_s: float) -> None:

@@ -1611,12 +1611,14 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         prev_gray: np.ndarray | None = None
                         prev_bounds = None
                         last_emit = 0.0
+                        hidden = None  # whether secrets were hidden in the last picture
                         while not self.stop_flag.is_set():
                             # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
                             # so manual text tasks have an initial screen reference, then suspend passive capture
                             # until Live is resumed (on-demand `media.frame.request` remains active!), or until the
-                            # floating bar is moved to another monitor.
-                            if not self.live_on and frames.latest is not None and frames.latest.bounds in (None, self._bar_monitor()):
+                            # floating bar is moved to another monitor or the user wants secrets hidden from now on.
+                            if (not self.live_on and frames.latest is not None and frames.latest.bounds in (None, self._bar_monitor())
+                                    and hidden in (None, getattr(self, "hide_secrets", True))):
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -1648,12 +1650,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 ratio = _compute_masked_screen_diff(prev_gray, gray)
                                 if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
                                     continue
-                            if getattr(self, "hide_secrets", True):  # Only now: other programs have to be asked where secrets are
+                            latest, hide = frames.latest, getattr(self, "hide_secrets", True)
+                            if hide:  # Only now: other programs have to be asked where secrets are
                                 try:
                                     frame = await asyncio.to_thread(shot, hide_secrets=True)
                                 except Exception:
                                     continue
-                            prev_gray, prev_bounds = gray, frame.bounds
+                                if frames.latest is not latest:  # The brain has got a newer one meanwhile
+                                    continue
+                            prev_gray, prev_bounds, hidden = gray, frame.bounds, hide
                             last_emit = now
                             await frames.publish(
                                 frame, "media.frame.meta", display=1, width=frame.width,
