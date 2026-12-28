@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
 
 _KEPT_LEADS = 5  # that are done, in case the user comes back to their task
-_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_LIVE_SETTINGS = ("confirm_actions", "virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
 _ADDED = "\nThe user has added this since:\n"
 _MEANWHILE = (
     "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
@@ -249,6 +249,7 @@ class TaskCrew:
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
         rt.app_control = owner.app_control
+        rt.ask_user = owner.ask_user and functools.partial(s.ask_user, lead)
         rt.sync_target_prompt()
         rt.on_event(functools.partial(self._on_event, lead))
         return lead

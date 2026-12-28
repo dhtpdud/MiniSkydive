@@ -1,0 +1,574 @@
+"""The user is asked before something is sent, paid or deleted (`actions/risky.py` and whoever asks it)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+
+import pytest
+from test_task_crew import _World
+from test_wake_word import _say, _session
+
+from skydive_agent.actions import risky, uia
+from skydive_agent.actions.parser import LineActionParser, parse_action_line
+from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent_screen.shared import UsersRoom
+from skydive_agent.api import skydive_session
+from skydive_agent.api.skydive_session import _answer_in
+from skydive_agent.types import ScreenFrame
+
+ASKS = {
+    "send": ("Send", "Send now", "Send message", "보내기", "전송", "메시지 보내기", "메시지 전송", "보내기 \u202a(Ctrl-Enter)\u202c", "&Send",
+             "보내기(S)", "전송하기", "메일발송하기", "发送", "發送", "发送(S)", "Schedule send", "Send 3 files"),
+    "pay": ("Pay", "Pay now", "Pay $12.00", "Buy now", "Buy it now", "Place your order", "Order now", "Confirm and pay", "Confirm & pay",
+            "Complete purchase", "결제하기", "12,000원 결제하기", "₩ 12,000 결제하기", "결제", "바로구매", "바로 구매", "구매하기", "주문하기",
+            "동의하고 결제하기", "확인 및 결제", "송금하기", "이체", "支付", "立即付款", "提交订单", "购买"),
+    "delete": ("Delete", "Delete…", "Delete file", "Yes, delete it", "Delete 3 items", "Permanently delete", "Delete Del", "Move to trash",
+               "Empty Recycle Bin", "삭제", "삭제(D)", "삭제(D) Del", "영구 삭제", "선택삭제", "3개 삭제", "대화 삭제", "삭제하기", "휴지통 비우기",
+               "删除", "永久删除"),
+}
+NOTHING = (
+    "", "OK", "확인", "취소", "Cancel", "Search", "검색", "내보내기", "가져오기/내보내기", "모든 폴더 보내기/받기", "Send/Receive All Folders",
+    "보낸 메일함", "삭제된 항목", "결제 내역", "주문 내역", "주문/배송", "정렬 (order by)", "정렬", "Deleted items", "Send feedback settings",
+    "Send feedback", "Order history", "Order by", "Sort order", "Payment methods", "PayPal", "Google Pay", "Purchase history", "Sent", "Sender",
+    "삭제 취소", "전송 취소", "주문 취소", "Undo delete", "맨 뒤로 보내기", "Send to back", "자동 삭제", "프롬프트 보내기 사용법", "Post", "게시",
+    "Forward", "Reply", "저장", "Save", "발송 내역", "付款方式", "已发送", "발신자", "의견 보내기", "Recycle Bin", "휴지통",
+    "Send us a message and our team will be happy to delete your order as soon as possible",
+)
+
+
+def test_the_names_of_buttons():
+    assert {name: risky.of_name(name) for what in ASKS for name in ASKS[what]} == {name: what for what in ASKS for name in ASKS[what]}
+    assert [name for name in NOTHING if risky.of_name(name)] == []
+    # The same words elsewhere only lead somewhere, or are the name of a file
+    assert [k for k in ("field", "listitem", "tab", "treeitem", "checkbox", "row") if risky.of_name("삭제", k)] == []
+    assert not risky.of_name("Buy tickets", "link") and risky.of_name("Buy tickets") == "pay" == risky.of_name("Buy now", "link")
+    assert not risky.of_name("이체", "link") and risky.of_name("이체하기", "link") == "pay"
+    assert risky.of_name("게시", typed=True) == risky.of_name("Post", typed=True) == "send"
+
+
+@pytest.mark.parametrize("command", [
+    "del a.txt", "rd /s /q build", "echo x & del a.txt", "if exist a.txt del a.txt", 'powershell -Command "Remove-Item a.txt -Force"',
+    "powershell Get-ChildItem x | Remove-Item", "for %f in (*.tmp) do del %f", 'python -c "import os; os.remove(\'a\')"', "rm -rf build",
+    "git clean -fdx", "robocopy a b /MIR", "powershell -c [IO.File]::Delete('a')", 'python -c "import shutil; shutil.rmtree(\'a\')"',
+    'cmd /c "del a.txt"', "powershell Clear-RecycleBin -Force", "cd x\ndel y", "bash -c 'find . -name x -delete'",
+])
+def test_shell_commands_that_delete(command):
+    assert risky.of_shell(command) == "delete"
+
+
+@pytest.mark.parametrize("command", [
+    "dir", "echo hello", "type del.txt", 'findstr "del" a.txt', "git status", "Get-ChildItem *.del", "powershell Get-Help format-table",
+    "python make_model.py", "skydive-agent app settings", "git log --diff-filter=D", "copy a b", "robocopy a b /E", "ipconfig /release",
+])
+def test_shell_commands_that_do_not(command):
+    assert risky.of_shell(command) == ""
+
+
+def test_a_shell_command_cannot_turn_the_question_off_unasked():
+    assert risky.of_shell("skydive-agent app settings set confirm_actions off") == "settings"
+
+
+@pytest.mark.parametrize("program, title, app", [
+    ("kakaotalk", "엄마", "chat"), ("kakaotalk", "카카오톡", ""), ("chrome", "(3) WhatsApp - Google Chrome", "chat"),
+    ("chrome", "받은편지함 (3) - me@gmail.com - Gmail - Google Chrome", "mail"), ("msedge", "Gmail 외 3페이지 - 개인 - Microsoft\u200b Edge", "mail"),
+    ("chrome", "Discord | #general | Server - Google Chrome", "chat"), ("chrome", "Home / X - Google Chrome", "chat"),
+    ("chrome", "How to use Discord - YouTube - Google Chrome", ""), ("notepad", "Slack - Notepad", ""), ("explorer", "Downloads", "files"),
+    ("chrome", "새 대화 - Claude - Google Chrome", "claude"), ("chrome", "Google Gemini - Google Chrome", "gemini"), ("outlook", "Inbox", "mail"),
+])
+def test_what_a_window_is_for(program, title, app):
+    assert risky._app(program, title) == app
+
+
+CHAT, SHOP, FILES, NOTES = 1, 2, 3, 4
+
+
+@pytest.fixture
+def pc(monkeypatch):
+    """What Windows would tell: the windows, the one in front, what is under the mouse and what has the keyboard."""
+    class Pc:
+        windows = {CHAT: ("kakaotalk", "엄마"), SHOP: ("chrome", "주문서 - Google Chrome"), FILES: ("explorer", "Downloads"), NOTES: ("notepad", "Notes")}
+        front, at, focus = CHAT, None, None
+        own = False  # MiniSkydive's own window is there
+
+    pc = Pc()
+    monkeypatch.setattr(risky, "window_at", lambda x, y: pc.front)
+    monkeypatch.setattr(risky, "of_window", lambda window: pc.windows[window])
+    monkeypatch.setattr(uia, "front_window", lambda: pc.front)
+    monkeypatch.setattr(uia, "at", lambda x, y: pc.at)
+    monkeypatch.setattr(uia, "focused", lambda: pc.focus)
+    return pc
+
+
+def control(kind, name="", value="", **more):
+    return uia.Control("1", kind, name, (0, 0, 100, 20), value=value, **more)
+
+
+def look(line, typed=None, **more):
+    cmd = parse_action_line(line)
+    points = [(cmd.args["x"], cmd.args["y"])] if "x" in cmd.args else [(cmd.args["x1"], cmd.args["y1"]), (cmd.args["x2"], cmd.args["y2"])] if "x1" in cmd.args else []
+    risk = risky.look(cmd, points, {} if typed is None else typed, **more) if risky.matters(cmd) or more.get("must") else None
+    return risk and (risk.what, risk.text)
+
+
+def test_a_messenger_that_tells_nothing_is_asked_about_once_text_was_typed(pc):
+    typed = {}
+    assert look("press enter", typed) is None and look("click 5 5", typed) is None  # opens a chat, for example
+    risky.note(parse_action_line('type "늦어요"'), None, typed)
+    assert look("press enter", typed) == look("click 5 5", typed) == look('type "\\n"', typed) == ("send", "늦어요")
+    assert look('type "!\\n"', typed) == ("send", "늦어요!") and look("press shift+enter", typed) is None
+    pc.at = control("button", "이모티콘")
+    assert look("click 5 5", typed) is None
+    pc.at = control("text", "엄마")  # only the window itself
+    assert look("click 5 5", typed) == ("send", "늦어요") and look("right_click 5 5", typed) is None
+    risky.note(parse_action_line("press enter"), None, typed)
+    assert typed == {} and look("press enter", typed) is None
+    risky.note(parse_action_line("hotkey ctrl+v"), None, typed)
+    assert look("press enter", typed) == ("send", "(Ctrl+V)")
+
+
+def test_what_the_field_holds_counts_also_if_the_user_typed_it(pc):
+    pc.focus = control("field", "Message #search", "hi all")
+    assert look("press enter") == ("send", "hi all")
+    for name in ("Search", "Search messages", "검색", "대화 검색", "Find or start a conversation"):
+        pc.focus = control("field", name, "mom")
+        assert look("press enter") is None and look('type "mom\\n"') is None
+    pc.front, pc.focus = CHAT, control("field", "Password", "", password=True)
+    pc.at = control("button", "Send")
+    assert look("click 5 5", {CHAT: "geheim"}) == ("send", "")  # never shown on the card
+
+
+def test_other_programs_ask_nothing_for_enter_but_for_a_button(pc):
+    pc.front = NOTES
+    assert look('type "a\\nb"', {NOTES: "x"}) is None and look("press enter", {NOTES: "x"}) is None
+    pc.front = SHOP
+    assert look('type "shoes\\n"') is None
+    pc.focus = control("button", "결제하기")
+    assert look("press enter") == look("press space") == look('type "\\n"') == ("pay", "")
+    pc.focus = control("button", "확인")
+    assert look("press enter") is None
+    pc.at = control("button", "결제하기")
+    assert look("click 5 5") == look("double_click 5 5") == look("mouse_down 5 5") == look("drag 5 5 6 6") == ("pay", "")
+    assert look("drag 5 5 300 300") is None and look("click 5 5 right") is None
+
+
+def test_files_are_deleted_by_key_but_not_the_letters_of_a_name(pc):
+    pc.front, pc.focus = FILES, control("listitem", "a.txt")
+    assert look("press delete") == look("hotkey shift+delete") == look("hotkey ctrl+d") == ("delete", "")
+    pc.focus = control("field", "이름 바꾸기", "a.txt")
+    assert look("press delete") is None
+    pc.focus, pc.at = None, control("menuitem", "보내기(N)")
+    assert look("click 5 5") is None
+    pc.at = control("menuitem", "삭제(D)")
+    assert look("click 5 5") == ("delete", "")
+    pc.front = NOTES
+    assert look("press delete") is None
+
+
+def test_mail_is_sent_by_its_own_keys_only(pc):
+    pc.windows[SHOP] = ("chrome", "Inbox - me@gmail.com - Gmail - Google Chrome")
+    pc.front, pc.focus = SHOP, control("field", "Message Body", "Hello")
+    assert look("press enter") is None and look('type "Hi,\\nMom"') is None and look("hotkey ctrl+enter") == ("send", "Hello")
+
+
+def test_a_prompt_for_an_ai_that_the_user_named_is_not_asked_about(pc):
+    pc.windows[SHOP] = ("chrome", "Claude - Google Chrome")
+    pc.front, pc.at = SHOP, control("button", "메시지 보내기")
+    assert look("click 5 5", goal="클로드한테 물어봐") is None and look("click 5 5", goal="물어봐") == ("send", "")
+    assert look("click 5 5", goal="클로드한테 물어봐", must=True) == ("send", "")
+    pc.windows[SHOP] = ("chrome", "파이썬 질문 - Google Chrome")
+    pc.at = control("button", "프롬프트 보내기")
+    assert look("click 5 5", goal="챗 GPT에 물어봐") is None and look("click 5 5", goal="엄마에게 보내") == ("send", "")
+    pc.at = control("button", "Delete")
+    assert look("click 5 5", goal="ask chatgpt") == ("delete", "")
+
+
+def test_a_terminal_is_no_way_around(pc):
+    pc.windows[NOTES] = ("windowsterminal", "PowerShell")
+    pc.front = NOTES
+    assert look('type "Remove-Item a.txt\\n"') == ("delete", "Remove-Item a.txt") and look("press enter", {NOTES: "del x"}) == ("delete", "del x")
+    assert look('type "dir\\n"') is None
+
+
+# The question
+
+YES, NO = True, False
+SEND = 'click 5 5'
+
+
+def test_only_a_whole_yes_or_no_is_an_answer():
+    for text in ("응", "네.", "예", "그래", "응응", "네, 보내 주세요.", "보내 줘", "해 줘", "확인", "Yes.", "ok", "Send!", "go ahead", "yes, send it", "好的", "发送"):
+        assert _answer_in(text, "send") is True, text
+    for text in ("아니", "아니요.", "취소", "하지 마", "보내지 마", "아니, 하지 마", "No.", "cancel", "don't", "No, don't send it", "不要"):
+        assert _answer_in(text, "send") is False, text
+    for text in ("", "음", "응 근데 7시로 바꿔", "보내기 전에 보여 줘", "아니 내일 보내", "ok delete", "yesterday", "멈춰", "안 보내"):
+        assert _answer_in(text, "send") is None, text
+    assert _answer_in("보내 줘", "delete") is None and _answer_in("지워 줘", "delete") is _answer_in("지워 줘", "Is that fine?") is True
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch, pc):
+    """A session with a client that says it has done everything. `carried`: what it was told to do."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(risky, "hits_us", lambda points: pc.own)
+    monkeypatch.setattr(risky, "come_back", lambda *_: None)
+    monkeypatch.setattr(skydive_session, "_REACTION_S", 0.0)
+    session, session.started = _session(tmp_path, wake=False)
+    session.mode, session.carried, emit = "drive", [], session.emit
+    session.latest_app_frame = ScreenFrame(b"", 100, 100)
+    session.client_capabilities = {"confirm"}
+    session.runtime.ask_user = lambda *a: session.ask_user(session.crew.default, *a)
+    pc.at, pc.focus = control("button", "보내기"), control("field", "", "늦어요")
+
+    async def answer(kind, **data):
+        await emit(kind, **data)
+        if kind == "computer.commands":
+            session.carried += [data["cmds"][0]["line"]] * (not data["cmds"][0]["line"].startswith("done"))
+            session._resolve(data["cmds"][0]["cmd_id"], {"ok": True})
+
+    session.emit = answer
+    return session
+
+
+async def asked(session, line=SEND, *, count=1):
+    """The command, under way, once the user is being asked about it."""
+    task = asyncio.create_task(session._wire_executor.execute(parse_action_line(line), session.latest_app_frame))
+    async with asyncio.timeout(3):
+        while len(session.ws.of("confirm.request")) < count or session.question is None:
+            assert not task.done(), task.result()
+            await asyncio.sleep(0.005)
+    return task, session.ws.of("confirm.request")[-1]
+
+
+async def do(session, line=SEND):
+    return await asyncio.wait_for(session._wire_executor.execute(parse_action_line(line), session.latest_app_frame), 3)
+
+
+async def client(session, kind, **data):
+    await session.handle_json(json.dumps({"type": kind, "data": data}))
+
+
+def test_yes_and_no_on_the_card(app):
+    async def run():
+        task, question = await asked(app)
+        assert (question["question"], question["detail"]) == ("send", "엄마\n[보내기]\n늦어요") and app.carried == []
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+        assert (await task).ok and app.carried == ["click 5 5"] and app.ws.of("confirm.closed") == [{"confirm_id": question["confirm_id"]}]
+
+        task, question = await asked(app, count=2)  # a yes is for one message
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved="true")  # whatever is not a yes is none
+        done = await task
+        assert not done.ok and done.error == risky.NO and len(app.carried) == 1
+        # Neither again nor in another way
+        assert (await do(app)).error == (await do(app, "press enter")).error == risky.NO and len(app.ws.of("confirm.request")) == 2
+        await _say(app, "이제 보내도 돼")  # until the user says something new
+        task, question = await asked(app, count=3)
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+        assert (await task).ok
+
+    asyncio.run(run())
+
+
+def test_nobody_answers(app, monkeypatch):
+    monkeypatch.setattr(skydive_session, "_ANSWER_S", 0.05)
+    done = asyncio.run(do(app))
+    assert done.error == risky.NOBODY and app.carried == [] and app.question is None and app.ws.of("confirm.closed")
+
+
+def test_the_answer_is_said_or_typed_without_the_wake_word(app):
+    async def run():
+        app.runtime.cfg.voice.wake_enabled, app._awake = True, False
+        for n, (answer, expected) in enumerate({"네, 보내 줘.": None, "아니": risky.NO}.items(), 1):
+            task, _ = await asked(app, count=n)
+            await _say(app, "음...")
+            await _say(app, "내일 날씨가 좋대")  # overheard
+            assert not task.done()
+            await _say(app, answer)
+            assert (await task).error == expected
+        app._refused.clear()
+        for n, (answer, expected) in enumerate({"응": None, "아니요": risky.NO}.items(), 3):
+            task, _ = await asked(app, count=n)
+            await client(app, "input.text.append", text=answer)
+            assert (await task).error == expected
+        assert app.started == [] and len(app.carried) == 2
+
+    asyncio.run(run())
+
+
+def test_other_words_mean_not_now_and_reach_the_task(app):
+    async def run():
+        task, _ = await asked(app)
+        await _say(app, "아니 7시로 바꿔 줘")
+        assert (await task).error == risky.SOMETHING_ELSE and app.started == ["아니 7시로 바꿔 줘"]
+        task, _ = await asked(app, count=2)  # so it may ask again, about the new one
+        await client(app, "input.text.append", text="잠깐만")
+        assert (await task).error == risky.SOMETHING_ELSE and app.started[1:] == ["잠깐만"]
+        assert app.carried == []
+
+    asyncio.run(run())
+
+
+def test_what_is_no_answer(app, monkeypatch):
+    async def run():
+        class Stranger:
+            enrolled = True
+            score = staticmethod(lambda pcm: 0.0)
+
+        task, question = await asked(app)
+        app.live_on, (mine, app.speaker) = True, (app.speaker, Stranger())
+        await _say(app, "네")
+        app.speaker = mine
+        assert not task.done()
+        # What the user had begun to say before they saw the question
+        app.question = skydive_session._Question(question["confirm_id"], "send", time.monotonic() + 9)
+        await _say(app, "네")
+        assert not task.done()
+        app.question = skydive_session._Question(question["confirm_id"], "send", 0.0)
+        # The AI itself, by its shell
+        assert not (await app.app_command("send", {"text": "yes"}))["ok"] and not task.done()
+        # Another task that clicks there meanwhile
+        app_own = risky.hits_us
+        monkeypatch.setattr(risky, "hits_us", lambda points: True)
+        assert (await do(app, "click 9 9")).error == (await do(app, 'type "yes"')).error == risky.OURS
+        monkeypatch.setattr(risky, "hits_us", app_own)
+        assert app.carried == [] and not task.done()
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+        assert (await task).ok
+
+    asyncio.run(run())
+
+
+def test_a_yes_does_not_count_for_another_screen(app, pc):
+    async def run():
+        async def yes(line, change, count):
+            task, question = await asked(app, line, count=count)
+            before = dict(vars(pc))
+            change()
+            await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+            error = (await task).error
+            vars(pc).clear()
+            vars(pc).update(before)
+            return error
+
+        changes = [lambda: setattr(pc, "front", SHOP), lambda: setattr(pc, "at", control("button", "삭제")), lambda: setattr(pc, "at", None),
+                   lambda: setattr(pc, "focus", control("field", "", "사랑해요"))]
+        for n, change in enumerate(changes, 1):
+            assert await yes(SEND, change, n) == risky.CHANGED
+        assert await yes("press enter", changes[0], 5) == await yes("press enter", changes[3], 6) == risky.CHANGED
+        assert app.carried == [] and await yes(SEND, lambda: None, 7) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop", ["nack", "esc", "stop"])
+def test_stop_ends_the_question(app, stop):
+    async def run():
+        del app.runtime.submit_text
+        app.runtime.llm = Model(["click 5 5"])
+        await app._start_task("엄마한테 늦는다고 보내", source="text")
+        async with asyncio.timeout(3):
+            while app.question is None:
+                await asyncio.sleep(0.005)
+        if stop == "nack":
+            await client(app, "computer.input.nack", scope="user")
+        elif stop == "esc":
+            app._on_global_esc(False)
+        else:
+            await _say(app, "멈춰")
+        async with asyncio.timeout(3):
+            while app.question is not None or not any(t["state"] == "stopped" for t in app.ws.of("task.updated")):
+                await asyncio.sleep(0.005)
+        assert app.carried == [] and app.ws.of("confirm.closed")
+        await app.runtime.aclose()
+
+    asyncio.run(run())
+
+
+class Model:
+    """Gives one reply after the other, and keeps what it was asked."""
+
+    last_usage, last_ttft_ms = {}, 1.0
+
+    def __init__(self, replies):
+        self.replies, self.asked = list(replies), []
+
+    async def stream_fast_action(self, messages):
+        self.asked.append(json.dumps(messages, ensure_ascii=False))
+        await asyncio.sleep(0.05)
+        yield (self.replies.pop(0) if self.replies else 'done "ok"') + "\n"
+
+    async def reflect_low_thinking(self, messages):
+        self.asked.append(json.dumps(messages, ensure_ascii=False))
+        from skydive_agent.llm.client import LLMCallResult
+
+        return LLMCallResult(content='{"task_completed": false, "should_continue": false, "next_action_plan": ""}', elapsed_ms=1.0)
+
+
+def test_after_a_no_the_rest_of_the_reply_is_left_out_and_the_model_knows_why(app):
+    async def run():
+        del app.runtime.submit_text
+        model = app.runtime.llm = Model(['confirm "엄마에게 \'늦어요\' 보내기"\nclick 5 5\nsay "보냈어요"\ndone "sent"', 'say "안 보냈어요"\ndone "ok"'])
+        await app._start_task("엄마한테 늦는다고 보내", source="text")
+        async with asyncio.timeout(5):
+            while app.question is None:
+                await asyncio.sleep(0.005)
+            question = app.ws.of("confirm.request")[0]
+            assert question["question"] == "send" and question["detail"].startswith("엄마에게 '늦어요' 보내기\n엄마\n")
+            await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
+            while not app.runtime.is_idle:
+                await asyncio.sleep(0.005)
+        assert [s["text"] for s in app.ws.of("say")] == ["안 보냈어요"] and app.carried == []
+        assert risky.NO in json.loads(json.dumps(model.asked[1])).replace('\\"', '"')
+        await app.runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_the_model_can_ask_about_anything_by_itself(app, pc):
+    async def run():
+        pc.at = control("button", "차단")
+        assert (await do(app)).ok  # it did not ask, and this is no name to know
+        assert (await do(app, 'confirm "민수를 차단할까요?"')).ok and app.question is None
+        await do(app, "scroll 5 5 0 100")  # only for what acts
+        task, question = await asked(app)
+        assert question["question"] == "민수를 차단할까요?" and question["detail"] == "엄마\n[차단]"
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
+        assert (await task).error == risky.NO == (await do(app)).error  # nor without asking
+        pc.at = control("button", "닫기")
+        assert (await do(app)).ok
+        await do(app, 'confirm "x"')
+        app.runtime.goal_at = time.monotonic()  # another request
+        assert (await do(app)).ok
+
+    asyncio.run(run())
+
+
+def test_who_is_not_asked(app, pc):
+    async def run():
+        app.runtime.cfg.agent.confirm_actions = False
+        assert (await do(app)).ok and (await do(app, 'confirm "x"')).ok and (await do(app)).ok  # the user has turned it off
+        app.runtime.cfg.agent.confirm_actions, app.runtime.ask_user, app.client_capabilities = True, None, set()  # an older client
+        assert (await do(app)).ok and (await do(app, 'confirm "x"')).error == risky.NOT_ASKED
+        assert app.ws.of("confirm.request") == []
+
+    asyncio.run(run())
+
+
+def test_half_a_sentence_sends_nothing(app):
+    async def run():
+        app.runtime._state = "early_acting"
+        assert (await do(app)).error == risky.WHILE_SPEAKING and app.ws.of("confirm.request") == [] == app.carried
+
+    asyncio.run(run())
+
+
+def test_the_connection_ends_while_the_user_is_asked(app):
+    async def run():
+        del app.runtime.submit_text
+        app.runtime.llm = Model(["click 5 5"])
+        app.base_runtime.cfg.agent.dry_run = True
+
+        async def receive():
+            if not app.ws.of("confirm.request"):
+                await asyncio.sleep(0.01)
+                if not app._tasks:
+                    return {"type": "websocket.receive", "text": json.dumps({"type": "input.text.append", "data": {"text": "보내"}})}
+                return {"type": "websocket.receive"}
+
+            async def gone(raw):
+                raise RuntimeError("the connection is closed")
+
+            app.ws.send_text = gone
+            return {"type": "websocket.disconnect"}
+
+        async def accept():
+            pass
+
+        app.ws.receive, app.ws.accept = receive, accept
+        await asyncio.wait_for(app.run(), 5)
+        assert app.question is None and app.carried == [] and app.runtime.is_idle
+
+    asyncio.run(run())
+
+
+def test_a_shell_command_that_deletes(app, monkeypatch):
+    ran = []
+
+    async def shell(command, **_):
+        ran.append(command)
+        return "ran"
+
+    monkeypatch.setattr("skydive_agent.agent.runtime.run_safe_bash", shell)
+
+    async def run():
+        assert await app.runtime._run_bash("dir") == "ran"
+        for n, approved in enumerate((True, False), 1):
+            task = asyncio.create_task(app.runtime._run_bash("del a.txt"))
+            while len(app.ws.of("confirm.request")) < n:
+                await asyncio.sleep(0.005)
+            question = app.ws.of("confirm.request")[-1]
+            assert (question["question"], question["detail"]) == ("delete", "del a.txt")
+            await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=approved)
+            if approved:
+                assert await task == "ran"
+            else:
+                assert risky.NO in (await task).format_text()
+        assert risky.NO in (await app.runtime._run_bash("rd /s /q x")).format_text() and ran == ["dir", "del a.txt"]
+        app.runtime.cfg.agent.confirm_actions = False
+        assert await app.runtime._run_bash("del b.txt") == "ran"
+
+    asyncio.run(run())
+
+
+def test_the_command_that_asks_is_read_only_with_quotes():
+    assert parse_action_line('confirm "엄마에게 "늦어요" 보내기"').args == {"text": '엄마에게 "늦어요" 보내기'}
+    assert parse_action_line("Confirm the order went through") is None and parse_action_line('confirm ""') is None
+    parser = LineActionParser()
+    assert [c.args.get("text") for c in parser.feed('confirm "두 줄\n보내기"\npress enter\n')] == ["두 줄\n보내기", None]
+
+
+def test_only_who_can_be_asked_is_told_of_it():
+    with_it = build_system_prompt("windows", asks_first=True)
+    assert 'confirm "QUESTION"' in with_it and "Sending, paying, deleting" in with_it
+    for target in ("windows", "macos", "linux", "android"):
+        plain = build_system_prompt(target)
+        assert "confirm \"" not in plain and "__CONFIRM" not in plain
+        assert target == "windows" or build_system_prompt(target, asks_first=True) == plain
+
+
+def test_one_task_asks_while_another_goes_on(tmp_path, monkeypatch, pc):
+    """Two leads at one mouse: who is waiting for the user does not hold it."""
+    async def run():
+        world = _World(tmp_path, monkeypatch)
+        await world.handle_json(json.dumps({"type": "session.create", "data": {"capabilities": ["confirm"], "mode": "drive"}}))
+        chat, game = world.desk.new("엄마", rect=(0, 0, 200, 300)), world.desk.new("game", rect=(200, 0, 400, 300))
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(risky, "hits_us", lambda points: False)
+        monkeypatch.setattr(risky, "window_at", lambda x, y: world.desk.at(x, y))
+        monkeypatch.setattr(risky, "of_window", lambda handle: ("KakaoTalk", world.desk.titles.get(handle, "")))
+        monkeypatch.setattr(uia, "front_window", world.desk.foreground)
+        monkeypatch.setattr(uia, "at", lambda x, y: control("button", "보내기" if x < 200 else "주사위"))
+        monkeypatch.setattr(uia, "focused", lambda: control("field", "", "늦어요"))
+        monkeypatch.setattr(risky.win, "map_windows_coords", lambda x, y, **_: (x, y))
+        world.crew.room = UsersRoom(world.desk, "pixel")
+        leads = [world.crew._make_lead(name, None) for name in ("task-a", "task-b")]
+        for lead, window in zip(leads, (chat, game)):
+            world.crew.room.join(lead.name)
+            world.crew.room._hand_over({window}, lead.name)
+        assert all(lead.runtime.asks_first and lead.runtime.ask_user for lead in leads)
+
+        def click(lead, x):
+            return asyncio.create_task(lead.runtime.executor.execute(parse_action_line(f"click {x} 100"), world.desk.picture()))
+
+        sending = click(leads[0], 100)
+        await world.until(lambda: world.question is not None)
+        for _ in range(3):
+            assert (await asyncio.wait_for(click(leads[1], 300), 3)).ok
+        assert not sending.done() and world.played("엄마") == 0 and world.played("game") == 3
+        question = next(d for k, d in world.sent if k == "confirm.request")
+        await world.handle_json(json.dumps({"type": "confirm.reply", "data": {"confirm_id": question["confirm_id"], "approved": True}}))
+        assert (await sending).ok and world.played("엄마") == 1
+        await world.close()
+
+    asyncio.run(run())

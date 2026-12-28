@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 import math
 import re
@@ -20,7 +21,7 @@ import struct
 import sys
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any
 
@@ -28,6 +29,8 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..actions import risky
+from ..actions import windows_executor as win
 from ..actions.esc_monitor import GlobalEscMonitor, expect_client_esc
 from ..actions.executor import (
     ActionExecutor,
@@ -97,6 +100,20 @@ _STOP_PHRASE_RE = re.compile(
     r"|(?:stop|cancel)(?: (?:it|that|this|now))?|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)\W*",
     re.IGNORECASE,
 )
+# What answers a question of `ask`, said or typed on its own: without spaces and punctuation, in small letters
+_YES = "응|네|넵|예|그래|그래요|좋아|좋아요|맞아|맞아요|확인|오케이|해|해요|해줘|해줘요|해주세요|진행해|진행해줘|yes|yeah|yep|sure|ok|okay|goahead|doit|please|confirm|好|好的|是|是的|可以|行|对|确认"
+_YES_FOR = {
+    "send": "보내|보내요|보내줘|보내줘요|보내주세요|전송해|전송해줘|send|sendit|发送|发吧|发",
+    "pay": "결제해|결제해줘|결제해주세요|구매해|구매해줘|주문해|주문해줘|사|사줘|송금해|송금해줘|보내|보내줘|pay|payit|buy|buyit|order|orderit|支付|付款|购买",
+    "delete": "지워|지워줘|지워주세요|삭제해|삭제해줘|삭제해주세요|delete|deleteit|删除|删吧|删掉",
+}
+_NO_RE = re.compile(
+    "(?:아니|아니야|아니요|아니오|아뇨|취소|취소해|취소해줘|취소해주세요|하지마|하지마요|하지마세요|보내지마|보내지마세요|결제하지마|사지마|지우지마|삭제하지마"
+    "|안돼|안돼요|싫어|됐어|됐어요|나중에|no|nope|nothanks|notnow|cancel|cancelit|dont|donot|dontdoit|dontsend|dontsendit|不|不要|不用|不行|取消|别|别发|算了)+"
+)
+_ANSWER_S = 60.0
+_REACTION_S = 0.3  # What began sooner than this after the question came up was not said about it
+_REFUSED_S = 600.0  # For so long the same is not asked again after a no, unless the user says something new
 _CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\uac00-\ud7a3]")
 
 
@@ -110,6 +127,15 @@ def _is_voice_filler(text: str) -> bool:
     if len(cleaned) <= 18 and not _CJK_OR_LATIN_RE.search(cleaned):
         return True
     return False
+
+
+def _answer_in(text: str, question: str) -> bool | None:
+    """True = yes, False = no, None = it is something else, or more than that."""
+    said = re.sub(r"[\W_]+", "", text.casefold())
+    if _NO_RE.fullmatch(said):
+        return False
+    more = _YES_FOR.get(question) or "|".join(_YES_FOR.values())
+    return True if said and re.fullmatch(f"(?:{_YES})*(?:{more})?", said) else None
 
 
 def _is_incomplete_partial_prefix(text: str) -> bool:
@@ -392,6 +418,8 @@ class _SkydiveWireExecutor:
         self._local_macos = MacOSExecutor(coord_space=session.base_runtime.cfg.agent.coord_space)
         self._alt_executors: dict[tuple[str, str], ActionExecutor] = {}
         self._alone: Alone | None = None  # since something was opened on Windows
+        self._to_ask: tuple[float, str] = 0.0, ""  # for which request, and the question of `confirm` for the command after it
+        self._declined: tuple[float, str, risky.Risk] | None = None  # ... and what it was about that the user did not agree to
 
     @property
     def _runtime(self) -> SkyDiveRuntime:
@@ -434,21 +462,97 @@ class _SkydiveWireExecutor:
         return app if app is not None and (frame is None or frame.bounds in (None, app.bounds)) else frame
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if cmd.verb == "confirm":
+            if self._runtime.cfg.agent.confirm_actions and self._session.mode != "dry-run" and not self._session.asks_first:
+                return ActionResult(command=cmd, ok=False, error=risky.NOT_ASKED)
+            self._to_ask = self._runtime.goal_at, cmd.args["text"]
+            return ActionResult(command=cmd)
+        if self._session.asks_first and cmd.verb in risky.ACTING:
+            return await self._ask_first(cmd, frame)
+        return await self._in_turn(cmd, frame, self._execute)
+
+    async def _in_turn(self, cmd: ActionCommand, frame: ScreenFrame | None, do: Any) -> ActionResult:
         crew = self._session.crew
         if crew.room is None or self._session._resolved_target() != "windows" or cmd.verb.lower() in _NON_GUI_VERBS:
-            return await self._execute(cmd, frame)
-        return await crew.room.use((self._lead or crew.default).name, cmd, frame, self._execute)
+            return await do(cmd, frame)
+        return await crew.room.use((self._lead or crew.default).name, cmd, frame, do)
+
+    async def _ask_first(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """Carry `cmd` out, but if it sends, pays or deletes something, only after the user has said yes.
+
+        Whether it does is seen at its turn, with its window in front. They are asked in between turns, so that other tasks go on."""
+        session, runtime = self._session, self._runtime
+        words = self._to_ask[1] if self._to_ask[0] == runtime.goal_at else ""
+        declined = self._declined if self._declined and self._declined[0] == runtime.goal_at else None
+        seen = self._seen(frame)
+        shot = replace(frame, bounds=seen.bounds) if frame is not None and seen is not None and frame.bounds is None else frame or seen
+        points = [win.map_windows_coords(x, y, frame=shot, primary_bounds=win.get_windows_primary_bounds(), coord_space=runtime.cfg.agent.coord_space)
+                  for x, y in risky.spots(cmd)]
+        risk: risky.Risk | None = None
+        agreed = False
+
+        def check() -> str | None:
+            """Why it must not be done, or not yet. None = it may."""
+            nonlocal risk, words
+            if session.question is not None and risky.hits_us(points):
+                return risky.OURS
+            if not (words or declined or risky.matters(cmd)):
+                return None
+            if agreed:
+                try:
+                    risky.come_back(self._desk(), risk.window, points)  # type: ignore[union-attr]
+                except RuntimeError:
+                    return risky.CHANGED
+            now = risky.look(cmd, points, session.typed, goal=runtime._current_goal or "", must=bool(words or declined))
+            if agreed:
+                return None if now == risk else risky.CHANGED
+            self._to_ask = 0.0, ""
+            if now is not None and not now.what and not words:  # not its first try: only the same is asked about without `confirm`
+                if declined is None or now != declined[2]:
+                    return None
+                words = declined[1]
+            if now is not None and runtime._state == "early_acting":
+                return risky.WHILE_SPEAKING
+            risk = now
+            return now and "not yet"
+
+        async def do(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+            done = await self._execute(cmd, frame, check)
+            if done.ok:
+                await asyncio.to_thread(risky.note, cmd, risk, session.typed)
+            return done
+
+        done = await self._in_turn(cmd, frame, do)
+        if risk is None or done.ok:
+            return done
+        if not risk.what:
+            self._declined = runtime.goal_at, words, risk
+        detail = f"{words}\n{risk.detail}" if risk.what and words else risk.detail
+        about = risk.what, risk.window, "" if risk.what else risk.control
+        answer = await session.ask(self._lead or session.crew.default, risk.what or words, detail, about)
+        if answer is not True:
+            why = risky.NOBODY if answer is None else risky.NO if answer is False else risky.SOMETHING_ELSE
+            return ActionResult(command=cmd, ok=False, error=why)
+        agreed = True
+        done = await self._in_turn(cmd, frame, do)
+        if done.ok:
+            self._declined = None
+        return done
+
+    def _desk(self) -> UsersDesk:
+        return self._session.crew.room.desk if self._session.crew.room else UsersDesk()
 
     async def _open(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if self._session.crew.shares():
             return await open_page(cmd, self._local_executor().execute, in_front=self._session.crew.room.in_own_browser)
         if self._session._resolved_target() == "windows" and sys.platform == "win32":
             if self._alone is None:
-                self._alone = Alone(self._session.crew.room.desk if self._session.crew.room else UsersDesk())
+                self._alone = Alone(self._desk())
             return await self._alone.open(cmd, self._local_executor().execute)
         return await self._local_executor().execute(cmd, frame)
 
-    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None, check: Any = None) -> ActionResult:
+        """`check`: asked right before the command goes to the screen. Whatever it returns is why it does not."""
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -491,6 +595,8 @@ class _SkydiveWireExecutor:
                         return ActionResult(command=cmd, ok=False, error=f"nothing was typed: {exc}")
                 if verb != "type":  # it may go to another window
                     self._alone.leave()
+        if check is not None and (why := await asyncio.to_thread(check)):
+            return ActionResult(command=cmd, ok=False, error=why)
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
             print("[APP] open_app", flush=True)
@@ -693,6 +799,13 @@ class _SkydiveWireExecutor:
         )
 
 
+@dataclass(frozen=True)
+class _Question:
+    id: str
+    about: str
+    since: float  # what the user began to say before this is no answer
+
+
 class SkydiveAppSession:
     """One connected `Skydive-Agent.app` WebSocket session backed by `SkyDiveRuntime`."""
 
@@ -735,6 +848,11 @@ class SkydiveAppSession:
         self._watch_paused_by_escape: bool = False
         self._cmd_serial: int = 0
         self._pending: dict[str, asyncio.Future[Any]] = {}
+        self.question: _Question | None = None  # that the user is being asked right now
+        self._asking = asyncio.Lock()
+        self._refused: dict[tuple[str, Any], tuple[float, bool | None]] = {}  # what they did not agree to: when, and how
+        self._user_spoke_at = 0.0
+        self.typed: dict[int, str] = {}  # window -> what the AI has typed there and not sent yet
 
         self.latest_app_frame: ScreenFrame | None = None
         self._app_monitor: tuple[int, int, int, int] | None = None  # what the app's frames show from now on
@@ -911,6 +1029,7 @@ class SkydiveAppSession:
                 await self.set_label("Idle" if label == "Listening" and not self._awake else label, detail)
 
             async def _open_rt_task(title: str) -> None:
+                self._user_spoke_at = time.monotonic()
                 await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
                 self._task_serial += 1
                 tid = str(self._task_serial)
@@ -1202,6 +1321,56 @@ class SkydiveAppSession:
         finally:
             self._pending.pop(key, None)
 
+    @property
+    def asks_first(self) -> bool:
+        """Whether the user is asked before something is sent, paid or deleted on the screen."""
+        return self.runtime.asks_first and self.mode != "dry-run" and sys.platform == "win32" and self._resolved_target() == "windows"
+
+    async def ask(self, lead: Lead, question: str, detail: str, about: Any = None) -> bool | str | None:
+        """Have the user decide. `question`: "send", "pay", "delete" or "settings", which the app puts in their language, or a text.
+        `about`: after a no, the same is not asked again until they say something new.
+
+        Returns True = yes, False = no, "else" = they said something else, None = no answer."""
+        at, refusal = self._refused.get((lead.name, about), (-math.inf, None))
+        if about is not None and at > max(self._user_spoke_at, time.monotonic() - _REFUSED_S):
+            return refusal
+        async with self._asking:  # one after another, or a yes might go to the wrong one
+            key = "confirm_" + uuid.uuid4().hex
+            self.question = _Question(key, question, time.monotonic() + _REACTION_S)
+            print("[ASK] Asking the user", flush=True)
+            try:
+                answer = await self._ask_client(
+                    key, "confirm.request", timeout=_ANSWER_S, confirm_id=key, question=question, detail=self.crew.mark(lead) + detail)
+            finally:
+                self.question = None
+                with contextlib.suppress(Exception):  # the connection may be what ended
+                    await self.emit("confirm.closed", confirm_id=key)
+        print(f"[ASK] {answer!r}", flush=True)
+        if about is not None and answer in (False, None):
+            self._refused[lead.name, about] = time.monotonic(), answer
+        return answer
+
+    async def ask_user(self, lead: Lead, question: str, detail: str) -> bool | None:
+        """As `SkyDiveRuntime.ask_user`."""
+        answer = await self.ask(lead, question, detail, question if question in ("delete", "settings") else None)
+        return None if answer is None else answer is True
+
+    def _drop_question(self) -> None:
+        if self.question is not None:
+            self._resolve(self.question.id, None)
+
+    def _answers(self, text: str, began: float, *, meant: bool) -> bool:
+        """Take `text` as the answer to the open question. False = there is something in it for the task as well.
+        `meant`: it was said to MiniSkydive, so it counts as "not now" if it is neither yes nor no."""
+        if self.question is None or began < self.question.since:
+            return False
+        answer = _answer_in(text, self.question.about)
+        if answer is not None:
+            self._resolve(self.question.id, answer)
+        elif meant and not _is_voice_filler(text):
+            self._resolve(self.question.id, "else")
+        return answer is not None
+
     async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
         try:
             return await self._ask_client(cmd_id, "computer.commands", timeout=timeout, cmds=[item], frame_seq=item.get("frame_seq"))
@@ -1218,6 +1387,8 @@ class SkydiveAppSession:
             "listen": ("live.start" if args.get("on") else "live.stop", {}),
         }
         if name in as_event:
+            if name == "send" and self.question is not None:  # the AI itself can run this command
+                return {"ok": False, "error": "The user is being asked something, which only they can answer in the app."}
             kind, data = as_event[name]
             await self.handle_json(json.dumps({"type": kind, "data": data}))
         elif name != "status":
@@ -1571,8 +1742,8 @@ class SkydiveAppSession:
             task.cancel()
 
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
-        if self._partial_asr_task is not None and not self._partial_asr_task.done():
-            return
+        if self._partial_asr_task is not None and not self._partial_asr_task.done() or self.question is not None:
+            return  # half an answer is none
 
         cancel_gen = self._speech_cancel_gen
 
@@ -1657,6 +1828,7 @@ class SkydiveAppSession:
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
         started_at, ended_at = self._speech_started_at, time.monotonic()
+        began = started_at if live else ended_at - len(pcm16k) / 32000
         called_early = self._called_now
 
         async def _run() -> None:
@@ -1672,6 +1844,10 @@ class SkydiveAppSession:
                 transcript = asr_ev.text.strip()
                 command = self._after_wake_word(transcript) if live else None
                 called = command is not None
+                if self._answers(command or transcript, began, meant=not live or called or self._awake):
+                    await self.emit("live.transcript", role="user", text=command or transcript, final=True)
+                    await self._settle_label()
+                    return
                 if command is not None:
                     self._awake = True
                     self._awake_until = time.monotonic() + self.runtime.cfg.voice.idle_timeout_s
@@ -1688,6 +1864,7 @@ class SkydiveAppSession:
                 goal = self._with_previous(transcript, started_at) if live else transcript
                 if transcript and not _is_voice_filler(transcript):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
+                    self._user_spoke_at = time.monotonic()
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
                         # A realtime provider did not hear this utterance (it was recognized here), so send it as text
@@ -1813,6 +1990,7 @@ class SkydiveAppSession:
                 # shortcut: once awake, a realtime provider hears everyone; verify per utterance if that matters.
                 if (
                     self._realtime_active()
+                    and self.question is None  # the answer is for this app, not for the provider
                     and self._awake
                     and self._enroll is None
                     and not self.runtime.vad.in_speech
@@ -1888,6 +2066,7 @@ class SkydiveAppSession:
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
             self.runtime.app_control = "app_control" in self.client_capabilities
+            self.runtime.ask_user = functools.partial(self.ask_user, self.crew.default) if "confirm" in self.client_capabilities else None
             self.runtime.sync_target_prompt()  # helper agents only while it may act
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
@@ -1957,12 +2136,16 @@ class SkydiveAppSession:
                         await self.runtime.agents.stop()
                     self._voice_goal = ""  # nothing goes on with what was said before
                     await self.crew.stop("drive_consent_revoked")
+                    self._drop_question()
                     await self._close_active_tasks("stopped", outcome="cancelled", reason="drive_consent_revoked")
                     self.runtime.sync_target_prompt()
             return
 
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
+            if text and self._answers(text, time.monotonic(), meant=True):
+                return
+            self._user_spoke_at = time.monotonic()
             if text and not await self._to_task_manager(text):
                 await self._start_task(text, source="text")
             return
@@ -2047,6 +2230,7 @@ class SkydiveAppSession:
             await self.crew.stop(f"nack:{scope}")
             if self.runtime.agents is not None:
                 await self.runtime.agents.stop()
+            self._drop_question()  # what a realtime provider has begun waits for the answer
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
             if scope == "escape":
                 if self.live_on:
@@ -2067,7 +2251,10 @@ class SkydiveAppSession:
                 await self.crew.stop_lead(tid)
             else:
                 await self.runtime.stop_current(reason=etype)
+                if self._realtime is not None:
+                    self._drop_question()
             if etype == "task.activate":
+                self._user_spoke_at = time.monotonic()
                 await self._start_task(rec["title"], source="task_reactivate")
             else:
                 rec["state"] = "stopped" if etype == "task.dismiss" else "done"
@@ -2247,7 +2434,7 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc."""
         self._calculator.typed = ""  # in the calculator that clears everything
-        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self.crew.working
+        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self.crew.working or self.question is not None
         if not busy and not is_double:
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
@@ -2266,6 +2453,7 @@ class SkydiveAppSession:
                 await self.runtime.agents.stop()
         else:
             await self.crew.pause("user_esc")
+        self._drop_question()
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
             if self.live_on:

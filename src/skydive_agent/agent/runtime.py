@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 
-from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
+from ..actions import risky
+from ..actions.bash_tool import BashExecResult, check_bash_safety, parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -66,7 +67,7 @@ EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old", "monitor"})  # The model needs their result before it can go on
-_UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
+_UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby", "confirm"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as long as the screen changes
@@ -440,7 +441,7 @@ class SkyDiveRuntime:
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
-            app_control=self.app_control and self.cfg.agent.allow_slow_bash)
+            app_control=self.app_control and self.cfg.agent.allow_slow_bash, asks_first=self.asks_first)
         return prompt + (self.rules if team and self.cfg.agent.max_tasks > 1 else "") + user_instructions(self.cfg.agent.common_instructions) + (
             saved_notes.prompt(opens=self._resolved_target() == "windows") if self._keeps_routes else "")
 
@@ -684,7 +685,15 @@ class SkyDiveRuntime:
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         return self._capture_if_enabled(label)
 
+    @property
+    def asks_first(self) -> bool:
+        """Whether the user is asked before something is sent, paid or deleted."""
+        return self.ask_user is not None and self.cfg.agent.confirm_actions
+
     async def _run_bash(self, command: str) -> BashExecResult:
+        if self.asks_first and (risk := risky.of_shell(command)) and check_bash_safety(command) is None:
+            if not (yes := await self.ask_user(risk, command)):  # type: ignore[misc]
+                return BashExecResult(command, -1, "", f"Not run: {risky.NOBODY if yes is None else risky.NO}", 0.0)
         env = None
         if self.app_control:  # for `skydive-agent app`; last on the PATH, so that `python` stays the user's own
             env = {**os.environ, "SKYDIVE_DS_PORT": str(self.cfg.server.port),
@@ -1716,8 +1725,8 @@ class SkyDiveRuntime:
                                 left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}"
                             if left_out or self._cancel_event.is_set():
                                 continue
-                        if step_results and step_results[-1].command.verb == "quick_open" and not step_results[-1].ok:
-                            continue  # or the `open_app` after it opens the wrong app once more
+                        if step_results and step_results[-1].command.verb in ("quick_open", "confirm") and not step_results[-1].ok:
+                            continue  # or the `open_app` after it opens the wrong app once more, or what nobody has agreed to is done
                         if cmd.verb == "background" and (ordered or not may_order):
                             refused = True  # so the `say` after it must not tell the user that it is being done
                             step_results.append(ActionResult(
