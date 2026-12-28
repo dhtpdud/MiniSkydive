@@ -69,6 +69,15 @@
     <string name="lbl_llm_key">API 키</string>
     <string name="ph_key">API 키 입력 (로컬 서버에는 필요 없습니다)</string>
     <string name="ph_key_keep">저장됨. 비워 두면 유지됩니다.</string>
+    <string name="lbl_termux">Termux 연결</string>
+    <string name="btn_connect">자동 연결</string>
+    <string name="connecting_termux">Termux에 연결하는 중…</string>
+    <string name="desc_termux">이 기기의 Termux에 설치된 Claude Code로 작업합니다. API 키가 필요 없고, 사용량은 Claude 요금제 한도에서 차감됩니다.\n\n\'자동 연결\'을 누르면 앱이 Termux를 열어 설정하고 돌아와, 연결을 확인한 뒤 이 프로필로 작업합니다. 처음에는 몇 분 걸릴 수 있습니다. Claude에 로그인하지 않았다면 열리는 페이지에서 로그인하세요.\n\nTermux는 F-Droid 버전이어야 하며, 그 안에 Claude Code가 미리 설치되어 있어야 합니다. 자주 끊기면 Termux의 배터리 사용을 \'제한 없음\'으로 바꾸세요.</string>
+    <string name="setup_copied">자동으로 입력하지 못해 명령을 복사했습니다. Termux에 붙여넣고 Enter를 누르세요.</string>
+    <string name="termux_needs_permission">먼저 필요한 권한(접근성 서비스)을 켠 뒤, 여기로 돌아와 \'자동 연결\'을 다시 누르세요.</string>
+    <string name="termux_failed">Termux에서 설정하지 못했습니다: %1$s</string>
+    <string name="need_termux">먼저 Termux와 그 안에 Claude Code를 설치하세요.</string>
+    <string name="claude_code_closed">Termux의 Claude Code에 연결할 수 없습니다. Termux를 한 번 연 뒤 다시 시도해 주세요</string>
     <string name="lbl_effort">추론 강도</string>
     <string name="effort_none">끔</string>
     <string name="effort_low">낮음</string>

@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService) { launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE) }
+        form = SettingsForm(this, scope, AppPreferences(this), ::reloadRunningService, ::launchCompanion) { launchCompanion(FloatingCompanionService.ACTION_ENROLL_VOICE) }
         window.statusBarColor = Color.parseColor("#0B0F19")
         setContentView(buildRootLayout())
     }
@@ -60,7 +60,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
-        form.refreshVoice() // it may have been enrolled meanwhile
+        form.resume() // it may have been enrolled meanwhile
     }
 
     private fun buildRootLayout(): View {

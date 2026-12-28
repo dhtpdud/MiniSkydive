@@ -4,6 +4,7 @@ import ai.miniskydive.app.R
 import ai.miniskydive.app.brain.AgentProfile
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AppPreferences
+import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.EFFORTS
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.OpenAICompatibleClient
@@ -11,11 +12,19 @@ import ai.miniskydive.app.brain.PRESETS
 import ai.miniskydive.app.brain.Preset
 import ai.miniskydive.app.brain.SettingsFile
 import ai.miniskydive.app.brain.SpeakerVerifier
+import ai.miniskydive.app.brain.TermuxSetup
+import ai.miniskydive.app.brain.isClaudeCode
 import ai.miniskydive.app.brain.urlOrigin
+import ai.miniskydive.app.service.FloatingCompanionService
+import ai.miniskydive.app.service.MiniSkydiveAccessibilityService
+import ai.miniskydive.app.service.MiniSkydiveAccessibilityService.Companion.TERMUX
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.os.PersistableBundle
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -42,6 +51,7 @@ class SettingsForm(
     private val scope: CoroutineScope,
     private val prefs: AppPreferences,
     private val onSaved: () -> Unit,
+    private val onStart: () -> Unit,
     private val onEnroll: () -> Unit,
 ) {
     private var draft = prefs.load()
@@ -55,6 +65,8 @@ class SettingsForm(
     private val readers = mutableListOf<() -> Unit>()
     private val client = OpenAICompatibleClient()
     private val speaker = SpeakerVerifier(ui.noBackupFilesDir)
+    private lateinit var status: TextView
+    private var connectLater: Boolean? = null // `use` of a connection to Termux that something was missing for
 
     private var exportWithKeys = false
     private val exportTo = ui.registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { it?.let(::export) }
@@ -89,7 +101,11 @@ class SettingsForm(
 
     fun show() = showers.forEach { it() }
 
-    fun refreshVoice() = voiceShower()
+    fun resume() {
+        voiceShower()
+        val use = connectLater ?: return
+        if (MiniSkydiveAccessibilityService.activeInstance != null && ui.packageManager.getLaunchIntentForPackage(TERMUX) != null) connectTermux(use)
+    }
 
     private fun read() = readers.forEach { it() }
 
@@ -139,10 +155,15 @@ class SettingsForm(
         })
         addView(text(R.string.lbl_llm_url, { "https://api.example.com/v1" }, { edited.url }) { edit(edited.copy(url = AppPreferences.sanitizeAsciiField(it))) })
         addView(text(R.string.lbl_llm_model, { ui.getString(R.string.model_hint) }, { edited.model }) { edit(edited.copy(model = AppPreferences.sanitizeAsciiField(it))) })
-        addView(key(R.string.lbl_llm_key, R.string.ph_key, { draft.keyOf(edited) }, { edited.url }, { edited.id }) { draft = draft.withKey(edited, it) })
-        val status = note { "" }
-        val models = ui.actionChip(ui.getString(R.string.btn_models)) { probe(status, R.string.probing_models, ::pickModel) }
-        val test = ui.actionChip(ui.getString(R.string.btn_test)) { probe(status, R.string.probing_test, ::test) }
+        addView(key(R.string.lbl_llm_key, R.string.ph_key, { draft.keyOf(edited) }, { edited.url }, { edited.id }) { draft = draft.withKey(edited, it) }.also {
+            showers += { it.visibility = if (isClaudeCode(edited.url)) View.GONE else View.VISIBLE }
+        })
+        addView(labeled(R.string.lbl_termux, ui.actionChip(ui.getString(R.string.btn_connect)) { connectTermux(use = true) }, ui.getString(R.string.desc_termux)).also {
+            showers += { it.visibility = if (isClaudeCode(edited.url)) View.VISIBLE else View.GONE }
+        })
+        status = note { "" }
+        val models = ui.actionChip(ui.getString(R.string.btn_models)) { probe(R.string.probing_models, ::pickModel) }
+        val test = ui.actionChip(ui.getString(R.string.btn_test)) { probe(R.string.probing_test, ::test) }
         fun keyPage() = PRESETS.firstOrNull { it.keyUrl.isNotEmpty() && urlOrigin(it.url) == urlOrigin(edited.url) }?.keyUrl
         val getKey = ui.actionChip(ui.getString(R.string.btn_get_key)) {
             try {
@@ -159,7 +180,7 @@ class SettingsForm(
         ).map(ui::getString)
         addView(choice(R.string.lbl_effort, { efforts }, { EFFORTS.indexOf(edited.effort) }) { edit(edited.copy(effort = EFFORTS[it])) })
         addView(switch(R.string.lbl_web_search, { edited.webSearch }) { edit(edited.copy(webSearch = it)) }.also {
-            showers += { it.visibility = if (draft.config(edited).isClaude) View.VISIBLE else View.GONE }
+            showers += { it.visibility = if (draft.config(edited).run { isClaude && !isClaudeCode }) View.VISIBLE else View.GONE }
         })
         addView(text(R.string.lbl_instructions, { ui.getString(R.string.ph_instructions) }, { edited.instructions }, lines = 4) { edit(edited.copy(instructions = it.trim())) })
     }
@@ -287,20 +308,76 @@ class SettingsForm(
             .setItems(all.map { it.label }.toTypedArray()) { _, i -> use(all[i]) }.show()
     }
 
-    private fun addProfile(preset: Preset) = change {
-        val added = LlmProfile(name = draft.freeName(preset.label), url = preset.url, model = preset.model, dialect = preset.dialect)
-        draft = draft.copy(profiles = draft.profiles + added)
-        editedId = added.id
+    private fun addProfile(preset: Preset) {
+        change {
+            val added = LlmProfile(name = draft.freeName(preset.label), url = preset.url, model = preset.model, dialect = preset.dialect)
+            draft = draft.copy(profiles = draft.profiles + added)
+            editedId = added.id
+        }
+        if (isClaudeCode(preset.url)) connectTermux(use = true)
+    }
+
+    private fun actWith(profile: LlmProfile) {
+        val same = draft.planningProfile == draft.actingProfile
+        edit(draft.agent.run { copy(actingId = profile.id, planningId = if (same) "" else planningId) })
+    }
+
+    /** `use`: the edited profile becomes the acting model. After an import the agents have their models already. */
+    private fun connectTermux(use: Boolean) = probe(R.string.connecting_termux) { setUpTermux(use).also { if (!use && it.isNotEmpty()) toast(it) } }
+
+    /** Does everything in Termux that is needed, and has the app work with Claude Code once that answers. */
+    private suspend fun setUpTermux(use: Boolean): String {
+        connectLater = null
+        val termux = ui.packageManager.getLaunchIntentForPackage(TERMUX)
+        if (termux == null) {
+            try {
+                ui.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/packages/$TERMUX/")))
+            } catch (_: ActivityNotFoundException) { // no browser, as on many TVs
+            }
+            connectLater = use
+            return ui.getString(R.string.need_termux)
+        }
+        val profile = edited
+        val key = TermuxSetup.key(draft.keyOf(profile))
+        draft = draft.withKey(profile, key)
+        if (!save()) return "" // Termux would have a key that this app forgets
+        val service = MiniSkydiveAccessibilityService.activeInstance
+        if (service == null) {
+            connectLater = use
+            onStart() // it asks for what is missing
+            return ui.getString(R.string.termux_needs_permission)
+        }
+        val run = (1000..9999).random().toString()
+        val command = TermuxSetup.command(key, run) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
+        val outcome = service.runInTermux(command, TERMUX_SETUP_MS) { screen ->
+            // The user may have gone elsewhere, for example to sign in.
+            TermuxSetup.outcome(screen, run) ?: if (screen.isEmpty() && withContext(Dispatchers.IO) { TermuxSetup.takes(key) }) "OK" else null
+        }
+        if (outcome == null) { // the user has to paste it
+            val clip = ClipData.newPlainText("MiniSkydive", command)
+            clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+            ui.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+            ui.startActivity(termux)
+            toast(ui.getString(R.string.setup_copied))
+            return ui.getString(R.string.setup_copied)
+        }
+        if (outcome != "OK") return ui.getString(R.string.termux_failed, outcome)
+        val tested = test()
+        if (use) change { actWith(profile) } // only now, so that a model that works is not given up for one that does not
+        if (save() && !FloatingCompanionService.isRunningService) onStart()
+        return tested
     }
 
     /** Runs a request to the edited profile's server and shows what came of it below the buttons. */
-    private fun probe(status: TextView, busy: Int, ask: suspend () -> String) {
+    private fun probe(busy: Int, ask: suspend () -> String) {
         change {}
         status.setText(busy)
         status.visibility = View.VISIBLE
         scope.launch {
             val result = try {
                 ask()
+            } catch (_: ClaudeCodeClosed) {
+                ui.getString(R.string.claude_code_closed)
             } catch (e: IOException) {
                 e.message.orEmpty()
             } catch (e: JSONException) { // not an AI server, but some web page
@@ -373,11 +450,16 @@ class SettingsForm(
             .setPositiveButton(R.string.btn_import) { _, _ ->
                 draft = prefs.named(settings)
                 val unfinished = draft.unfinished // no reason to refuse the rest of the file
-                editedId = (unfinished ?: draft.actingProfile).id
+                val claudeCode = draft.claudeCodeInUse
+                editedId = (unfinished ?: claudeCode ?: draft.actingProfile).id
                 editedAgentId = draft.agent.id
                 store()
                 if (skipped > 0) toast(ui.getString(R.string.import_skipped, skipped))
                 toast(if (unfinished == null) ui.getString(R.string.settings_saved) else ui.getString(R.string.import_unfinished, unfinished.name))
+                if (unfinished == null && claudeCode != null) scope.launch {
+                    val key = draft.keyOf(claudeCode)
+                    if (key.isEmpty() || !withContext(Dispatchers.IO) { TermuxSetup.takes(key) }) connectTermux(use = false)
+                }
             }
             .setNegativeButton(android.R.string.cancel, null).show()
     }
@@ -490,5 +572,6 @@ class SettingsForm(
 
     private companion object {
         const val MAX_FILE_CHARS = 1_000_000
+        const val TERMUX_SETUP_MS = 600_000L // it may have to install Python, and the user may have to sign in
     }
 }

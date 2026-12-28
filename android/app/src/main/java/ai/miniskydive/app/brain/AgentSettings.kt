@@ -5,6 +5,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/** The desktop app's address for the Claude Code on the same machine. Here that is the one in Termux, behind termux/bridge.py. */
+const val CLAUDE_CODE = "claude-code://local"
+// shortcut: another app could listen there while Termux is closed, and be sent the screen; have the bridge prove that it knows the key if that ever matters.
+const val CLAUDE_CODE_PORT = 47113
+private const val CLAUDE_CODE_BRIDGE = "http://127.0.0.1:$CLAUDE_CODE_PORT/v1"
+
 val EFFORTS = listOf("none", "low", "medium", "high", "xhigh", "max")
 
 /** `model` blank = the user picks from the server's own list; it must accept images. */
@@ -20,6 +26,7 @@ val PRESETS = listOf(
     Preset("OpenAI", "https://api.openai.com/v1", "gpt-6-luna", "https://platform.openai.com/api-keys"),
     Preset("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash", "https://aistudio.google.com/apikey"),
     Preset("Anthropic Claude", "https://api.anthropic.com/v1", "claude-opus-5-6", "https://platform.claude.com/settings/keys"),
+    Preset("Claude Code (Termux)", CLAUDE_CODE, "sonnet"), // signed in by itself, so no key
     Preset("OpenRouter", "https://openrouter.ai/api/v1", "", "https://openrouter.ai/keys"),
     Preset("Groq", "https://api.groq.com/openai/v1", "", "https://console.groq.com/keys"),
     Preset("DeepSeek", "https://api.deepseek.com/v1", "", "https://platform.deepseek.com/api_keys"),
@@ -53,9 +60,10 @@ data class LlmConfig(
     val webSearch: Boolean = false,
     val instructions: String = "",
 ) {
-    val isClaude get() = urlOrigin(url) == "https://api.anthropic.com:443"
+    val isClaudeCode get() = isClaudeCode(url)
+    val isClaude get() = isClaudeCode || urlOrigin(url) == "https://api.anthropic.com:443"
     val isGemini get() = "generativelanguage.googleapis.com" in url.lowercase()
-    val searchesWeb get() = webSearch && isClaude
+    val searchesWeb get() = webSearch && isClaude && !isClaudeCode
 }
 
 /** Which AIs work, how they do it together, and by which instructions. In the settings file, as in the desktop app, it is a "mode". */
@@ -102,9 +110,12 @@ data class AgentSettings(
     /** A profile at work without a readable address or a model. The others may wait unfinished, as in the desktop app. */
     val unfinished get() = listOf(actingProfile, planningProfile).firstOrNull { urlOrigin(it.url).isEmpty() || it.model.isBlank() }
 
+    /** One that some agent works with, first of all the default one. */
+    val claudeCodeInUse get() = (listOf(agent) + agents).flatMap { listOf(actingOf(it), planningOf(it)) }.firstOrNull { isClaudeCode(it.url) }
+
     fun keyOf(profile: LlmProfile): String {
         val origin = urlOrigin(profile.url)
-        return if (origin.isEmpty()) "" else keys["${profile.id}@$origin"] ?: keys[origin].orEmpty()
+        return if (origin.isEmpty()) "" else keys["${profile.id}@$origin"].takeIf { !isClaudeCode(profile.url) } ?: keys[origin].orEmpty()
     }
 
     fun asrKey(): String {
@@ -114,7 +125,9 @@ data class AgentSettings(
 
     fun withKey(profile: LlmProfile, key: String): AgentSettings {
         val origin = urlOrigin(profile.url)
-        return if (origin.isEmpty() || key.isEmpty()) this else copy(keys = keys + mapOf("${profile.id}@$origin" to key, origin to key))
+        if (origin.isEmpty() || key.isEmpty()) return this
+        // There is one bridge in Termux, with one key for all profiles.
+        return copy(keys = keys + if (isClaudeCode(profile.url)) mapOf(origin to key) else mapOf("${profile.id}@$origin" to key, origin to key))
     }
 
     fun withAsrKey(key: String): AgentSettings {
@@ -162,9 +175,14 @@ data class AgentSettings(
     }
 }
 
+fun isClaudeCode(url: String) = url.trim().startsWith("claude-code:", ignoreCase = true)
+
+/** The address that requests go to, without characters that cannot be in one. */
+fun serverUrl(url: String): String = if (isClaudeCode(url)) CLAUDE_CODE_BRIDGE else AppPreferences.sanitizeAsciiField(url)
+
 /** The server a saved key belongs to, read by the same parser that sends the request. "" when it cannot be read. */
 fun urlOrigin(url: String): String {
-    val clean = AppPreferences.sanitizeAsciiField(url)
+    val clean = serverUrl(url)
     val http = if (clean.startsWith("ws", ignoreCase = true)) "http" + clean.drop(2) else clean // wss://host is the same server
     return http.toHttpUrlOrNull()?.run { "$scheme://$host:$port" }.orEmpty()
 }
@@ -177,6 +195,7 @@ object SettingsFile {
     private val WORD_OR_BLANK = Regex("\\w*")
     private val SWITCH = Regex("[01]")
     private val ANY = Regex(".*", RegexOption.DOT_MATCHES_ALL)
+    private val ON_THIS_PC = Regex("^(Claude Code) \\(this PC\\)") // the desktop's preset for the same address
 
     private val PROFILE = mapOf(
         "id" to WORD, "name" to ANY, "dialect" to WORD_OR_BLANK, "url" to ANY, "model" to ANY,
@@ -220,7 +239,7 @@ object SettingsFile {
             val o = JSONObject()
                 .put("id", p.id).put("name", p.name).put("dialect", p.dialect).put("url", p.url).put("model", p.model)
                 .put("effort", p.effort).put("web_search", switch(p.webSearch)).put("instructions", p.instructions)
-            if (withKeys) o.put("token", s.keyOf(p))
+            if (withKeys) o.put("token", if (isClaudeCode(p.url)) "" else s.keyOf(p)) // the one for Termux is of no use elsewhere
             profiles.put(o)
         }
         val agents = JSONArray(s.agents.map { JSONObject().put("id", it.id).put("mode_name", it.name).put("use_for", it.useFor).putAgent(it) })
@@ -301,7 +320,7 @@ object SettingsFile {
             val url = p.getString("url")
             val profile = LlmProfile(
                 id = p.getString("id"),
-                name = s.freeName(p.getString("name").ifBlank { defaultName(url) }),
+                name = s.freeName(p.getString("name").replace(ON_THIS_PC, "$1 (Termux)").ifBlank { defaultName(url) }),
                 url = url,
                 model = p.getString("model"),
                 dialect = p.getString("dialect"),
@@ -309,7 +328,8 @@ object SettingsFile {
                 webSearch = p.getString("web_search") == "1",
                 instructions = p.getString("instructions"),
             )
-            s = s.copy(profiles = s.profiles + profile).withKey(profile, AppPreferences.sanitizeAsciiField(p.optString("token")))
+            val key = if (isClaudeCode(url)) "" else AppPreferences.sanitizeAsciiField(p.optString("token"))
+            s = s.copy(profiles = s.profiles + profile).withKey(profile, key)
         }
         return s.withAsrKey(AppPreferences.sanitizeAsciiField(f.optString("asr_api_key"))) to all.size - usable.size
     }

@@ -10,6 +10,7 @@ import ai.miniskydive.app.brain.Heard
 import ai.miniskydive.app.brain.OpenAICompatibleClient
 import ai.miniskydive.app.brain.ScreenSnapshot
 import ai.miniskydive.app.brain.SkydiveMobileBrain
+import ai.miniskydive.app.brain.TermuxSetup
 import ai.miniskydive.app.ui.Box
 import ai.miniskydive.app.ui.InkOverlayView
 import ai.miniskydive.app.ui.MainActivity
@@ -49,7 +50,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 class FloatingCompanionService : Service(), ExecutorBridge {
@@ -694,6 +697,14 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         } finally {
             mainHandler.postDelayed({ agentTouches-- }, 300L) // the touch may be reported to us a little later
         }
+    }
+
+    override suspend fun wakeClaudeCode() {
+        val svc = MiniSkydiveAccessibilityService.activeInstance ?: return
+        suspend fun isUp() = withContext(Dispatchers.IO) { TermuxSetup.isUp() }
+        if (isUp() || !screenUsable()) return
+        onProgress(getString(R.string.connecting_termux))
+        svc.runInTermux(TermuxSetup.START, 20_000L) { if (isUp()) true else null }
     }
 
     override fun clearTemporaryOverlay() {
