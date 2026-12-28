@@ -29,6 +29,7 @@ from skydive_agent.llm.realtime_bridge import RealtimeSessionBridge
 from skydive_agent.llm.spending import Budget, LimitReached, cost, knows_price
 from skydive_agent.types import ActionResult
 from test_agent_team import _NoWeb, _Screen
+from test_schedules import SPEAKS, _manager, answered, realtime
 from test_windows_ui_redesign import _form_client, ui_components, ui_i18n
 
 OPENAI, CLAUDE, GEMINI = "https://api.openai.com/v1", "https://api.anthropic.com/v1", "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -373,6 +374,29 @@ def test_after_a_question_midway_the_ai_sees_the_screen_as_it_is_then(tmp_path):
     asyncio.run(run())
 
 
+def test_after_a_question_within_a_step_it_sees_the_screen_as_it_is_then_too(tmp_path):
+    async def run():
+        async def cut_off(_body):
+            if len(api.bodies) == 1:  # all its room went into thinking, and that reaches the limit
+                events = [{"choices": [{"delta": {"content": "Let me think"}}]}, {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                          {"choices": [], "usage": _usage(500_000)}]
+                return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
+
+        api = _Api(before=cut_off)
+        rt = _runtime(tmp_path, api, daily_limit_usd=0.5)
+        rt.update_frame(b"before", 10, 10)
+
+        async def answer(*_):
+            rt.update_frame(b"after", 10, 10)
+            return True
+
+        rt.ask_user = answer
+        assert (await rt.submit_text("hi"))["status"] == "completed"
+        assert [base64.b64encode(b"after").decode() in json.dumps(body["messages"][-1]) for body in api.bodies] == [False, True]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("answer", [None, True])
 def test_the_planner_asks_when_only_that_costs_something(tmp_path, answer):
     async def run():
@@ -461,6 +485,37 @@ def test_realtime_answers_count_and_ask_beside_the_connection():
         await bridge._asking
         assert asked.is_set() and "daily limit" in said.await_args.kwargs["message"]
         bridge.ensure_connected.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_every_request_spoken_to_a_realtime_model_may_ask_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(Budget, "_spent", lambda *_: (5.02, True))
+
+    async def run():
+        _, [app], _ = _manager(tmp_path)
+        bridge, sent, hears = realtime(app)
+        worker, stopped = asyncio.create_task(bridge._action_worker_loop()), asyncio.Event()
+
+        async def ask(*_):
+            if len(asked) == 2:
+                await stopped.wait()
+            asked.append(len(asked))
+            return asked[-1] == 1
+
+        app.runtime.ask_user, asked = ask, []
+        for n, goes_on in enumerate((False, True)):
+            sent.clear()
+            await hears(SPEAKS, *answered("open notepad", "press f5"))
+            assert len(asked) == n + 1 and ("response.create" in sent) is goes_on
+
+        app.sent.clear()
+        await hears(SPEAKS, *answered("open notepad", "press f5"))
+        await bridge.cancel_current(reason="nack:user")  # Stop, which ends the question too
+        stopped.set()
+        await asyncio.sleep(0.02)
+        assert len(asked) == 3 and not [data for kind, data in app.sent if kind == "error"]
+        worker.cancel()
 
     asyncio.run(run())
 

@@ -1867,7 +1867,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 elif d.get("code") == "schedule_undone":
                                     err_msg = tr(resolve_language(self.ui_language_pref), "msg_schedule_undone", what=d.get("what", ""))
                                 if err_msg:
-                                    self.ui_queue.put(("say", err_msg[:180]))
+                                    whole = d.get("code") == "schedule_undone"  # nothing else names these runs any more
+                                    self.ui_queue.put(("say", err_msg if whole else err_msg[:180]))
                             elif etype == "media.frame.request":
                                 async def send_fresh(req_id: str = d.get("request_id", "")) -> None:
                                     try:

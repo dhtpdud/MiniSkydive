@@ -344,9 +344,11 @@ class TaskCrew:
     def settings_changed(self) -> None:
         """The leads and helpers end their tasks with the models they began with. The other settings are for them as well."""
         cfg, team = self.session.runtime.cfg, self.session.runtime.agents
-        for rt in (*(lead.runtime for lead in self._leads), *(team.helpers if team is not None else ())):
+        helpers = team.helpers if team is not None else ()
+        for rt in (*(lead.runtime for lead in self._leads), *helpers):
             for key in _LIVE_SETTINGS:
-                setattr(rt.cfg.agent, key, getattr(cfg.agent, key))
+                if key != "read_controls" or rt not in helpers:  # those of the user's screen are not for a helper
+                    setattr(rt.cfg.agent, key, getattr(cfg.agent, key))
         for lead in self._leads:
             lead.runtime.cfg.voice = cfg.voice
             lead.runtime.sync_target_prompt()

@@ -134,7 +134,7 @@ MiniSkydive adds up what the AI has cost today on this PC: your tasks, planning,
 - Claude Code on your plan and servers in your own network cost nothing here, and are never stopped.
 - For any other server, or a model whose price MiniSkydive does not know, nothing is counted. The settings then say so below the limit.
 - Requests that are already on their way are finished, so the sum can end a little above the limit.
-- Speech recognition by an online service is not counted. What you say directly to a realtime model is counted, but not stopped.
+- Speech recognition by an online service and Gemini Live are not counted. What you say directly to a realtime model always gets its first answer, even above the limit. Before every further step it asks like the others.
 
 The sums are in `%LOCALAPPDATA%\MiniSkydive\spending.db`, one number for each day.
 
@@ -144,10 +144,10 @@ Say when: "read me my new mail every morning at 9", "remind me to drink water in
 
 - When it is due, it runs like a request you type, with `⏰` before it in the task list. It waits until nothing else is running, no question is open and you are not speaking.
 - It needs the app to be running and the screen to be unlocked. MiniSkydive does not wake the PC. What is more than 10 minutes late for that is not done any more: a repeated run goes on with its next time, and a single one is shown to you as not done once you are back.
-- If it is about to do something that needs your yes and nobody answers, that is not done, and you are told once you are back.
+- If it is about to do something that needs your yes, or today's limit is reached, and nobody answers, that is not done, and you are told once you are back. The same goes for a run that ends because the AI cannot be reached.
 - Times are those of your PC, and 9 o'clock stays 9 o'clock when the clocks change.
 - Every run uses tokens like a request of yours. There can be 50 at the same time, and nothing more often than once a minute.
-- A realtime model cannot save any, but runs those there are. They are kept in `schedules.dat` next to the saved notes, encrypted for your Windows account.
+- A realtime model cannot save any, but runs those there are. What it leaves undone in them is not told to you later. All of them are kept in `schedules.dat` next to the saved notes, encrypted for your Windows account.
 
 ## Passwords and card numbers in screenshots
 

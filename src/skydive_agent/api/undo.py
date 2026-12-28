@@ -263,6 +263,10 @@ class Undo:
         """Whether `text` asks for it. A name that the user has given a key comes first."""
         return self._is_for_real() and match_undo(text, target="windows") and not self._session.runtime.quick_action(text)
 
+    @property
+    def under_way(self) -> bool:
+        return self._lock.locked()
+
     async def asked(self, text: str, *, sure: bool = True) -> bool:
         """Take back what the user means by `text`. False = it asks for something else, or is for whoever is at work to judge.
         `sure`: it was said to MiniSkydive, and not only overheard."""

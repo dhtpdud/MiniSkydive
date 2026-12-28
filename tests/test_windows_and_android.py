@@ -1773,7 +1773,8 @@ def test_cross_thread_send_is_bound_to_its_original_connection_queue():
     assert new.empty()
     assert old.get_nowait() == ("json", {"synthetic": "message"})
 
-def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
+def _served_once(monkeypatch, *events):
+    """The client after a connection that brings these events and then ends cleanly, and how long it then waits."""
     import queue
     import threading
     import websockets
@@ -1783,10 +1784,11 @@ def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
     client.ws_url = "ws://valid.example/v1/session"
     client.ui_queue, client.stop_flag = queue.Queue(), threading.Event()
     client.out_queue, client.net_loop = None, None
-    client.live_on = False
-    client.screen_w = client.screen_h = 1
+    client.live_on, client.ui_language_pref = False, "en"
+    client.screen_w = client.screen_h = client.screen_x = client.screen_y = 1
+    client._rich_ui = False
     client._hydrate_saved_settings_to_backend = lambda: None
-    intervals = []
+    intervals, events = [], list(events)
 
     class CleanlyClosingSocket:
         async def __aenter__(self):
@@ -1802,7 +1804,9 @@ def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
             return self
 
         async def __anext__(self):
-            raise StopAsyncIteration
+            if not events:
+                raise StopAsyncIteration
+            return json.dumps(events.pop(0))
 
     async def sleep(duration):
         intervals.append(duration)
@@ -1812,9 +1816,22 @@ def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
     monkeypatch.setattr(websockets, "connect", lambda *_a, **_kw: CleanlyClosingSocket())
     monkeypatch.setattr(module.asyncio, "sleep", sleep)
     asyncio.run(client._network_main())
+    return client, intervals
+
+
+def test_clean_disconnect_also_clears_queue_and_backs_off(monkeypatch):
+    client, intervals = _served_once(monkeypatch)
     assert client.out_queue is None
     assert intervals == [1.5]
     assert list(client.ui_queue.queue)[-1] == ("status", "Reconnecting")
+
+
+def test_all_scheduled_runs_that_were_not_done_are_named(monkeypatch):
+    runs = "\n".join(f"2026-12-29 14:3{n} {'x' * 80}" for n in range(3))
+    client, _ = _served_once(
+        monkeypatch, {"type": "error", "data": {"code": "schedule_undone", "message": "m", "what": runs}},
+        {"type": "error", "data": {"code": "runtime", "message": "y" * 500}})
+    assert [text for kind, text in client.ui_queue.queue if kind == "say"] == [f"Scheduled, but not done: {runs}", "y" * 180]
 
 
 # === test_windows_capture_config.py ===

@@ -2007,8 +2007,14 @@ class SkyDiveRuntime:
                             if not again:
                                 if cut:
                                     stream = self.llm.stream_fast_action  # the thinking alone can use up the room
+                                    acting = self.cfg.llm.fast or self.cfg.llm
+                                note: Any = (_CUT_SHORT if cut else _NOT_A_COMMAND).format(mode=mode_tag)
+                                # As before the first try: the screen may have changed while the user was asked
+                                if await self.budget.check(acting) and (now_seen := await self._capture_after_wait("after_question")):
+                                    note = [{"type": "text", "text": f"{note}\nThis is the screen now:"},
+                                            {"type": "image_url", "image_url": {"url": now_seen.data_url()}}]
                                 action_messages = [*action_messages, {"role": "assistant", "content": f"{reply[:200]}..." if cut else reply},
-                                                   {"role": "user", "content": (_CUT_SHORT if cut else _NOT_A_COMMAND).format(mode=mode_tag)}]
+                                                   {"role": "user", "content": note}]
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +11,7 @@ import time
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -16,10 +19,14 @@ from starlette.testclient import TestClient
 from skydive_agent.actions.parser import LineActionParser, command_lines, match_instant_partial_prep, parse_action_line
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import SCHEDULED_RUN
-from skydive_agent.api import server
+from skydive_agent.api import server, skydive_session
 from skydive_agent.api.server import SessionManager
 from skydive_agent.api.skydive_session import SkydiveAppSession
+from skydive_agent.config import LLMConfig
 from skydive_agent.context import saved_notes, schedules
+from skydive_agent.llm import spending
+from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.types import ActionResult
 from test_keep_requests import _frame
 from test_saved_notes import _runtime
 from test_task_crew import _World
@@ -394,6 +401,73 @@ def test_it_interrupts_nothing(tmp_path, clock, busy):
     asyncio.run(run())
 
 
+def realtime(app):
+    """The bridge of `app` to an OpenAI Realtime model, what it sends there, and a way to let events come in."""
+    app.runtime.cfg.llm = LLMConfig(base_url="wss://api.openai.com/v1/realtime", model="gpt-realtime-2.1")
+    bridge, sent = app._ensure_realtime_bridge(), []
+
+    async def send(raw):
+        sent.append(json.loads(raw)["type"])
+
+    async def execute(cmd, _frame):
+        return ActionResult(cmd)
+
+    async def hears(*events):
+        async def stream():
+            for event in events:
+                yield json.dumps(event)
+
+        await bridge._consume_openai_realtime(stream())
+        await asyncio.sleep(0.02)
+
+    bridge.provider, bridge.ensure_connected, bridge._ws = "openai_realtime", AsyncMock(return_value=True), SimpleNamespace(send=send)
+    bridge._execute_action, bridge._capture_fresh = execute, AsyncMock(return_value=None)
+    return bridge, sent, hears
+
+
+SPEAKS = {"type": "input_audio_buffer.speech_started"}
+
+
+def answered(said, line):
+    return ({"type": "conversation.item.input_audio_transcription.completed", "transcript": said},
+            {"type": "response.text.delta", "delta": f"{line}\n"}, {"type": "response.done", "response": {"status": "completed"}})
+
+
+def test_it_does_not_begin_while_the_user_speaks_to_a_realtime_model(tmp_path, clock):
+    schedules.add("in 10m", MAIL)
+
+    async def run():
+        manager, [app], _ = _manager(tmp_path)
+        bridge, _, hears = realtime(app)
+        worker = asyncio.create_task(bridge._action_worker_loop())
+        clock.now += 601
+        await hears(SPEAKS, {"type": "response.done", "response": {"status": "cancelled"}})  # the end of the answer they speak into
+        await _tick(manager)
+        assert not app.titles() and len(_next()) == 1
+        await hears(*answered("메모장 열어 줘", 'done "ok"'))
+        await _tick(manager)
+        assert app.titles() == ["메모장 열어 줘", f"⏰ {MAIL}"]
+        await bridge.cancel_current()
+
+        async def gemini(*events):
+            async def stream():
+                for event in events:
+                    yield json.dumps({"serverContent": event})
+
+            await bridge._consume_gemini_live(stream())
+
+        for heard in ({"inputTranscription": {"text": "메모"}}, {"interrupted": True}):
+            assert app._realtime is bridge and not bridge.hears_user
+            await gemini(heard)
+            assert bridge.hears_user and not app.at_rest
+            await gemini({"turnComplete": True})
+        bridge._heard_at = time.monotonic() - 31  # an answer that never came
+        assert not bridge.hears_user
+        worker.cancel()
+
+    asyncio.run(run())
+
+
 def test_nothing_happens_while_the_screen_is_locked(tmp_path, clock, monkeypatch):
     schedules.add("in 10m", MAIL)
     clock.go("2026-12-29 14:33:00")
@@ -443,6 +517,111 @@ def test_the_user_hears_later_what_was_not_done_because_nobody_answered(tmp_path
     asyncio.run(run())
     for lang in ("en", "ko", "zh-CN"):
         assert ui_i18n.tr(lang, "msg_schedule_undone", what=MAIL).endswith(MAIL)
+
+
+@pytest.mark.parametrize("why", ["shell", "limit", "network"])
+def test_the_user_hears_later_of_everything_that_kept_it_from_being_done(tmp_path, clock, monkeypatch, why):
+    schedules.add("in 10m", "임시 파일을 지워 줘")
+    monkeypatch.setattr(skydive_session, "_ANSWER_S", 0.05)  # nobody answers
+
+    async def run():
+        rt, llm, _ = _runtime(tmp_path, 'escalate "delete them"\n', 'done "not deleted"\n', allow_slow_bash=True)
+        rt.cfg.agent.auto_capture_screen = False
+        manager = SessionManager(rt)
+        app = _App(manager, rt)
+        app.runtime.ask_user = lambda *a: app.ask_user(app.crew.default, *a)
+        plans = [{"task_completed": False, "should_continue": True, "next_action_plan": "run_bash del C:\\x\\*.tmp"},
+                 {"task_completed": True, "should_continue": False, "next_action_plan": ""}]
+
+        async def reflect(_messages):
+            return LLMCallResult(content=json.dumps(plans.pop(0)), elapsed_ms=1.0)
+
+        async def unreachable(_messages):
+            raise OSError("no network")
+            yield
+
+        llm.reflect_low_thinking = reflect
+        if why == "network":
+            llm.stream_fast_action = unreachable
+        if why == "limit":
+            app.runtime.cfg.llm = LLMConfig(base_url="https://api.openai.com/v1", model="gpt-4.1")
+            monkeypatch.setattr(spending.Budget, "_spent", lambda *_: (5.02, True))
+        monkeypatch.setattr(server, "seconds_since_input", lambda: 60.0)
+        clock.now += 601
+        for _ in range(3):
+            await _tick(manager)
+            await app.finish()
+        asked = [data["question"] for kind, data in app.sent if kind == "confirm.request"]
+        assert len(asked) == (why != "network") and not _next() and not app.told()
+        monkeypatch.setattr(server, "seconds_since_input", lambda: 0.0)
+        for _ in range(3):
+            await _tick(manager)
+        assert app.told() == ["임시 파일을 지워 줘"]
+
+    asyncio.run(run())
+
+
+def test_what_fails_after_a_run_or_in_another_task_is_not_held_against_it(tmp_path, clock, monkeypatch):
+    schedules.add("in 10m", MAIL)
+    monkeypatch.setattr(skydive_session, "_ANSWER_S", 0.05)
+
+    async def run():
+        manager, [app], llm = _manager(tmp_path, 'done "ok"\n')
+        ask, asked = app.ask_user, []
+
+        async def during(*_):
+            asked.append(await ask(SimpleNamespace(name="task-1", runtime=app.runtime), "delete", "del a.txt"))  # that of another task
+
+        reply = llm.stream_fast_action
+
+        async def stream(messages):
+            await during()
+            async for part in reply(messages):
+                yield part
+
+        llm.stream_fast_action = stream
+        clock.now += 601
+        await _tick(manager)
+        await app.finish()
+        assert app.titles() == [f"⏰ {MAIL}"] and asked == [None]
+
+        async def unreachable(_messages):
+            raise OSError("no network")
+            yield
+
+        llm.stream_fast_action = unreachable
+        await app.runtime.submit_screen_watch(_frame(), wait=True)
+        assert "no network" in str(app.sent) and not app.undone
+
+    asyncio.run(run())
+
+
+def test_what_could_not_be_told_or_begun_since_the_app_was_just_leaving_is_told_to_the_next_one(tmp_path, clock):
+    for minutes, what in ((10, "첫째"), (11, "둘째"), (40, MAIL)):
+        schedules.add(f"in {minutes}m", what)
+
+    async def run():
+        manager, [app], llm = _manager(tmp_path)
+
+        async def gone(*_, **__):
+            raise RuntimeError("the connection is closed")
+
+        app.undone = ["보고서"]
+        for now in ("2026-12-29 14:50", "2026-12-29 15:03"):  # too late for the first two, and in time for the last
+            clock.go(now)
+            app.emit = gone
+            for _ in range(2):
+                with contextlib.suppress(RuntimeError):
+                    await _tick(manager)
+            manager.unregister_app_session(app.session_id)
+            app = _App(manager, manager.base)
+        assert not _next() and not llm.prompts
+        await _tick(manager)
+        await _tick(manager)
+        [told] = app.told()
+        assert sorted(told.split("\n")) == sorted(["보고서", "2026-12-29 14:32 첫째", "2026-12-29 14:33 둘째", f"2026-12-29 15:02 {MAIL}"])
+
+    asyncio.run(run())
 
 
 def test_with_several_tasks_at_once_it_waits_for_all_of_them(tmp_path, monkeypatch, clock):
