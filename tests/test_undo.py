@@ -612,6 +612,20 @@ def test_with_several_tasks_the_manager_decides_and_is_told_what_was_done(tmp_pa
 
 
 @only_windows
+def test_an_undo_that_the_manager_heard_first_is_none_of_what_was_done(tmp_path, monkeypatch):
+    async def run():
+        world = _Undoing(tmp_path, monkeypatch)
+        await _playing(world)
+        world.answers = {"되돌려": [[{"op": "start", "title": "되돌려", "job": "take the click back"}]]}
+        await world._to_task_manager("되돌려", sure=False)
+        await world.until(lambda: "되돌려" in world.cards())
+        assert next(t.id for t in world.crew._tasks if t.title == "되돌려") in world.undo._undoing
+        await world.close()
+
+    asyncio.run(run())
+
+
+@only_windows
 def test_what_a_task_does_after_its_undo_is_noted(tmp_path, monkeypatch):
     async def run():
         world = _Undoing(tmp_path, monkeypatch)
@@ -779,6 +793,27 @@ def test_a_long_task_goes_on_after_many_requests_beside_it_and_after_its_own_wor
 
 
 @only_windows
+@pytest.mark.parametrize("report", [True, False])
+def test_what_was_done_beside_a_task_that_nobody_has_asked_for_anew(tmp_path, desk, report):
+    async def run():
+        session, llm, ask = _app(tmp_path, 'type "hello"\ndone "ok"', "<gate>")
+        await ask("편지에 인사 써 줘")
+        if report:
+            llm.stream_deep_action = llm.stream_fast_action
+            await session._start_task("REPORTS", source="agents", title="여행 조사해 줘")
+        else:
+            await ask("되돌려")
+            await ask("아니 다시 되돌려 줘", wait=False)
+        await _until(lambda: len(llm.prompts) == 2)
+        await ask("소리 좀 줄여 줘", wait=False)
+        await ask("되돌려", wait=False)
+        assert desk.done[-1] == LOUDER and _said(session)[-1] == "소리를 되돌렸어요." and session._active_task_id
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
 def test_what_a_task_has_done_since_comes_before_what_nobody_could_take_back(tmp_path, desk):
     async def run():
         session, llm, ask = _app(tmp_path, 'type "one"\n<gate>\ntype " two"\n<gate>')
@@ -818,13 +853,24 @@ def test_what_has_to_wait_for_a_task_has_not_been_tried(tmp_path, desk):
 @only_windows
 def test_what_acts_of_its_own_accord_is_known(tmp_path, desk):
     async def run():
-        session, llm, ask = _app(tmp_path, 'type "watched"', "<gate>")
+        session, llm, ask = _app(tmp_path, 'type "a letter"\ndone "ok"', *['caption "x"\ndone "ok"'] * 2, 'type " watched"', "<gate>")
         session.runtime.cfg.agent.proactive_screen_watch, session.runtime.cfg.agent.reflect_mode = True, "never"
-        await session._maybe_trigger_screen_watch({"seq": 1, "change_ratio": 0.9}, frame_override=_frame())
-        await _until(lambda: len(llm.prompts) == 2)
+        await ask("편지 써 줘")
+
+        async def changes(shade):
+            session._last_watch_at = session.runtime.last_action_finished_at = 0.0
+            await session._maybe_trigger_screen_watch({"seq": 1, "change_ratio": 0.9}, frame_override=_frame(shade))
+
+        for n in (1, 2):
+            await changes(80 * n)
+            await _until(lambda n=n: len(llm.prompts) == 1 + n and session.runtime.is_idle and session._active_task_id is None)
+        await changes(240)
+        await _until(lambda: len(llm.prompts) == 5)
         await asyncio.sleep(0.05)
         await ask("되돌려")
-        assert desk.text[desk.users] == "" and _said(session) == ["입력한 글을 지웠어요."]
+        assert desk.text[desk.users] == "a letter" and _said(session) == ["입력한 글을 지웠어요. 화면에 그린 것을 지웠어요."]
+        await ask("되돌려")
+        assert desk.text[desk.users] == ""
         await session.runtime.aclose()
 
     asyncio.run(run())

@@ -1517,8 +1517,7 @@ class SkydiveAppSession:
         rec["state"] = "active"
         rec.pop("outcome", None)
         rec.pop("reason", None)
-        if source != "agents":  # what its helpers report still belongs to it
-            self.undo.begin(task_id)
+        self.undo.begin(task_id, source)
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
 
@@ -1565,7 +1564,7 @@ class SkydiveAppSession:
                     self._active_task_id = tid
                     rec = {"task_id": tid, "title": str(ev.data.get("goal") or "Proactive assist"), "state": "active", "notes": []}
                     self._tasks[tid] = rec
-                    self.undo.begin(tid, self._last_watch_at)  # it has acted already
+                    self.undo.begin(tid, "screen_watch", self._last_watch_at)  # it has acted already
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
             elif ev.type == "action.emit":
@@ -1851,8 +1850,7 @@ class SkydiveAppSession:
             self.runtime.memory.append_assistant("Understood.", tag="other_tasks_ack")
         rec = {"task_id": tid, "title": title or goal, "state": "active", "notes": notes}
         self._tasks[tid] = rec
-        if source != "agents":
-            self.undo.begin(tid, self._voice_began_at if source == "voice" else math.inf)
+        self.undo.begin(tid, source, self._voice_began_at if source == "voice" else math.inf)
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
         await self.runtime.submit_text(goal, source=source, wait=False, continued=continues is not None)

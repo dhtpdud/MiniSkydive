@@ -173,7 +173,7 @@ class Undo:
         self._mine: ActionCommand | None = None  # what takes something back is not taken back itself,
         self._undoing: dict[str, _Request | None] = {}  # nor what is done in these tasks, each with what it is taking back
         self._given: list[_Request] = []  # what the AI is to take back, until a task begins with it
-        self._told = ""  # what the task manager was told last
+        self._told: str | None = ""  # what the AI was told last, None = what it does then is noted
         self._shells: dict[Lead | None, _Did] = {}  # the shell command that is at work
         self._ended, self._was = -math.inf, ""  # when something was taken back last, and for which request that was done
         self._lock = asyncio.Lock()
@@ -199,6 +199,7 @@ class Undo:
             last = _Request(key, text or s._last_partial_text)
             self._requests.append(last)
         last.at = time.monotonic()
+        last.began = last.at if last.began == -math.inf else last.began
         last.did.append(did)
         del last.did[:-_COMMANDS]
 
@@ -256,6 +257,7 @@ class Undo:
             did.title = desk.title(window)
             uia.typed(window)
             time.sleep(0.5)  # a browser tells of its page only a little after the first time it is asked
+            # shortcut: what the user has chosen in a list by now passes for what it held by itself
             did.held = {c.id: c.value for c in uia.typed(window) or []}
 
         loop.call_later(_LOADED_S, lambda: loop.run_in_executor(None, loaded))
@@ -291,24 +293,30 @@ class Undo:
         elif ev.type == "agents.ordered":
             self.also("run_agents " + " | ".join(d["jobs"]), lead)
 
-    def begin(self, task_id: str, since: float = math.inf) -> None:
+    def begin(self, task_id: str, source: str, since: float = math.inf) -> None:
         """The user has asked for this task, or for more of it. `since`: when they began to speak. What was done from then on was for it."""
         title, manager = self._session._tasks[task_id]["title"], self._session.crew.manager
         if self._session.stops(title):
             return
         again, undo = task_id in self._undoing, match_undo(title, target="windows")
-        request = self._undoing.pop(task_id, None)  # not None: it is still at it
-        # shortcut: a task that is at work already when the manager tells it to take something back is not among them,
-        # nor one that it gives another title, if it has more to do in this round. Let it mark them if that happens often
-        if request or undo and self._told and not again or manager is not None and manager.busy and manager._request == self._told:
-            self._undoing[task_id] = request or (self._given.pop(0) if self._given else None)
-            return
-        if undo:  # it may put something back, or was told to do something else since. Noted once it does
+        if source != "agents":  # what its helpers report still belongs to it
+            request = self._undoing.pop(task_id, None)  # not None: it is still at it
+            # shortcut: a task that is at work already when the manager tells it to take something back is not among them,
+            # nor one that it gives another title, if it has more to do in this round. Let it mark them if that happens often
+            if request or undo and self._told is not None and not again or manager is not None and manager.busy and manager._request == self._told:
+                self._undoing[task_id] = request or (self._given.pop(0) if self._given else None)
+                return
+        if undo or source == "agents":  # no new request, but it may put something back or do more. That counts once it does
+            if task_id not in self._undoing and all(r.key != task_id for r in self._requests):
+                self._requests.append(_Request(task_id, title, began=-math.inf, at=-math.inf))
             return
         parts = [r for r in self._requests if (r.key == task_id or not r.key and r.began >= since) and r not in self._in_hand]
+        last = next((r for r in reversed(self._requests) if r.key), None)
+        if source == "screen_watch" and last is not None and last.text.startswith("[Proactive]") and last not in self._in_hand:
+            parts.insert(0, last)  # it acts again and again: all of that is one thing to take back
         for r in parts:
             self._requests.remove(r)
-        self._requests.append(_Request(task_id, title, [did for r in parts for did in r.did], tried=any(r.tried for r in parts)))
+        self._requests.append(_Request(task_id, title, [did for r in parts for did in r.did][-_COMMANDS:], tried=any(r.tried for r in parts)))
 
     def over(self, task_id: str, outcome: str) -> None:
         """This task has ended. What it has not taken back to the end is still there, for the next "undo that"."""
@@ -477,7 +485,7 @@ class Undo:
         """`text` is for the AI, which gets `told`: the task manager if something is going on, else a task of its own. False = not now.
         `noted`: what it does then can be taken back like anything else."""
         s = self._session
-        self._told = "" if noted else told
+        self._told = None if noted else told
         if s.crew.takes_requests:
             s.crew.hear(told)
             await s.set_label("Working", detail="Planning")
