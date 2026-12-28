@@ -8,13 +8,26 @@ import ai.miniskydive.app.brain.CLAUDE_CODE
 import ai.miniskydive.app.brain.LlmProfile
 import ai.miniskydive.app.brain.SecretCipher
 import ai.miniskydive.app.brain.SettingsFile
+import ai.miniskydive.app.brain.TermuxApk
+import ai.miniskydive.app.brain.TermuxReports
 import ai.miniskydive.app.brain.TermuxSetup
 import ai.miniskydive.app.brain.urlOrigin
 import android.content.SharedPreferences
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
+import java.net.Socket
+import java.net.SocketException
+import java.nio.file.Files
 import java.util.Base64
 import java.util.zip.GZIPInputStream
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -83,14 +96,63 @@ class SettingsTest {
         assertEquals("a second copy must not lock the app out", key, TermuxSetup.key(key))
 
         val files = mapOf("claude_code.py" to File("../../src/skydive_agent/llm/claude_code.py")).withDefault { File("../termux/$it") }
-        val command = TermuxSetup.command(key, "4711") { files.getValue(it).readText() }
+        val command = TermuxSetup.command(key, 4711) { files.getValue(it).readText() }
         assertFalse(command.contains('\n'))
         val packed = Base64.getDecoder().decode(command.substringAfter("echo ").substringBefore(" |"))
         val script = GZIPInputStream(packed.inputStream()).reader().readText()
-        for (part in listOf("echo '$key' >", "async def serve(", "class ClaudeCodeTransport(")) assertTrue(part, part in script)
+        for (part in listOf("echo '$key' >", "async def serve(", "class ClaudeCodeTransport(", "/dev/tcp/127.0.0.1/4711")) assertTrue(part, part in script)
         assertFalse(script.contains(Regex("@[A-Z]+@|\r")))
-        assertNull("the typed command is on the screen too", TermuxSetup.outcome(command, "4711"))
-        assertEquals("failed", TermuxSetup.outcome("MiniSkydive: OK 1234\n~ $\nMiniSkydive: failed 4711\nMiniSkydive: x 4711", "4711"))
+    }
+
+    @Test
+    fun onlyTheSetupInTermuxIsBelieved() {
+        val reports = TermuxReports("secret")
+        fun tell(text: String) = Socket("127.0.0.1", reports.port).use { it.getOutputStream().write(text.toByteArray()) }
+        for (text in listOf("", "open https://evil.example\n", "secre open https://evil.example\n", "x".repeat(20_000), "secret alive 5\n", "secret end OK\n")) {
+            try {
+                tell(text)
+            } catch (_: SocketException) { // cut off, as it said too much
+            }
+        }
+        assertEquals(listOf("alive 5", "end OK"), List(2) { reports.next() })
+        reports.close()
+        assertNull(reports.next())
+    }
+
+    @Test
+    fun aBrokenDownloadOfTermuxGoesOnAtAnotherAddress() {
+        val dir = Files.createTempDirectory("termux").toFile()
+        val whole = ByteArray(200_000) { it.toByte() }
+        val asked = mutableListOf<String>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url
+            val from = chain.request().header("Range")?.filter(Char::isDigit)?.toInt() ?: 0
+            asked += "${url.host} $from"
+            val sent = when {
+                "api" in url.pathSegments -> """{"suggestedVersionCode": 2000, "packages": []}""".toByteArray()
+                from == 0 -> whole.copyOf(100_000)
+                else -> whole.copyOfRange(from, whole.size)
+            }
+            val all = if ("api" in url.pathSegments) sent.size else whole.size - from
+            val source = Buffer().write(sent)
+            val body = object : ResponseBody() { // as a connection that breaks
+                override fun contentType() = null
+                override fun contentLength() = all.toLong()
+                override fun source() = object : ForwardingSource(source) {
+                    override fun read(sink: Buffer, byteCount: Long) =
+                        super.read(sink, byteCount).also { if (it < 0 && sent.size < all) throw IOException("unexpected end of stream") }
+                }.buffer()
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(if (from > 0) 206 else 200).message("").body(body).build()
+        }.build()
+        val shown = mutableListOf<Int>()
+        val apk = TermuxApk.download(dir, http) { shown += it }
+        assertEquals("termux-2000.apk", apk.name)
+        assertTrue(whole.contentEquals(apk.readBytes()))
+        assertEquals(listOf("f-droid.org 0", "f-droid.org 0", "mirror.fcix.net 100000"), asked)
+        assertEquals(shown.sorted(), shown)
+        assertEquals(100, shown.last())
+        dir.deleteRecursively()
     }
 
     @Test

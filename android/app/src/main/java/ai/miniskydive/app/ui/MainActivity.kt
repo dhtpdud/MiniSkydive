@@ -253,7 +253,7 @@ class MainActivity : AppCompatActivity() {
         headerStopBtn?.visibility = if (FloatingCompanionService.isRunningService) View.VISIBLE else View.GONE
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
+    internal fun isAccessibilityEnabled(): Boolean {
         if (MiniSkydiveAccessibilityService.activeInstance != null) return true
         val expected = ComponentName(this, MiniSkydiveAccessibilityService::class.java).flattenToString()
         val expectedShort = ComponentName(this, MiniSkydiveAccessibilityService::class.java).flattenToShortString()

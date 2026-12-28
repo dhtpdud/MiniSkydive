@@ -410,10 +410,10 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Types `line` into a new shell of Termux, as a keyboard would, and leaves Termux once `done` makes something of the text on its screen.
+     * Types `line` into a new shell of Termux, as a keyboard would, and leaves Termux once `done` returns something.
      * Null when it cannot type there (before Android 13, or no prompt appears) or when that takes too long.
      */
-    suspend fun <T : Any> runInTermux(line: String, timeoutMs: Long, done: suspend (screen: String) -> T?): T? {
+    suspend fun <T : Any> runInTermux(line: String, timeoutMs: Long, done: suspend () -> T?): T? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
         // ACTION_RUN opens a new shell: one that is there already shows its text only once it prints something, and may be busy.
         // CLEAR_TASK, because Termux shows no text at all in a window from before this service was running.
@@ -422,14 +422,19 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         )
         val result = withTimeoutOrNull(timeoutMs) {
-            val typed = withTimeoutOrNull(TERMUX_PROMPT_MS) { // it unpacks itself first when it is new
-                do delay(TERMUX_LOOK_MS) while (!LOCAL_PROMPT.containsMatchIn(termuxScreen()) || !typeIntoTermux(line))
-                true
+            var typed = false
+            var left = TERMUX_PROMPT_MS // it unpacks itself first when it is new
+            while (!typed && left > 0) {
+                delay(TERMUX_LOOK_MS)
+                typed = LOCAL_PROMPT.containsMatchIn(termuxScreen()) && typeIntoTermux(line)
+                if (rootInActiveWindow?.packageName == TERMUX) left -= TERMUX_LOOK_MS // else Android may be asking the user something about it
             }
             var found: T? = null
-            while (typed != null && found == null) {
+            left = TERMUX_ANSWER_MS
+            while (typed && found == null && left > 0) {
                 delay(TERMUX_LOOK_MS)
-                found = done(termuxScreen())
+                found = done()
+                left -= TERMUX_LOOK_MS
             }
             found
         }
@@ -550,6 +555,7 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         const val TERMUX = "com.termux"
         private const val TERMUX_LOOK_MS = 250L
         private const val TERMUX_PROMPT_MS = 60_000L
+        private const val TERMUX_ANSWER_MS = 20_000L
 
         /** Termux's own "~/some/folder $" at the end. */
         private val LOCAL_PROMPT = Regex("(^|\\n)[~/.][^\\n]* \\$$")
