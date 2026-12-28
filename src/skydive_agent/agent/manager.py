@@ -343,6 +343,8 @@ class TaskManager:
                 try:
                     done = await self._do(action, self._named)
                     moved = moved or op not in ("say", "wait")
+                    if op in ("open", "place", "close"):
+                        self._crew.session.undo.also(f"{json.dumps(action, ensure_ascii=False)} -> {done}", manager=self._request)
                     silent = done == _SILENT
                     if op == "open":
                         opened.add(action.get("as"))

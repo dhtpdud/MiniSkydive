@@ -49,6 +49,7 @@ _MANAGER = "manager"  # has the windows it has opened, until it gives them to a 
 
 Rect = tuple[int, int, int, int]
 Do = Callable[[ActionCommand, ScreenFrame | None], Awaitable[ActionResult]]
+Came = Callable[[ActionCommand, int, bool, Any], None]  # a command has brought up this window, it was not there before, and the desk
 
 
 @dataclass
@@ -102,6 +103,12 @@ class UsersDesk(Desk):
         own = {x.handle for x in there if self._u.GetPropW(x.handle, win._OVERLAY_PROP)}
         self._own |= {x.pid for x in there if x.handle in own}
         return [x for x in there if x.handle not in own]
+
+    def everything(self) -> set[int]:
+        """Also what `windows` leaves out: a program in the notification area hides its window, and it is not new once that shows."""
+        found: set[int] = set()
+        self._u.EnumWindows(self._visit_type(lambda handle, _: found.add(handle) or True), 0)
+        return found
 
     def title(self, handle: int) -> str:
         text = ctypes.create_unicode_buffer(200)
@@ -178,6 +185,7 @@ class Alone:
         self._window = 0  # 0 = the task has gone elsewhere since, or it is not known
         self._before: set[int] = set()  # the windows that were there already
         self._at = 0.0
+        self.came: Came = lambda *_: None
 
     async def open(self, cmd: ActionCommand, do: Do) -> ActionResult:
         await self._arrived()  # or that would pass for what is opened now
@@ -215,10 +223,12 @@ class Alone:
     async def _open(self, cmd: ActionCommand, do: Do) -> ActionResult:
         self.leave()
         self._before, front = {x.handle for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
+        known = await asyncio.to_thread(self.desk.everything)
         self.desk.user_clicks()  # those before this do not count
         done = await do(cmd, None)
         if done.ok and (window := await self._arrival(cmd, front)):
             self._window = window
+            self.came(cmd, window, window not in known, self.desk)
             try:
                 await asyncio.to_thread(self.desk.front, window)
             except RuntimeError as exc:
@@ -273,6 +283,7 @@ class UsersRoom(Room):
         self._past: dict[int, _Past] = {}
         self._closing: set[int] = set()
         self.in_own_browser = False  # what is opened right now goes into the window that its lead has in front
+        self.came: Came = lambda *_: None
         self._was_shared = False
 
     @property
@@ -539,8 +550,10 @@ class UsersRoom(Room):
             try:
                 async with turn():
                     if agent != _MANAGER and (own := await asyncio.to_thread(self._browser_of, agent, cmd)):
+                        self.came(cmd, own, False, self.desk)
                         return await self._open_in_own(own, agent, cmd, frame, do), own
                     known, front = {x.handle: x.pid for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
+                    everything = await asyncio.to_thread(self.desk.everything)
                     self._awaited, self._awaited_by = agent, cmd
                     self.desk.user_clicks()  # those before this do not count
                     self._clicked = False
@@ -556,7 +569,9 @@ class UsersRoom(Room):
             finally:  # also if it is stopped: what has come up by then is the task's, and may be closed
                 if known is not None:
                     self._take(agent, known, handle or next(iter(came), 0))
-            if not handle:
+            if handle:
+                self.came(cmd, handle, handle not in everything, self.desk)
+            else:
                 self._launch(agent, cmd)  # perhaps it is only late
             await self._user_has_typed()  # they may have begun while it came up
             async with turn():

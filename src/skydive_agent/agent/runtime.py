@@ -1474,7 +1474,7 @@ class SkyDiveRuntime:
                 self._tasks_processed += 1
                 self._user_request_count += 1
                 await self._emit("task.started", goal=goal, source=source)
-            keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant)
+            keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant or source == "undo")
             if keeps_routes:
                 self._show_routes(goal)
                 self._show_skills(goal)
