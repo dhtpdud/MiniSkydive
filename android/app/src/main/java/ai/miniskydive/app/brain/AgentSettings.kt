@@ -94,7 +94,7 @@ data class AgentSettings(
     val routeMinActions: Int = 3,
     val routeMaxMb: Int = 10,
     val showThoughts: Boolean = true,
-    val maxAgents: Int = 3, // sub-agents at work at once, 0 = none
+    val maxAgents: Int = 3, // sub-agents at work at once, 0 = none; a PC may have more than AgentTeam allows here
     val captions: Boolean = true, // what was heard, and short answers
     val touchMarks: Boolean = true,
     val ignoreSpeaker: Boolean = false,
@@ -338,7 +338,7 @@ object SettingsFile {
             routeMinActions = f.optInt("route_min_actions", current.routeMinActions).coerceAtLeast(1),
             routeMaxMb = f.optInt("route_max_mb", current.routeMaxMb).coerceIn(1, 100),
             showThoughts = f.optBoolean("show_thoughts", current.showThoughts),
-            maxAgents = text("max_agents", "").toIntOrNull()?.coerceAtMost(AgentTeam.MOST_AGENTS) ?: current.maxAgents,
+            maxAgents = text("max_agents", "").toIntOrNull() ?: current.maxAgents,
             captions = f.optBoolean("route_replies_to_captions", current.captions),
             touchMarks = f.optBoolean("virtual_cursor", current.touchMarks),
             ignoreSpeaker = f.optBoolean("ignore_speaker", current.ignoreSpeaker),

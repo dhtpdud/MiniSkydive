@@ -38,7 +38,8 @@ class AgentTeam(
 
     val working get() = helpers.size
     val busy get() = orders.isNotEmpty()
-    val ready get() = settings().maxAgents > 0
+    private val most get() = settings().maxAgents.coerceAtMost(MOST_AGENTS)
+    val ready get() = most > 0
 
     /** Puts helpers to work on `jobs`, or stops them all if there are none. Returns what the planner should know. */
     fun order(request: String, jobs: List<String>): String {
@@ -50,7 +51,7 @@ class AgentTeam(
         val (new, all) = jobs.partition { it.startsWith("+") && '|' in it }
         val problem = new.firstNotNullOfOrNull(::make) ?: "There is no job".takeIf { all.isEmpty() }
         if (problem != null) return "Nothing was started. $problem."
-        val atOnce = settings().maxAgents.coerceAtLeast(1)
+        val atOnce = most.coerceAtLeast(1)
         if (!busy) places = Semaphore(atOnce)
         val taken = all.take(MAX_JOBS)
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -160,7 +161,7 @@ class AgentTeam(
             else "${ai(s.actingOf(a))} acts, ${ai(s.planningOf(a))} plans and checks"
             "\n  - `${a.name}`${if (a.id == s.agent.id) " (you)" else ""}: $how${if (a.useFor.isEmpty()) "" else ". For: ${a.useFor}"}"
         }
-        return RULES.replace("__MOST__", s.maxAgents.toString()).replace("__AGENTS__", agents).replace("__AIS__", s.profiles.joinToString { ai(it) })
+        return RULES.replace("__MOST__", most.toString()).replace("__AGENTS__", agents).replace("__AIS__", s.profiles.joinToString { ai(it) })
     }
 
     companion object {

@@ -328,6 +328,12 @@ class TaskLoopTest {
         assertEquals(1 to listOf("찾아볼게요"), pages to spoken)
         assertFalse(brain.isRunning())
         brain.onUserUtterance("다른 일 해 줘") // while the helper works
+        brain.sleepIfIdle(false)
+        advanceUntilIdle()
+        brain.sleepIfIdle(true)
+        advanceUntilIdle()
+        assertEquals("the user is just speaking", listOf("찾아볼게요", "끝"), spoken)
+        brain.sleepIfIdle(false)
         advanceUntilIdle()
         assertTrue(helperCalls.any { "Not on the screenshot: Address of the page: https://shop.example" in it.second })
         assertEquals(listOf("찾아볼게요", "끝", "3만원이래요"), spoken)
@@ -362,7 +368,10 @@ class TaskLoopTest {
             if ("[BACKGROUND WORK]" in prompt) verdict(done = true, plan = "say 'x'")
             else verdict(next = true, plan = "run_agents\\n+ 비교 | Plan | - | 비교 | 표로 답해\\n- [싼 것] 가게 하나\\n- [비교] 가게 둘\\n- [없는 것] 가게 셋")
         }
-        brain().onUserUtterance("가게 셋 비교해 줘")
+        val brain = brain()
+        brain.onUserUtterance("가게 셋 비교해 줘")
+        advanceUntilIdle()
+        brain.sleepIfIdle(false)
         advanceUntilIdle()
         assertTrue(systemPrompts[0], "`싼 것`: `Fast` (fast) alone. For: 간단한 검색" in systemPrompts[0])
         val note = plannerCalls[1].second
@@ -372,6 +381,32 @@ class TaskLoopTest {
         val reports = actionCalls[1].second
         assertTrue(reports, "3. (completed) [없는 것] 가게 셋 => 답" in reports && "you made the agent(s): 비교." in reports)
         assertEquals("표로 답해", AgentTeam.made.getValue("비교").instructions)
+    }
+
+    @Test
+    fun reportsAreNeverLostAndGiveWayToANewRequest() = runTest {
+        acts = { n ->
+            when (n) {
+                1 -> "background \"가격\"\nsay \"찾아볼게요\"\ndone \"started\""
+                2 -> "wait 5000"
+                3 -> "background \"둘째 일\"\ndone \"started\""
+                else -> throw java.io.IOException("no connection")
+            }
+        }
+        val brain = brain()
+        brain.onUserUtterance("가격 알아봐 줘")
+        advanceUntilIdle()
+        brain.sleepIfIdle(false)
+        advanceTimeBy(500) // it is just telling them
+        brain.onUserUtterance("둘째 일도")
+        advanceUntilIdle()
+        assertTrue("a request of its own", "User request: 둘째 일도" in actionCalls[2].second && "background" in actionCalls[2].second)
+        assertEquals(2, helperCalls.size)
+        repeat(2) {
+            brain.sleepIfIdle(false)
+            advanceUntilIdle()
+        }
+        assertEquals(listOf("찾아볼게요", "started", "res:${R.string.brain_model_error}\n1. (completed) 가격 => 답", "res:${R.string.brain_model_error}\n1. (completed) 둘째 일 => 답"), spoken)
     }
 
     @Test

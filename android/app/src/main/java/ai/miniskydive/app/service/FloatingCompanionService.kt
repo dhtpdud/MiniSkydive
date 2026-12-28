@@ -453,7 +453,6 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         statusBadge = badge
 
         val stopBtn = TextView(this).apply {
-            text = getString(if (isTv) R.string.capsule_stop_tv else R.string.capsule_stop)
             visibility = View.GONE
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -813,6 +812,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             badge.setTextColor(Look.color(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
             stopButton?.visibility = if (busy || helpers > 0) View.VISIBLE else View.GONE
+            // Holding BACK opens the input field, and ends a running task, but not the helpers: the user may only want to ask for more.
+            stopButton?.text = getString(if (isTv && brain.isRunning()) R.string.capsule_stop_tv else R.string.capsule_stop)
         }
     }
 

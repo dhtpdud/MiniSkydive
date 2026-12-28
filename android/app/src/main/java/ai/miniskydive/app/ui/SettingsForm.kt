@@ -64,7 +64,6 @@ class SettingsForm(
     private val editedAgent get() = draft.agents.firstOrNull { it.id == editedAgentId } ?: draft.agent
 
     private val showers = mutableListOf<() -> Unit>()
-    private var voiceShower: () -> Unit = {}
     private val readers = mutableListOf<() -> Unit>()
     private val client = OpenAICompatibleClient()
     private val speaker = SpeakerVerifier(ui.noBackupFilesDir)
@@ -106,7 +105,7 @@ class SettingsForm(
     fun show() = showers.forEach { it() }
 
     fun resume() {
-        voiceShower()
+        change {} // a voice may have been enrolled meanwhile, or an agent made by the AI
         val use = connectLater ?: return
         if (MiniSkydiveAccessibilityService.activeInstance != null && ui.packageManager.getLaunchIntentForPackage(TERMUX) != null) connectTermux(use)
     }
@@ -218,12 +217,15 @@ class SettingsForm(
         }
         showers += { delete.visibility = if (draft.agents.size > 1) View.VISIBLE else View.GONE }
         addView(rowOf(add, duplicate, delete))
-        for (made in AgentTeam.made.values.toList()) if (draft.agents.none { it.name == made.name }) {
-            val keep = ui.actionChip(ui.getString(R.string.btn_add_agent)) { change { append(made) } }
-            addView(labeled(ui.getString(R.string.lbl_made_agent, made.name), keep, made.useFor).also { row ->
-                showers += { row.visibility = if (draft.agents.any { it.name == made.name }) View.GONE else View.VISIBLE }
-            })
+        val fromAi = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
+        showers += {
+            fromAi.removeAllViews()
+            for (made in AgentTeam.made.values.toList()) if (draft.agents.none { it.name == made.name }) {
+                val keep = ui.actionChip(ui.getString(R.string.btn_add_agent)) { change { append(made) } }
+                fromAi.addView(labeled(ui.getString(R.string.lbl_made_agent, made.name), keep, made.useFor))
+            }
         }
+        addView(fromAi)
         addView(text(R.string.lbl_profile_name, { "" }, { editedAgent.name }) {
             edit(editedAgent.copy(name = draft.freeAgentName(it.trim().ifEmpty { method(editedAgent) }, exceptId = editedAgent.id)))
         })
@@ -252,7 +254,7 @@ class SettingsForm(
     }
 
     private fun helperCard() = ui.sectionCard(ui.getString(R.string.section_helpers), ui.getString(R.string.desc_helpers)).apply {
-        addView(number(R.string.lbl_max_agents, R.string.opt_agents, (0..AgentTeam.MOST_AGENTS).toList(), { draft.maxAgents }, ui.getString(R.string.desc_max_agents)) {
+        addView(number(R.string.lbl_max_agents, R.string.opt_agents, (0..AgentTeam.MOST_AGENTS).toList(), { draft.maxAgents.coerceAtMost(AgentTeam.MOST_AGENTS) }, ui.getString(R.string.desc_max_agents)) {
             draft = draft.copy(maxAgents = it)
         })
     }
@@ -293,11 +295,10 @@ class SettingsForm(
             toast(ui.getString(R.string.enroll_deleted))
             show()
         }
-        voiceShower = {
+        showers += {
             enroll.text = ui.getString(if (speaker.enrolled) R.string.btn_enroll_again else R.string.btn_enroll)
             forget.visibility = if (speaker.enrolled) View.VISIBLE else View.GONE
         }
-        showers += voiceShower
         addView(rowOf(enroll, forget))
     }
 

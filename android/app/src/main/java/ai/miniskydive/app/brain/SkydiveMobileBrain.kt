@@ -112,10 +112,7 @@ class SkydiveMobileBrain(
                 )
             },
             onChange = ::showHelpers,
-            report = { request, reports ->
-                reported += request to reports
-                tellReports()
-            },
+            report = { request, reports -> reported += request to reports },
         )
     }
 
@@ -163,9 +160,10 @@ class SkydiveMobileBrain(
         refreshState()
     }
 
-    /** Call this regularly while the microphone is on. */
+    /** Call this regularly. What the helpers have found out waits until nobody is speaking: that may be a request, and it comes first. */
     fun sleepIfIdle(speaking: Boolean) {
         if (gate.sleepIfIdle(isRunning(), speaking)) refreshState()
+        if (!speaking) tellReports()
     }
 
     private fun restingState() = when {
@@ -290,19 +288,21 @@ class SkydiveMobileBrain(
         cancelTask()
         overheard = mutableListOf()
         val job = scope.launch {
-            try {
-                if (reports || !openAtOnce(text)) runTask(text, voice, continued, reports)
+            val failure = try {
+                if (!reports && openAtOnce(text) || runTask(text, voice, continued, reports) != null) null else "" // it has said why
             } catch (e: CancellationException) {
                 throw e
             } catch (_: ScreenWasOff) {
                 if (reports) return@launch // the screen is on again now, so they are told next
-                bridge.onAssistantSay(bridge.getString(R.string.brain_screen_was_off))
+                bridge.getString(R.string.brain_screen_was_off)
             } catch (_: ClaudeCodeClosed) {
-                bridge.onAssistantSay(bridge.getString(R.string.claude_code_closed))
+                bridge.getString(R.string.claude_code_closed)
             } catch (e: Exception) {
-                val msg = (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140)
-                bridge.onAssistantSay(bridge.getString(R.string.brain_model_error, msg))
+                bridge.getString(R.string.brain_model_error, (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140))
             }
+            // The AI cannot tell what the helpers have found out, so the user gets it as it is.
+            val shown = failure?.let { listOf(it, if (reports) reported.first().second else "") }.orEmpty().filter { it.isNotEmpty() }
+            if (shown.isNotEmpty()) bridge.onAssistantSay(shown.joinToString("\n"))
             overheard = null // from here on speech is a new request
             added = null
             routeInUse = null
@@ -310,9 +310,7 @@ class SkydiveMobileBrain(
         }
         activeJob = job
         job.invokeOnCompletion { cause ->
-            if (cause != null || activeJob !== job) return@invokeOnCompletion
-            refreshState()
-            tellReports()
+            if (cause == null && activeJob === job) refreshState()
         }
         return job
     }
@@ -344,7 +342,7 @@ class SkydiveMobileBrain(
         val deep = settings.deepMode || reports // to weigh them takes thought, and nobody waits for it
         val helpers = team?.takeIf { it.ready }
         var ordered = reports // one that keeps failing would go round for ever, unwatched
-        added = mutableListOf()
+        added = if (reports) null else mutableListOf() // a request typed now is one of its own, and the reports wait for its end
         val planner = settings.planning
         val actor = when {
             deep -> planner
