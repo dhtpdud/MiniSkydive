@@ -83,6 +83,9 @@ data class AgentSettings(
     val acting get() = config(actingProfile)
     val planning get() = config(planningProfile)
 
+    /** A profile at work without a readable address or a model. The others may wait unfinished, as in the desktop app. */
+    val unfinished get() = listOf(actingProfile, planningProfile).firstOrNull { urlOrigin(it.url).isEmpty() || it.model.isBlank() }
+
     fun keyOf(profile: LlmProfile): String {
         val origin = urlOrigin(profile.url)
         return if (origin.isEmpty()) "" else keys["${profile.id}@$origin"] ?: keys[origin].orEmpty()
@@ -188,7 +191,7 @@ object SettingsFile {
 
     /**
      * The settings in a file that anyone may have written, over those in [current]. The Int is how many realtime
-     * profiles were left out: they need a live socket that this app does not have.
+     * profiles were left out: they need a live socket that this app does not have. If all are, the current ones stay.
      * @throws IllegalArgumentException when anything in it does not fit
      */
     fun read(text: String, current: AgentSettings): Pair<AgentSettings, Int> {
@@ -210,14 +213,15 @@ object SettingsFile {
             if (p.has("token")) check(p, "token", ANY)
         }
         require(all.map { it.getString("id") }.toSet().size == all.size) { "two profiles with one id" }
+        require(all.isNotEmpty()) { "no profiles" }
         val usable = all.filter { it.getString("dialect") !in REALTIME }
-        require(usable.isNotEmpty()) { "no usable profile" }
+        val keep = usable.isEmpty()
 
         fun text(key: String, old: String) = if (f.has(key)) f.getString(key) else old
         var s = current.copy(
-            profiles = emptyList(),
-            actingId = text("fast_profile", ""),
-            planningId = text("planner_profile", ""),
+            profiles = if (keep) current.profiles else emptyList(),
+            actingId = if (keep) current.actingId else text("fast_profile", ""),
+            planningId = if (keep) current.planningId else text("planner_profile", ""),
             deepMode = text("agent_mode", if (current.deepMode) "deep" else "normal") == "deep",
             commonInstructions = text("common_instructions", current.commonInstructions),
             asrMode = if (text("asr_mode", current.asrMode) in setOf("http", "remote")) "remote" else "local",
