@@ -98,7 +98,7 @@ _MODES_MADE = (
 )
 # Said on its own, this ends the previous command instead of continuing it
 _STOP_PHRASE_RE = re.compile(
-    r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}(?: ?(?:줘|주세요))?"
+    r"\W*(?:(?:아니야?|no|不)\W*)?(?:(?:멈춰|멈추|그만|취소|중지|정지|스톱)[가-힣]{0,4}|(?:멈춰|(?:그만|취소|중지|정지|스톱)(?:해)?) (?:줘|주세요)"
     r"|(?:stop|cancel)(?: (?:it|that|this|now))?|(?:停|停止|停下|取消|算了)[吧了]?|(?:止めて|やめて|キャンセル)(?:ください)?)\W*",
     re.IGNORECASE,
 )
@@ -1528,6 +1528,7 @@ class SkydiveAppSession:
         if reason:
             rec["reason"] = reason
         self.crew.ended(task_id, outcome)
+        self.undo.over(task_id, outcome)
         await self.emit("task.updated", **rec)
         await self.emit("task.outcome", task_id=task_id, state=state, outcome=outcome, reason=reason)
 
@@ -1703,6 +1704,10 @@ class SkydiveAppSession:
         ):
             return text
         return f"{self._voice_goal.rstrip('.。 ')} {text}"
+
+    @staticmethod
+    def stops(text: str) -> bool:
+        return _STOP_PHRASE_RE.fullmatch(text) is not None
 
     @property
     def _busy(self) -> bool:
@@ -2601,7 +2606,7 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc."""
         self._calculator.typed = ""  # in the calculator that clears everything
-        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self.crew.working or self.question is not None
+        busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self.crew.working or self.question is not None or self.undo.under_way
         if not busy and not is_double:
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)

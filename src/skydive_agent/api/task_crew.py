@@ -551,4 +551,6 @@ class TaskCrew:
         await self.session.emit("error", code="task_manager", message="Your last request was not carried out. Please say it again.")
 
     async def manager_rests(self) -> None:
+        if self.manager is None or not self.manager.busy:
+            self.session.undo.given_up()
         await self.session._settle_label()

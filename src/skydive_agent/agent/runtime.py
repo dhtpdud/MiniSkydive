@@ -777,6 +777,7 @@ class SkyDiveRuntime:
         if self.asks_first and (risk := risky.of_shell(command)) and check_bash_safety(command) is None:
             if not (yes := await self.ask_user(risk, command)):  # type: ignore[misc]
                 return BashExecResult(command, -1, "", f"Not run: {risky.NOBODY if yes is None else risky.NO}", 0.0)
+        await self._emit("bash.started", command=command)
         env = None
         if self.app_control:  # for `skydive-agent app`; last on the PATH, so that `python` stays the user's own
             env = {**os.environ, "SKYDIVE_DS_PORT": str(self.cfg.server.port),
@@ -1024,6 +1025,7 @@ class SkyDiveRuntime:
                 cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # the model may have taken the wrong day
             elif cmd.verb == "unschedule":
                 shown = "🗑️ " + schedules.remove(note_id)
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # for "undo that"
             elif cmd.verb == "move_old":
                 shown = ""  # nothing is lost, and there may be a password among them
                 saved_notes.move_old(cmd.args.get("ids", []))
@@ -1034,6 +1036,7 @@ class SkyDiveRuntime:
                 shown = "🗑️ " + route
             elif saved_notes.quick_open(note_id):
                 shown = "🗑️ " + saved_notes.forget_quick_open(note_id)
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # for "undo that". A note is not shown there: it may be a password
             else:
                 if (copy := saved_notes.copy_of(note_id)) and not self.memory.mentions(copy):
                     raise ValueError(f"not deleted yet, because this older fact may be a copy of it: {copy}. `forget` that one too if it is, and this one again")
@@ -2482,12 +2485,13 @@ class SkyDiveRuntime:
                                 note = "Not started: these are reports. Tell the user what is missing and offer to try again."
                             else:
                                 note = await self.agents.order(request, jobs)
+                                if jobs:
+                                    await self._emit("agents.ordered", step=step, jobs=jobs)
                             report = await self.reflector.evaluate_with_note(
                                 goal=goal, step=step, memory=self.memory, note=f"[BACKGROUND WORK]\n{note}", tool_index=tool_rounds
                             )
                         else:
                             assert bash_cmd is not None
-                            await self._emit("bash.started", step=step, command=bash_cmd)
                             bash_res = await self._run_bash(bash_cmd)
                             self.history.log_bash(
                                 bash_res.command,

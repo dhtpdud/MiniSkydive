@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import locale
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import uia
 
 _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\s+-[^\s]*r[^\s]*\s+(?:/\s*$|/\*|\~/?\s*$|~/?\*|\$HOME\b)", re.IGNORECASE), "destructive recursive delete on root/home"),
@@ -226,6 +229,7 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
+    open_before = {window.handle for window in uia.visible_windows()}
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=str(cwd),
@@ -245,6 +249,15 @@ async def run_safe_bash(
             stderr=err,
             elapsed_ms=elapsed,
         )
+    except asyncio.CancelledError:  # the user has stopped it
+        if proc.returncode is None:
+            if _is_windows() and {window.handle for window in uia.visible_windows()} <= open_before:
+                # With the programs it has started. It takes a second, and finds them only while the shell is there
+                subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+            else:  # the user may have written something in a program with a window
+                proc.kill()
+        raise
     except TimeoutError:
         try:
             proc.kill()
