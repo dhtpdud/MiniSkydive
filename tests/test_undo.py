@@ -302,6 +302,14 @@ def test_what_a_list_holds_is_work_once_the_user_has_picked_it(tmp_path, desk, m
 
 
 @only_windows
+def test_a_window_that_does_not_tell_everything_may_hold_work(desk, monkeypatch):
+    did = undo._Did("open_app notepad", window=desk.new("notepad", pid=5), desk=desk)
+    assert not undo.Undo._holds_work(did, set())
+    monkeypatch.setattr(uia, "typed", lambda window, **_: uia.Part(desk.fields(window)))
+    assert undo.Undo._holds_work(did, set())
+
+
+@only_windows
 def test_a_question_whether_to_save_is_left_to_the_user(tmp_path, desk):
     async def run():
         session, llm, ask = _app(tmp_path, 'open_app "notepad"\ndone "ok"')

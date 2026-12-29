@@ -10,7 +10,7 @@ import pytest
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.executor import CallbackExecutor
 from skydive_agent.actions.parser import LineActionParser, command_lines, names_control, parse_action_line
-from skydive_agent.actions.uia import Control
+from skydive_agent.actions.uia import Control, Part
 from skydive_agent.agent import controls, runtime
 from skydive_agent.agent.controls import Controls, find, in_picture, label, useful
 from skydive_agent.agent.prompts import build_system_prompt
@@ -269,6 +269,9 @@ def test_a_control_is_found_where_it_is_now(windows):
     assert find(send, lambda window: True) == "it is greyed out"
     screen.found = []
     assert find(send, lambda window: True) == "it is gone"
+    screen.read = lambda *_, **__: Part()
+    assert "long list" in find(send, lambda window: True)
+    del screen.read
     screen.slow = (1,)
     assert "does not answer" in find(send, lambda window: True)
 

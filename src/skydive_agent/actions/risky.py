@@ -298,7 +298,7 @@ def _selected(window: int) -> str:
     for shown in (window, front) if front and uia._pid(front) == uia._pid(window) else (window,):
         there = uia.read(shown, budget_s=1.0) or []  # slow, but the user is about to be asked
         if names := [c.name for c in there if c.kind in ("listitem", "row") and c.state == "selected"]:
-            return "\n".join(names)
+            return "\n".join(names + ["…"] * isinstance(there, uia.Part))  # there may be more
     return ""
 
 

@@ -106,6 +106,20 @@ def test_what_a_field_holds_is_not_told_if_it_is_secret(name, value, secret):
     assert (control.password, control.value) == (secret, "" if secret else value)
 
 
+def test_a_window_that_tells_only_a_part_loses_no_field(screen):
+    """Such as one that is slow while it opens."""
+    screen.told = lambda t: uia.Late()
+    for _ in range(6):
+        screen.look()
+        screen.now += 1
+    screen.told = lambda t: [_field(), PAGE]
+    assert not _count(screen.look(), PINK)
+    typed = _page(100)
+    typed.paste(BLACK, (60, 105, 99, 115))
+    screen.told, screen.shown = lambda t: uia.Late(), lambda t: typed
+    assert not _count(screen.look(), PINK)
+
+
 def test_a_secret_is_black_and_the_rest_is_as_it_was(screen):
     im = screen.look()
     assert not _count(im, PINK) and im.getpixel((150, 110)) == BLACK
@@ -439,8 +453,10 @@ def answers(monkeypatch):
     """The real way to Windows with a made-up reader: after how many seconds a window tells what. Each has a sixth of the screen."""
     told = {}
 
-    def read(windows, fields, typed=False):
+    def read(windows, typed, until, rows):
         seconds, found = told[windows[0]]
+        if time.monotonic() > until:
+            return uia.Late()
         time.sleep(seconds)
         return found() if callable(found) else found
 
@@ -488,6 +504,14 @@ def test_a_window_that_was_never_asked_comes_first(answers):
 
 
 @on_windows
+def test_a_window_for_which_there_was_no_time_left_comes_first_the_next_time(answers):
+    """And does not count as slow, or the big one would always be asked before it."""
+    answers.update({1: (0.285, []), 6: (0, [_field(260)])})
+    _look_again()
+    assert not _count(_look_again(), PINK) and 6 not in secret_cover._slow
+
+
+@on_windows
 def test_a_question_of_our_own_is_waited_for_but_not_one_that_hangs(answers):
     answers[6] = 0, [_field(260)]
     uia._pool.submit(time.sleep, 0.4)  # such as reading all the controls of a large page
@@ -496,6 +520,26 @@ def test_a_question_of_our_own_is_waited_for_but_not_one_that_hangs(answers):
     began = time.monotonic()
     _look_again()
     assert time.monotonic() - began < 0.7
+
+
+@on_windows
+def test_a_window_that_changed_while_it_was_read_is_read_again_at_once(answers):
+    """Such as the next page of a login."""
+    told = iter([None, uia.Late()])
+    answers[6] = 0, lambda: next(told, [_field(260)])
+    assert not _count(_look_again(), PINK) and 6 not in secret_cover._slow
+
+
+@on_windows
+def test_a_second_try_without_enough_time_does_not_replace_what_the_first_has_told(answers):
+    answers[6] = 0.18, uia.Late([_field(260)])
+    assert not _count(_look_again(), PINK)
+
+
+@on_windows
+def test_a_window_that_tells_only_a_part_is_left_alone_for_a_while(answers):
+    answers[6] = 0, uia.Late([_field(260)])
+    assert not _count(_look_again(), PINK) and 6 in secret_cover._slow
 
 
 @on_windows

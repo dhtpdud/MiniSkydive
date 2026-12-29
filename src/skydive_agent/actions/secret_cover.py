@@ -27,7 +27,6 @@ _OWN_S = 0.5  # for what MiniSkydive itself is just asking about the controls, o
 _LATE_S = 0.65  # so old may be what a browser says about places
 _SURE_S = 4.0  # and on a slow PC. Until then the pixels count more
 _WAKE_S = 0.4  # until a browser tells what is in its page when it is asked for the first time
-_BROWSERS = ("Chrome_WidgetWin_", "MozillaWindowClass")  # Edge and Electron apps too
 _MARGIN = 6  # pixels of the desktop
 
 
@@ -45,6 +44,7 @@ class _Seen:
     since: float  # when a place changed last
     looks_so: float  # since when the window has looked like this
     sure: bool  # whether Windows was asked long enough after that, so that nothing it tells late is missing
+    whole: bool  # whether the window has told everything
 
 
 _seen: dict[tuple[int, int, int, int], dict[int, _Seen]] = {}  # by display and window
@@ -99,18 +99,24 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
 
         found: dict[int, list[Control]] = {}
         silent: set[int] = set()
+        cut: set[int] = set()  # They have told only a part
         lost = False
-        for w in sorted(windows, key=lambda w: (w.handle in _slow, w.handle in known)):  # The pixels follow what is known, so that can wait
+        for w in sorted(windows, key=lambda w: (w.handle in _slow, w.handle in known and known[w.handle].whole)):  # The pixels follow what is known, so that can wait
             old = known.get(w.handle)
             # What is out of sight may have come in without Windows telling it yet
             if old and old.sure and all(c.shown for c in old.fields) and as_before(w, w.bounds):
                 found[w.handle] = old.fields
             elif (fields := _read(w, taken + _READ_S - time.monotonic())) is not None:
                 there = {c.id for c in fields}
-                missing = [c for c in old.fields if c.password and c.shown and c.id not in there] if old else []
-                lost = lost or bool(missing)
-                # A page that has been left just now is still in the picture
-                found[w.handle] = fields + [c for c in missing if as_before(w, c.bounds)]
+                missing = [c for c in old.fields if c.id not in there] if old else []
+                if isinstance(fields, uia.Late):
+                    cut.add(w.handle)
+                else:
+                    missing = [c for c in missing if c.password and c.shown]
+                    lost = lost or bool(missing)
+                    # A page that has been left just now is still in the picture
+                    missing = [c for c in missing if as_before(w, c.bounds)]
+                found[w.handle] = [*fields, *missing]
             else:
                 found[w.handle] = old.fields if old else []
                 silent.add(w.handle)
@@ -246,7 +252,7 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
             since = taken if changed else old.since if old else 0.0
             looks_so = old.looks_so if old and as_before(w, w.bounds) else taken
             known = {**known, w.handle: _Seen(w.bounds, small, full, fields, _bounds(late.get(w.handle) or found[w.handle]), proven, covered, since,
-                                              looks_so, taken - looks_so > _SURE_S)}
+                                              looks_so, w.handle not in cut and taken - looks_so > _SURE_S, w.handle not in cut)}
     for gone in set(_seen) - {m.bounds for m in win.get_windows_monitors()}:
         _seen.pop(gone, None)
     # Those of windows that are hidden just now are kept, or a place would count as new when they come up
@@ -367,27 +373,30 @@ def _read(window: Window, budget_s: float) -> list[Control] | None:
     again, pause = _slow.get(window.handle, (0.0, 0.25))
     if budget_s <= 0 or time.monotonic() < again or ctypes.windll.user32.IsHungAppWindow(wintypes.HWND(window.handle)):  # type: ignore[attr-defined]
         return None
+    late: dict[str, Control] = {}  # what all tries together have told, as the last one may have had hardly any time
     while True:
         others = uia.busy()  # with a question about another window, which is not the fault of this one
-        if (found := uia.typed(window.handle, budget_s=until - time.monotonic())) is not None:
+        found = uia.typed(window.handle, budget_s=until - time.monotonic())
+        if found is not None and not isinstance(found, uia.Late):
             _slow.pop(window.handle, None)
-            return [c for c in found if c.password or c.kind == "text"]
-        if time.monotonic() >= until - 0.02:
-            if not others:
+        else:
+            late |= {c.id: c for c in found or []}
+            if time.monotonic() < until - 0.02:  # Such as a page that was replaced meanwhile
+                time.sleep(0.02)
+                continue
+            if not others and budget_s > _READ_S / 2:  # and not only because the windows before it have used up the time
                 _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
-            return None
-        time.sleep(0.02)
+            found = uia.Late(late.values()) if late else found
+        return found and type(found)(c for c in found if c.password or c.kind == "text")
 
 
 def _class(window: Window) -> str:
-    name = ctypes.create_unicode_buffer(32)
-    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window.handle), name, 32)  # type: ignore[attr-defined]
-    return name.value
+    return uia._class(window.handle)
 
 
 def _wake(windows: list[Window], found: dict[int, list[Control]]) -> bool:
     """A browser builds the list of what is in a page only once somebody asks. Wait for it: the picture has to be taken again then."""
-    asleep = [w for w in windows if all(c.password for c in found[w.handle]) and w.handle not in _pageless and _class(w).startswith(_BROWSERS)
+    asleep = [w for w in windows if all(c.password for c in found[w.handle]) and w.handle not in _pageless and _class(w).startswith(uia.BROWSERS)
               and ctypes.windll.user32.GetWindowLongW(wintypes.HWND(w.handle), -16) & 0x80C00000 != 0x80000000]  # type: ignore[attr-defined]  # not its menus: POPUP without CAPTION
     until = time.monotonic() + _WAKE_S
     for w in asleep:

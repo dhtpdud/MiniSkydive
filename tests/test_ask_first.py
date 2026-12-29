@@ -292,6 +292,9 @@ def test_files_are_deleted_by_key_but_not_the_letters_of_a_name(pc):
     assert look("press delete") == look("hotkey shift+delete") == look("hotkey ctrl+d") == ("delete", "a.txt")
     pc.all = [control("listitem", name, state=state) for name, state in (("a.txt", "selected"), ("b.txt", "selected"), ("c.txt", ""))]
     assert look("press delete") == ("delete", "a.txt\nb.txt")
+    pc.all = uia.Part(pc.all)
+    assert look("press delete") == ("delete", "a.txt\nb.txt\n…")
+    pc.all = [*pc.all]
     pc.focus = control("field", "이름 바꾸기", "a.txt")
     assert look("press delete") is None
     pc.focus, pc.at = None, control("menuitem", "보내기(N)")
