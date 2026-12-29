@@ -550,7 +550,7 @@ class Undo:
                 return True
             top = min((c for c in fields if c.shown), key=lambda c: c.bounds[1], default=None)
             fields = [c for c in fields if c is not top or not _ADDRESS_RE.search(c.name)]
-        return any(c.password or c.value.strip() and c.id not in typed and (re.search("address|주소|地址|網址", c.name.lower()) or not risky._LOOKS_UP_RE.match(c.name))
+        return any(c.password or c.value.strip() and c.id not in typed and (re.search("address|주소|地址|网址|網址", c.name.lower()) or not risky._LOOKS_UP_RE.match(c.name))
                    for c in fields)
 
     async def _do(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:

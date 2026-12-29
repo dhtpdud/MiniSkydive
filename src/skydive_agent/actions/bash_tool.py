@@ -260,6 +260,7 @@ async def run_safe_bash(
         )
     except asyncio.CancelledError as why:
         if why.args[:1] == ("superseded_by_new_input",):  # it goes on by itself, as half a `git rebase` or installation is worse
+            # shortcut: no Stop, undo or time limit reaches it any more, until the session keeps a list of such commands
             for pipe in (proc.stdout, proc.stderr):
                 _unheard.add(reading := asyncio.create_task(_empty(pipe)))
                 reading.add_done_callback(_unheard.discard)

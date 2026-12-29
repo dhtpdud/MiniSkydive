@@ -125,7 +125,7 @@ _SIDE_RE = re.compile(r"\s+[-–—|•·:/]\s+")
 _MORE_RE = re.compile(r"\s+(?:외 \d+\s*페이지|and \d+ more pages?|和另外 \d+ 个页面)$")  # Edge
 # "Message #search" is no search field
 _LOOKS_UP_RE = re.compile(r"(?:search|find|jump to|검색|찾기|搜索|搜尋|查找)(?![a-z])(?!.*보내)|.*(?:검색|검색하기|搜索)$"
-                          r"|(?!.*(?:message|메시지|보내|消息|訊息)).*(?:\baddress\b|주소|地址|網址)", re.IGNORECASE)
+                          r"|(?!.*(?:message|메시지|보내|消息|訊息)).*(?:\baddress\b|주소|地址|网址|網址)", re.IGNORECASE)
 # Enter in these pays. "Enter the security code" is for signing in
 _CARD_RE = re.compile(r"\b(?:card number|cvc|cvv|csc|expir(?:y|ation))\b|^(?:card )?security code\b|카드 ?번호|유효 ?기간|결제 ?비밀번호"
                       r"|卡号|卡號|有效期|安全码|支付密码", re.IGNORECASE)
