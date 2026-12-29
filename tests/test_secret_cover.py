@@ -531,7 +531,7 @@ def test_a_window_that_changed_while_it_was_read_is_read_again_at_once(answers):
 
 
 @on_windows
-def test_a_second_try_without_enough_time_does_not_replace_the_first(answers):
+def test_a_second_try_without_enough_time_does_not_replace_what_the_first_has_told(answers):
     answers[6] = 0.18, uia.Late([_field(260)])
     assert not _count(_look_again(), PINK)
 

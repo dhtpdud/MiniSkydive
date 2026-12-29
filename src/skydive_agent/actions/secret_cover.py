@@ -373,16 +373,20 @@ def _read(window: Window, budget_s: float) -> list[Control] | None:
     again, pause = _slow.get(window.handle, (0.0, 0.25))
     if budget_s <= 0 or time.monotonic() < again or ctypes.windll.user32.IsHungAppWindow(wintypes.HWND(window.handle)):  # type: ignore[attr-defined]
         return None
+    late: dict[str, Control] = {}  # what all tries together have told, as the last one may have had hardly any time
     while True:
-        others, began = uia.busy(), time.monotonic()  # with a question about another window, which is not the fault of this one
+        others = uia.busy()  # with a question about another window, which is not the fault of this one
         found = uia.typed(window.handle, budget_s=until - time.monotonic())
         if found is not None and not isinstance(found, uia.Late):
             _slow.pop(window.handle, None)
-        elif 2 * time.monotonic() - began < until - 0.04:  # Such as a page that was replaced meanwhile. Is there time for as long a try?
-            time.sleep(0.02)
-            continue
-        elif not others and budget_s > _READ_S / 2:  # and not only because the windows before it have used up the time
-            _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
+        else:
+            late |= {c.id: c for c in found or []}
+            if time.monotonic() < until - 0.02:  # Such as a page that was replaced meanwhile
+                time.sleep(0.02)
+                continue
+            if not others and budget_s > _READ_S / 2:  # and not only because the windows before it have used up the time
+                _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
+            found = uia.Late(late.values()) if late else found
         return found and type(found)(c for c in found if c.password or c.kind == "text")
 
 

@@ -296,7 +296,7 @@ class _Reader:
         in_lists: deque[Any] = deque()
         seen: Counter[tuple[int, ...]] = Counter()  # rows in sight
         missing = 0
-        at_once = ["WPF", "XAML", "Chrome", "Gecko", "InternetExplorer"]
+        at_once = {"WPF", "XAML", "Chrome", "Gecko", "InternetExplorer"}
         while here := todo or in_lists:
             in_list = here is in_lists
             rows -= in_list
@@ -324,7 +324,7 @@ class _Reader:
                 if after and not (typed and columns):
                     here.append(after)
                 if framework == "WPF" and handle and any(_class(child).startswith(("WindowsForms", "Sys")) for child in _windows_in(handle)):
-                    at_once = at_once[1:]  # It holds a native part, which may be a list
+                    at_once.discard("WPF")  # It holds a native part, which may be a list
                 if framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
                     # It goes through all rows to find those in sight.
                     # shortcut: a QListView does not tell how many it has, ask less often if one of 50,000 (0.5 s) matters to anybody
@@ -344,7 +344,9 @@ class _Reader:
                         inside = kind not in _WITHOUT_PARTS + _TYPED[:3] * typed or framework == "Qt" and kind != 50000 and (
                             not typed or (self._get(element, _BOUNDS) or (0,) * 4)[3] > _LINE) or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
                             wintypes.HWND(handle or 0), 5)
-                    if inside and (framework == "Qt" or not handle and not in_list and kind not in _LISTS):  # tells all of them as quickly as one
+                    # They tell all that is in a part as quickly as one.
+                    # shortcut: others that draw their controls themselves get about 100 read in time. At once, 5,000 rows in a plain part stand still for 0.8 s
+                    if inside and framework in ("Qt", "WPF", "DirectUI") and not in_list and kind not in _LISTS:
                         here.extend((None, part, (*way, n), None, False) for n, part in enumerate(
                             self._all(refs, element, 2, self.no_button if typed else self.anything)))
                     elif inside:

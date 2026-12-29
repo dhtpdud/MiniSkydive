@@ -170,9 +170,9 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
     framework = ""  # Not one of Windows' own lists: any row can hold a field
     assert read(True, (50008, "", (uia._ITEM, "a"), (uia._ITEM, "b", (uia._FIELD, "password"))))[0] == ["password"]
     group = 50026, "", *((uia._FIELD, f"field {n}") for n in range(50))
-    assert len(read(True, group, group)[0]) == 100 and len(asked) == 3  # A window that draws them itself tells all that is in a part as quickly as one
-    framework = "Qt"
-    assert read(True, *beside)[0] == ["name", "password"] and len(asked) == 2
+    assert len(read(True, group, group)[0]) == 100 and "all of it" not in asked  # They could be the rows of a list that does not say so
+    framework = "Qt"  # tells all that is in a part as quickly as one
+    assert len(read(True, group, group)[0]) == 100 and len(asked) == 3
     login = uia._FIELD, "password"
     assert read(True, (uia._TEXT, "", login), (uia._TEXT, "high", login), (uia._TEXT, ""))[0] == ["password"] and len(asked) == 2
     framework = "WPF"
