@@ -29,24 +29,17 @@ sys.modules.setdefault(_notes.__name__, _notes)
 from skydive_agent.llm.claude_code import ClaudeCodeTransport  # noqa: E402
 
 
-def _with_known_model(body: bytes) -> bytes:
-    """Claude refuses newer models to the old Claude Code of a 32-bit device. It gets the newest of the same kind that it knows."""
-    def known(m: re.Match[bytes]) -> bytes:
-        return m[1] + (m[2] if m[2] in (b"sonnet", b"haiku") else b"opus") + b'"'
-    return re.sub(rb'("model": ?")claude-([a-z]+)-[^"]*"', known, body, count=1) if _32_BIT else body
-
-
 async def _answer(writer: asyncio.StreamWriter, transport: ClaudeCodeTransport, method: str, path: str, body: bytes, allowed: bool) -> None:
     if allowed:
         url = "claude-code://local" + path.partition("?")[0].removeprefix("/v1")
         try:
-            reply = await transport.handle_async_request(httpx.Request(method, url, content=_with_known_model(body)))
+            reply = await transport.handle_async_request(httpx.Request(method, url, content=body))
         except (httpx.TransportError, OSError) as e:
             reply = httpx.Response(502, text=str(e))
         if reply.status_code == 500 and re.search(r"API Error: 401|claude auth login|OAuth token", reply.text):
             _SIGNED_OUT.touch()
             reply = httpx.Response(401, text=reply.text)
-        elif reply.status_code == 500 and _32_BIT and "newer is required" in reply.text:  # `claude update`, as it says, would not help there
+        elif reply.status_code == 500 and _32_BIT and "newer is required" in reply.text:  # for this model; `claude update`, as it says, would not help there
             reply = httpx.Response(426, text=reply.text)
     else:
         reply = httpx.Response(401, text="Wrong key: set up Termux again from the app's settings")

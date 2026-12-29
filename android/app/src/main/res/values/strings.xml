@@ -82,7 +82,7 @@
     <string name="termux_failed">Could not set up Termux: %1$s</string>
     <string name="termux_title">Connect Claude Code</string>
     <string name="termux_metered">You are not on Wi-Fi. The first time, this downloads up to 290 MB.</string>
-    <string name="desc_termux_32_bit">\n\nThis device runs a 32-bit Android. It gets the last Claude Code that works there, from April 2026, which knows models up to Opus 4.7, Sonnet 4.6 and Haiku 4.5. In place of any other Claude model it uses the one of the same kind.</string>
+    <string name="desc_termux_32_bit">\n\nThis device runs a 32-bit Android. It gets the last Claude Code that works there, from April 2026. Claude gives it Opus 5.6, Sonnet 5.6 and Haiku 5.5, but not every model.</string>
     <string name="need_space">This needs about %1$s of free space. Make some room and try again.</string>
     <string name="termux_allow">Turn on the switch that lets MiniSkydive install apps. You come back here by yourself after that.</string>
     <string name="termux_downloading">Downloading Termux…</string>
@@ -107,7 +107,7 @@
     <string name="btn_ask_again">Ask again</string>
     <string name="claude_code_closed">Cannot reach Claude Code in Termux. Open Termux once and try again</string>
     <string name="claude_code_refused">Claude Code has to be connected again. Tap “Connect” at its profile in the settings</string>
-    <string name="claude_code_too_old">Claude no longer accepts the last Claude Code that runs on this 32-bit device. Please choose a profile with an API key</string>
+    <string name="claude_code_too_old">Claude does not give this model to the last Claude Code that runs on this 32-bit device. Please choose another model, or a profile with an API key</string>
     <string name="lbl_effort">Effort</string>
     <string name="effort_none">Off</string>
     <string name="effort_least">Min</string>

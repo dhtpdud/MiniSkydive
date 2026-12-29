@@ -85,6 +85,8 @@ install_claude_for_node() {
 # Made by MiniSkydive. An update would bring a program that a 32-bit device cannot start.
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_MAX_RETRIES=4 # else it tries a refused sign-in for minutes
+# What the plain names mean, as on other devices. By itself it would take the models of April 2026.
+export ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6 ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5
 exec node $bin/package/cli.js "\$@"
 END
     chmod 755 "$PREFIX/bin/claude"
