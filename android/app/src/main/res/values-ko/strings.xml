@@ -76,13 +76,13 @@
     <string name="lbl_termux">Termux 연결</string>
     <string name="btn_connect">자동 연결</string>
     <string name="connecting_termux">Termux에 연결하는 중…</string>
-    <string name="desc_termux">이 기기의 Termux에서 실행되는 Claude Code로 작업합니다. API 키가 필요 없고, 사용량은 Claude 요금제 한도에서 차감됩니다.\n\n\'자동 연결\'을 누르면 없는 것(F-Droid의 Termux, Claude Code)을 설치하고, 연결을 확인한 뒤 이 프로필로 작업합니다. 직접 할 일은 설치 확인과 Claude 로그인뿐입니다. 처음에는 약 290MB를 내려받으므로 Wi-Fi를 사용하세요.\n\n자주 끊기면 Termux의 배터리 사용을 \'제한 없음\'으로 바꾸세요.</string>
+    <string name="desc_termux">이 기기의 Termux에서 실행되는 Claude Code로 작업합니다. API 키가 필요 없고, 사용량은 Claude 요금제 한도에서 차감됩니다.\n\n\'자동 연결\'을 누르면 없는 것(F-Droid의 Termux, Claude Code)을 설치하고, 연결을 확인한 뒤 이 프로필로 작업합니다. 직접 할 일은 설치 확인과 Claude 로그인뿐입니다. 처음에는 최대 290MB를 내려받으므로 Wi-Fi를 사용하세요.\n\n자주 끊기면 Termux의 배터리 사용을 \'제한 없음\'으로 바꾸세요.</string>
     <string name="setup_copied">자동으로 입력하지 못해 명령을 복사했습니다. Termux에 붙여넣고 Enter를 누르세요.</string>
     <string name="termux_failed">Termux에서 설정하지 못했습니다: %1$s</string>
     <string name="termux_title">Claude Code 연결</string>
-    <string name="termux_metered">Wi-Fi에 연결되어 있지 않습니다. 처음에는 약 290MB를 내려받습니다.</string>
-    <string name="need_64_bit">Claude Code는 64비트 기기에서만 실행됩니다. 이 기기의 Android는 32비트입니다.</string>
-    <string name="need_space">저장 공간이 1.5GB쯤 필요합니다. 공간을 비운 뒤 다시 시도하세요.</string>
+    <string name="termux_metered">Wi-Fi에 연결되어 있지 않습니다. 처음에는 최대 290MB를 내려받습니다.</string>
+    <string name="desc_termux_32_bit">\n\n이 기기의 Android는 32비트입니다. 32비트에서 실행되는 마지막 버전인 2026년 4월의 Claude Code를 설치합니다. Opus 5.6, Sonnet 5.6, Haiku 5.5는 쓸 수 있지만, 쓸 수 없는 모델도 있습니다.</string>
+    <string name="need_space">저장 공간이 약 %1$s 필요합니다. 공간을 비운 뒤 다시 시도하세요.</string>
     <string name="termux_allow">MiniSkydive가 앱을 설치할 수 있도록 스위치를 켜 주세요. 켜면 저절로 돌아옵니다.</string>
     <string name="termux_downloading">Termux를 내려받는 중…</string>
     <string name="termux_install">Android가 물으면 \'설치\'를 눌러 주세요. 이전 버전의 Android용 앱이라는 경고가 나오면 \'세부정보 더보기\'를 누른 뒤 \'무시하고 설치\'를 고르세요.</string>
@@ -95,6 +95,7 @@
     <string name="termux_stopped">Termux가 멈췄습니다. 다시 시도하세요.</string>
     <string name="claude_code_downloading">Claude Code를 내려받는 중…</string>
     <string name="claude_code_sign_in">열린 페이지에서 Claude에 로그인하세요. 끝나면 저절로 돌아옵니다.</string>
+    <string name="claude_code_scan">같은 Wi-Fi에 연결된 휴대폰으로 QR 코드를 찍거나 이 주소를 여세요:\n%1$s</string>
     <string name="claude_code_signed_out">아직 Claude에 로그인하지 않았습니다.</string>
     <string name="btn_continue">계속</string>
     <string name="btn_retry">다시 시도</string>
@@ -104,6 +105,8 @@
     <string name="claude_code_cannot_start">Claude Code를 내려받았지만 이 기기에서는 실행되지 않습니다.</string>
     <string name="btn_ask_again">설치 창 열기</string>
     <string name="claude_code_closed">Termux의 Claude Code에 연결할 수 없습니다. Termux를 한 번 연 뒤 다시 시도해 주세요</string>
+    <string name="claude_code_refused">Claude Code를 다시 연결해야 합니다. 설정의 모델 프로필에서 ‘자동 연결’을 눌러 주세요</string>
+    <string name="claude_code_too_old">이 32비트 기기의 Claude Code로는 이 모델을 쓸 수 없습니다. 다른 모델을 고르거나 API 키를 쓰는 프로필로 바꿔 주세요</string>
     <string name="lbl_effort">추론 강도</string>
     <string name="effort_none">끔</string>
     <string name="effort_least">최소</string>

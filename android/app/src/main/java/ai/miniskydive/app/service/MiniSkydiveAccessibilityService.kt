@@ -1,9 +1,11 @@
 package ai.miniskydive.app.service
 
 import ai.miniskydive.app.brain.ActionCommand
+import ai.miniskydive.app.brain.AppPreferences
 import ai.miniskydive.app.brain.CalculatorDictation
 import ai.miniskydive.app.brain.CoordinateMapper
 import ai.miniskydive.app.brain.ScreenSnapshot
+import ai.miniskydive.app.ui.MainActivity
 import ai.miniskydive.app.ui.isTelevision
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
@@ -33,7 +35,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import androidx.annotation.RequiresApi
+import androidx.core.os.bundleOf
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -57,6 +59,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         activeInstance = this
         connectedHook?.invoke()
+        if (!MainActivity.wasOpened && AppPreferences(this).connecting != null) { // Android has ended the app in the middle of that; it goes on there
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -411,10 +416,9 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
 
     /**
      * Types `line` into a new shell of Termux, as a keyboard would, and leaves Termux once `done` returns something.
-     * Null when it cannot type there (before Android 13, or no prompt appears) or when that takes too long.
+     * Null when it cannot type there (no prompt or no text field appears) or when that takes too long.
      */
     suspend fun <T : Any> runInTermux(line: String, timeoutMs: Long, done: suspend () -> T?): T? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
         // ACTION_RUN opens a new shell: one that is there already shows its text only once it prints something, and may be busy.
         // CLEAR_TASK, because Termux shows no text at all in a window from before this service was running.
         startActivity(
@@ -446,11 +450,22 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun termuxScreen(): String = rootInActiveWindow?.takeIf { it.packageName == TERMUX }
-        ?.findAccessibilityNodeInfosByViewId("$TERMUX:id/terminal_view")?.firstOrNull()?.contentDescription?.toString().orEmpty().trimEnd()
+    private fun termuxNode(id: String): AccessibilityNodeInfo? = rootInActiveWindow?.takeIf { it.packageName == TERMUX }
+        ?.findAccessibilityNodeInfosByViewId("$TERMUX:id/$id")?.firstOrNull()
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun termuxScreen(): String = termuxNode("terminal_view")?.contentDescription?.toString().orEmpty().trimEnd()
+
     private fun typeIntoTermux(line: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // Only text fields can be filled there. Termux has one beside its row of extra keys.
+            val field = termuxNode("terminal_toolbar_text_input")
+            if (field?.isFocused != true) {
+                termuxNode("terminal_toolbar_view_pager")?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                return false // it is there the next time
+            }
+            field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundleOf(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE to "$line\n"))
+            return field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
         val keyboard = inputMethod?.takeIf { it.currentInputEditorInfo?.packageName == TERMUX }?.currentInputConnection ?: return false
         keyboard.commitText("$line\n", 1, null)
         return true

@@ -7,6 +7,7 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import sys
 import traceback
 from contextlib import aclosing, suppress
@@ -18,6 +19,8 @@ import httpx
 PORT = 47113  # also in AgentSettings.kt
 HEADER = "\n\n## Saved notes\n"  # as in skydive_agent/context/saved_notes.py, which needs more of the app than there is here
 _MAX_BODY = 2**26
+_32_BIT = sys.maxsize < 2**32
+_SIGNED_OUT = Path(__file__).parent / "signed-out"  # has setup.sh ask for the sign-in again, as `claude auth status` still says that all is well
 
 _notes = ModuleType("skydive_agent.context.saved_notes")
 _notes.HEADER = HEADER
@@ -33,6 +36,11 @@ async def _answer(writer: asyncio.StreamWriter, transport: ClaudeCodeTransport, 
             reply = await transport.handle_async_request(httpx.Request(method, url, content=body))
         except (httpx.TransportError, OSError) as e:
             reply = httpx.Response(502, text=str(e))
+        if reply.status_code == 500 and re.search(r"API Error: 401|claude auth login|OAuth token", reply.text):
+            _SIGNED_OUT.touch()
+            reply = httpx.Response(401, text=reply.text)
+        elif reply.status_code == 500 and _32_BIT and "newer is required" in reply.text:  # for this model; `claude update`, as it says, would not help there
+            reply = httpx.Response(426, text=reply.text)
     else:
         reply = httpx.Response(401, text="Wrong key: set up Termux again from the app's settings")
     kind = reply.headers.get("content-type", "text/event-stream")
