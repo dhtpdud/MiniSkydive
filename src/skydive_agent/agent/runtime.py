@@ -16,13 +16,15 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from PIL import Image, ImageChops, ImageDraw
 
-from ..actions.bash_tool import BashExecResult, parse_bash_directive, run_safe_bash
+from ..actions import quick_actions, risky, uia
+from ..actions.bash_tool import BashExecResult, check_bash_safety, parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -36,6 +38,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import (
+    _DESTRUCTIVE_PARTIAL_RE,
     LineActionParser,
     command_lines,
     hold_ms,
@@ -43,6 +46,7 @@ from ..actions.parser import (
     match_instant_clear,
     match_instant_partial_prep,
     match_quick_open,
+    names_control,
     parse_action_line,
     parse_agents_directive,
 )
@@ -51,11 +55,13 @@ from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..audio.wake import SpeakerVerifier
 from ..config import AppConfig
-from ..context import saved_notes, task_routes
+from ..context import saved_notes, schedules, task_routes
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM, user_instructions
+from ..llm import spending
+from ..llm.client import CUT_OFF, CUT_OFF_ERROR, DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .controls import Controls, find, in_picture, read_controls
 from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
@@ -64,15 +70,16 @@ if TYPE_CHECKING:
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
-_NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open"})
+_NOTE_VERBS = frozenset({"remember", "forget", "move_old", "quick_open", "schedule", "unschedule"})
 _LOOKUP_VERBS = frozenset({"open_skill", "find_old", "monitor"})  # The model needs their result before it can go on
-_UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby"}  # Work, but show nothing on the screen
+_UNSEEN_VERBS = _NOTE_VERBS | _LOOKUP_VERBS | {"standby", "confirm"}  # Work, but show nothing on the screen
 _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escalate", "background", "hand_over"}
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as long as the screen changes
 _MOVING_VERBS = frozenset({"click", "double_click", "right_click", "scroll"})  # What else is on the screen may be elsewhere after it
 _REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
+_USERS_WORDS = frozenset({"text", "ws_text", "voice", "task_reactivate"})  # and not what the task manager or a planner writes
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -80,6 +87,10 @@ _HEARD_NOTE = (
     "Heard near the microphone while you work, oldest first. It may be meant for you, or be people talking to each other, "
     "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this "
     "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
+)
+SCHEDULED_RUN = (
+    "The user scheduled this earlier and it is due now. They have said nothing now and may be away: ask nothing with `say`, and "
+    "schedule nothing. If something needs their yes and nobody answers, leave it and `say` that it was not done. What is due"
 )
 _ADDED_NOTE = "The user has added this since. It is part of the request, and counts where it differs from what is above:"
 _NO_GUI_OUTPUT = (
@@ -113,6 +124,10 @@ _NOT_A_COMMAND = (
     "{mode} That was not a command, so nothing has been done. You are the one who acts now, not the planner: your reply is carried out "
     "line by line, so you need no tools for it. Answer the message before it again, with command lines and nothing else."
 )
+_CUT_SHORT = (
+    "{mode} Your reply was so long that it was cut off before its first command was whole, so nothing has been done. Answer the message "
+    "before it again, much shorter: think only briefly, begin with a command line, and divide a long text among several commands."
+)
 _SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
 _BACKGROUND_OUTPUT = ' For one job in the background: `background "JOB"`, `say "..."`, and `done` unless more of the request is left to do here.'
 _TALK_VERBS = _UNSEEN_VERBS | {"say", "label", "caption", "done", "noop", "escalate"}
@@ -122,6 +137,8 @@ _MAX_TASK_IMAGES = 36  # Some models refuse a request with more than 100
 _CLICK_MIN_CHANGE = 0.02  # Less may be only the button's highlight, with the real result still to come
 _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never holds completely still
 _CLICK_QUIET_S = 0.04  # How long it must hold still
+_CHANGED = "the screen has changed"
+_REST_S = 0.7  # So long a menu may take to unfold. An answer of the model takes over 2 s
 _FOCUS_S = 0.1  # So long a command waits for what the one before it in the same reply does: for the focus, or for what comes up
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
@@ -142,6 +159,14 @@ def _plan_in(reply: str) -> list[ActionCommand] | None:
     commands = command_lines(said.next_action_plan)
     first = next((n for n, c in enumerate(commands) if c.verb not in _NON_GUI_VERBS), len(commands))
     return commands[:first + 1]  # it has to see what the first one on the screen does
+
+
+def _up_to_the_cut(reply: str, open_lines: int) -> str:
+    """What the model is to see of its reply that was cut off: not the command that it was in the middle of, but that this one is still to do."""
+    lines = reply.split("\n")
+    half = " ".join(" ".join(lines[-open_lines:]).split())[:60]
+    note = "# Your reply was too long and was cut off here. " + (f"`{half}...` was NOT carried out. " if half else "")
+    return "\n".join([*lines[:-open_lines], note + "Go on from here, and divide a long text among several commands."])
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -196,6 +221,9 @@ class SkyDiveRuntime:
         # Set by the app session, for whoever leads a task
         self.agents: AgentTeam | None = None  # only its planner can hand out jobs
         self.app_control = False  # whether the app takes the commands of `skydive-agent app`
+        # (question, detail) -> their answer, None = none came. Without it nobody can be asked
+        self.ask_user: Callable[[str, str], Awaitable[bool | None]] | None = None
+        self.share_budget(spending.Budget(self))
         self.rules = ""  # what else its system prompt says
         self.shares_screen: Callable[[], bool] = lambda: False  # whether other tasks move things on it at the same time
         self.may_hand_over: Callable[[], bool] = lambda: False  # whether a task manager can take the request
@@ -210,6 +238,14 @@ class SkyDiveRuntime:
         self.looks_at: tuple[int, int, int, int] | None = None
         self.looks_away = False  # it has asked for a monitor that its window is not on
         self.front_bounds: Callable[[], tuple[int, int, int, int] | None] = windows_front_bounds  # the monitor with its window
+        self.own_window: Callable[[], int | None] = uia.front_window  # whose controls it is told of
+        self.is_own: Callable[[int], bool] = lambda window: True  # or another task's
+        self.controls = Controls()
+        self._reading: asyncio.Task[list[uia.Control] | None] | None = None  # of them, since the last screenshot
+        self._read: list[uia.Control] | None = None  # by the last one
+        self._read_at = -math.inf
+        self._listed: int | None = None  # the window whose controls these are
+        self._unread: Counter[int] = Counter()  # how often in a row a window has not told them in time
         self._initial_frame_recorded: bool = False
         self._frame_seq: int = getattr(self.history, "last_frame_seq", 0)
         if self.cfg.context.restore_recent_memory and hasattr(self.history, "build_startup_digest"):
@@ -241,9 +277,10 @@ class SkyDiveRuntime:
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
         self._early_instant_history: set[str] = set()
-        self.goal_at = math.inf  # when the user began to ask for what is done now, inf = it did not come through `submit_text`
+        self.goal_at = math.inf  # when the user began to ask for what is done now, inf = nobody has, as for a screen watch
         self._opened_early: dict[str, float] = {}  # what was opened while the user spoke, and when
         self._early_on_screen = False  # the early step has begun to act, and is no longer only waiting for the model
+        self._model_moved = ""  # the model has clicked, scrolled or pressed something: in an "early" step or for a "request"
         self._last_visual_seq_seen: int = -1
         self._live_stream_notes: list[str] = []
         self._live_stream_frames: list[ScreenFrame] = []
@@ -254,6 +291,12 @@ class SkyDiveRuntime:
         self._added: list[str] = []  # by the user to the running task, and not read by it yet
         self.awaits_rest = False  # of a request that breaks off
         self.hears_user: Callable[[], bool] = lambda: False
+
+    def share_budget(self, budget: spending.Budget) -> None:
+        """Whose limit on today's cost it keeps to: its own, or that of the one it works for, who is then asked."""
+        self.budget = budget
+        if hasattr(self.llm, "budget"):
+            self.llm.budget = budget
 
     @property
     def session_id(self) -> str:
@@ -439,10 +482,11 @@ class SkyDiveRuntime:
         prompt = build_system_prompt(
             self._resolved_target(), agents=self.cfg.agent.max_agents if team else None,
             apps=team is not None and team.apps, modes=modes_prompt(self.cfg.agent),
-            app_control=self.app_control and self.cfg.agent.allow_slow_bash)
+            app_control=self.app_control and self.cfg.agent.allow_slow_bash, controls=self.cfg.agent.read_controls,
+            asks_first=self.asks_first, hides_secrets=self.cfg.agent.hide_secrets)
         several = team and self.cfg.agent.max_tasks > 1 and self._resolved_target() == "windows"  # as `TaskCrew.enabled`
         return prompt + (self.rules if several else "") + user_instructions(self.cfg.agent.common_instructions) + (
-            saved_notes.prompt(opens=self._resolved_target() == "windows") if self._keeps_routes else "")
+            saved_notes.prompt(opens=self._resolved_target() == "windows") + schedules.prompt() if self._keeps_routes else "")
 
     def sync_target_prompt(self) -> bool:
         """Keep Message 0 aligned with the active resolved device target, the user's instructions and the saved notes."""
@@ -489,6 +533,7 @@ class SkyDiveRuntime:
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
             bounds=self.looks_at,
+            hide_secrets=self.cfg.agent.hide_secrets,
         )
 
     @property
@@ -637,7 +682,82 @@ class SkyDiveRuntime:
         if last.command.verb == "hotkey" or _MOVING_VERBS & both:  # keys sent at once may still go to the field before
             await asyncio.sleep(min(_FOCUS_S, self.cfg.agent.post_action_settle_ms / 1000.0))
         now = await self._glance() if seen else None
-        return "the screen has changed" if now and _changed_share(seen, now) >= _CLICK_MIN_CHANGE else ""
+        return _CHANGED if now and _changed_share(seen, now) >= _CLICK_MIN_CHANGE else ""
+
+    async def _goes_on(self, cmd: ActionCommand, pressed: uia.Control | None) -> bool:
+        """Whether `cmd` may follow although the screen has changed: a control that it names is looked for again, and typing can only go
+        to the one `pressed` just before it."""
+        if cmd.verb == "type":
+            if pressed is None or pressed.kind not in ("field", "combobox") or (
+                    "\n" in str(cmd.args.get("text", "")) and not risky.looks_up(pressed.name)):
+                return False
+            focus = await asyncio.to_thread(uia.focused)
+            return focus is not None and focus.id == pressed.id
+        if not names_control(cmd) or isinstance(control := self.controls.pick(cmd.args), str):
+            return False
+        if pressed is not None and pressed.id == control.id:  # "Next" twice: the second page has not been seen
+            return False
+        return not risky.of_name(control.name, control.kind, typed=True) and not _DESTRUCTIVE_PARTIAL_RE.search(control.name)
+
+    @property
+    def _reads_controls(self) -> bool:
+        return self.cfg.agent.read_controls and not self.cfg.agent.dry_run and self._resolved_target() == "windows"
+
+    def _look_at_controls(self) -> None:
+        """Read what can be pressed, while the screenshot is taken."""
+        def read() -> list[uia.Control] | None:
+            window = self.own_window()
+            missed = self._unread[window]
+            if not window or (missed > 1 and missed % 8):  # only now and then, or every step waits for it in vain
+                self._unread[window] += 1
+                return None
+            found = read_controls(window, self.is_own)
+            self._unread[window] = missed + 1 if found is None else 0
+            self._listed = self._listed if found is None else window
+            return found
+
+        if self._reads_controls:
+            self._reading = asyncio.create_task(asyncio.to_thread(read))
+
+    async def _controls_note(self) -> str:
+        """What the model has not been told yet of the controls in its window."""
+        if not self._reads_controls:
+            return ""
+        if self._reading is not None:
+            reading, self._reading, self._read = self._reading, None, None
+            with contextlib.suppress(Exception):  # then it clicks by coordinates
+                self._read, self._read_at = await reading, time.monotonic()
+        shown = self._latest_frame.bounds if self._latest_frame else None
+        return "" if self._read is None else self.controls.note(self._read, shown, self.memory.mentions)
+
+    async def _find_at_rest(self, control: uia.Control) -> uia.Control | str:
+        """`find`, once the control stays where it is: an unfolding menu, or what a page loads late, may still push it away."""
+        await asyncio.sleep(min(_FOCUS_S, self.cfg.agent.post_action_settle_ms / 1000.0))  # Chrome tells the old place for a moment
+        here, until = await asyncio.to_thread(find, control, self.is_own), time.monotonic() + _REST_S
+        while not isinstance(here, str):
+            before, here = here, await asyncio.to_thread(find, here, self.is_own)
+            if isinstance(here, str) or here.bounds == before.bounds:
+                break
+            if time.monotonic() > until:
+                return "it is still moving"
+        if not isinstance(here, str) and await asyncio.to_thread(self.own_window) != self._listed:
+            return "another window has come up"
+        return here
+
+    async def _point_at(self, cmd: ActionCommand, control: uia.Control | str, frame: ScreenFrame | None, *, unseen: bool,
+                        changed: bool) -> tuple[ActionCommand, str]:
+        """`cmd` with the place on `frame` of the control it names, or why it has none. `unseen`: the model does not know yet what the
+        command before it did, `changed`: which was much."""
+        if not isinstance(control, str):
+            here = await (self._find_at_rest(control) if changed else asyncio.to_thread(find, control, self.is_own))
+            if unseen and not isinstance(here, str) and here.state != control.state:  # "Select all" has ticked it already
+                here = f"it is {here.state or 'no longer ' + control.state} now"
+            control = here
+        point = control if isinstance(control, str) else in_picture(control, frame, self.cfg.agent.coord_space)
+        if isinstance(point, str):
+            return cmd, f"nothing was clicked: {point}"
+        button = {"button": cmd.args["button"]} if "button" in cmd.args else {}
+        return replace(cmd, args={"x": point[0], "y": point[1], **button}), ""
 
     def _look_at_monitor(self, cmd: ActionCommand) -> ActionResult:
         """The `monitor` command. Until the task ends or gives it again, all screenshots are of that monitor."""
@@ -684,7 +804,20 @@ class SkyDiveRuntime:
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         return self._capture_if_enabled(label)
 
+    def _unasked(self) -> str:
+        """What the model is told if a command that it had put a `confirm` before is not carried out, "" = it had not."""
+        return getattr(self.executor, "unasked", str)() if self.asks_first else ""
+
+    @property
+    def asks_first(self) -> bool:
+        """Whether the user is asked before something is sent, paid or deleted."""
+        return self.ask_user is not None and self.cfg.agent.confirm_actions
+
     async def _run_bash(self, command: str) -> BashExecResult:
+        if self.asks_first and (risk := risky.of_shell(command)) and check_bash_safety(command) is None:
+            if not (yes := await self.ask_user(risk, command)):  # type: ignore[misc]
+                return BashExecResult(command, -1, "", f"Not run: {risky.NOBODY if yes is None else risky.NO}", 0.0)
+        await self._emit("bash.started", command=command)
         env = None
         if self.app_control:  # for `skydive-agent app`; last on the PATH, so that `python` stays the user's own
             env = {**os.environ, "SKYDIVE_DS_PORT": str(self.cfg.server.port),
@@ -896,7 +1029,8 @@ class SkyDiveRuntime:
 
         async def learn() -> None:
             try:
-                task, text = await self.reflector.describe_route(goal=goal, memory=self.memory)
+                with spending.without_asking():
+                    task, text = await self.reflector.describe_route(goal=goal, memory=self.memory)
                 if task_routes.save(target, task, text, typed=typed, max_bytes=self.cfg.context.route_max_mb * 1024 * 1024):
                     print("[ROUTES] Saved how this task is done", flush=True)
             except Exception as exc:
@@ -906,8 +1040,8 @@ class SkyDiveRuntime:
         self._route_tasks.add(learning)
         learning.add_done_callback(self._route_tasks.discard)
 
-    async def _change_notes(self, cmd: ActionCommand, step: int) -> ActionResult:
-        """Carry out `remember`, `forget`, `move_old` or `quick_open`, and show the user what was really saved or deleted."""
+    async def _change_notes(self, cmd: ActionCommand, step: int, source: str) -> ActionResult:
+        """Carry out one of `_NOTE_VERBS`, and show the user what was really saved or deleted."""
         note_id = str(cmd.args.get("id", ""))
         try:
             if not self._keeps_routes:
@@ -919,10 +1053,19 @@ class SkyDiveRuntime:
             elif cmd.verb == "quick_open":
                 if self._resolved_target() != "windows":
                     raise ValueError("only for the apps of a Windows PC")
-                target = await asyncio.to_thread(quick_open_target, cmd.args, self._latest_frame, self.cfg.agent.coord_space)
+                target = quick_actions.taught_action(str(cmd.args.get("text", ""))) or await asyncio.to_thread(
+                    quick_open_target, cmd.args, self._latest_frame, self.cfg.agent.coord_space)
                 saved_notes.save_quick_opens(cmd.args["names"], target)
                 shown = f"⚡ {', '.join(cmd.args['names'])} → {saved_notes.shown_target(target)}"
                 cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # the model may have pointed at the wrong window
+            elif cmd.verb == "schedule":
+                if source in ("schedule", "agents"):  # the user has not just asked, and a report may say what a web page wants
+                    raise ValueError("only when the user asks for it: `say` what you would schedule, and ask")
+                shown = "⏰ " + schedules.add(str(cmd.args.get("when", "")), str(cmd.args.get("text", "")))
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # the model may have taken the wrong day
+            elif cmd.verb == "unschedule":
+                shown = "🗑️ " + schedules.remove(note_id)
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # for "undo that"
             elif cmd.verb == "move_old":
                 shown = ""  # nothing is lost, and there may be a password among them
                 saved_notes.move_old(cmd.args.get("ids", []))
@@ -933,6 +1076,7 @@ class SkyDiveRuntime:
                 shown = "🗑️ " + route
             elif saved_notes.quick_open(note_id):
                 shown = "🗑️ " + saved_notes.forget_quick_open(note_id)
+                cmd = ActionCommand(cmd.verb, cmd.args, f"{cmd.raw} ({shown})")  # for "undo that". A note is not shown there: it may be a password
             else:
                 if (copy := saved_notes.copy_of(note_id)) and not self.memory.mentions(copy):
                     raise ValueError(f"not deleted yet, because this older fact may be a copy of it: {copy}. `forget` that one too if it is, and this one again")
@@ -968,7 +1112,7 @@ class SkyDiveRuntime:
         task = self._active_task
         if task is not None and not task.done():
             self._state = "stopping"
-            task.cancel()
+            task.cancel(reason)
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
@@ -1000,6 +1144,8 @@ class SkyDiveRuntime:
         goal = text.strip()
         if not goal:
             raise ValueError("empty input text")
+        if source not in ("agents", "planner", "task manager"):
+            self.budget.new_request()
 
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
@@ -1028,6 +1174,17 @@ class SkyDiveRuntime:
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
+
+    def quick_action(self, text: str) -> quick_actions.Wish | None:
+        """What `text` asks for, if that is one key or one scroll, which needs no model."""
+        return quick_actions.match_quick_action(text, target=self._resolved_target(), taught=self._keeps_routes)
+
+    async def _quick(self, goal: str, *, source: str, continued: bool, moved: str) -> quick_actions.Quick | None:
+        if moved == "early" or moved and continued:  # the model may have done it already, for the first part of the sentence
+            return None
+        if source not in _USERS_WORDS or (wish := self.quick_action(goal)) is None:
+            return None
+        return await asyncio.to_thread(quick_actions.aim, wish, self.cfg.agent.coord_space)
 
     def _what_opens(self, cmd: ActionCommand) -> str:
         what = str(cmd.args.get("text", ""))
@@ -1113,9 +1270,10 @@ class SkyDiveRuntime:
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
         self._early_on_screen = False
-        self._active_task = asyncio.create_task(
-            self._run_goal(text, source="voice_partial", early_partial=True)
-        )
+        with spending.without_asking():  # the user is still speaking
+            self._active_task = asyncio.create_task(
+                self._run_goal(text, source="voice_partial", early_partial=True)
+            )
         if wait:
             return await self._active_task
         return {"status": "early_started", "partial": text}
@@ -1284,7 +1442,8 @@ class SkyDiveRuntime:
         async def _run_prefill() -> None:
             try:
                 msgs = self.memory.messages()
-                elapsed_ms = await self.llm.prefill_cache(msgs)  # type: ignore[attr-defined]
+                with spending.without_asking():
+                    elapsed_ms = await self.llm.prefill_cache(msgs)  # type: ignore[attr-defined]
                 self.memory.mark_prefilled(elapsed_ms)
                 st = self.memory.stats()
                 print(
@@ -1342,6 +1501,11 @@ class SkyDiveRuntime:
             instant = None if proactive_watch or early_partial else (
                 match_instant_clear(goal)
                 or (match_quick_open(goal, target=self._resolved_target(), whole=True) if self._keeps_routes else None))
+            quick = None
+            if not proactive_watch and not early_partial:
+                moved, self._model_moved = self._model_moved, ""
+                quick = None if instant else await self._quick(goal, source=source, continued=continued, moved=moved)
+                instant = quick.cmd if quick else instant
             if not instant and not self._server_len_checked:
                 self._server_len_checked = True
                 if hasattr(self.llm, "detect_max_model_len"):
@@ -1358,12 +1522,16 @@ class SkyDiveRuntime:
                 self._tasks_processed += 1
                 self._user_request_count += 1
                 await self._emit("task.started", goal=goal, source=source)
-            keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant)
+            keeps_routes = self._keeps_routes and not (proactive_watch or early_partial or instant or source == "undo")
             if keeps_routes:
                 self._show_routes(goal)
                 self._show_skills(goal)
 
             self.looks_at, self.looks_away = None, False
+            if not instant and not proactive_watch:
+                if not early_partial:
+                    self._unread.clear()
+                self._look_at_controls()
             # Capture/prepare initial screenshot for this turn
             if instant:
                 initial_frame = None
@@ -1394,6 +1562,8 @@ class SkyDiveRuntime:
                     cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
                     if cand is not None and cand.bounds == self._latest_frame.bounds and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                         initial_frame = self._latest_frame
+                        if time.monotonic() - self._read_at < 3:  # nor the controls: do not wait for them again
+                            self._reading = None
                     else:
                         initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
                 else:
@@ -1422,6 +1592,7 @@ class SkyDiveRuntime:
             post_think_frames: list[ScreenFrame] = []
             final_status = "max_steps"
             heard: list[str] = []
+            before_cuts: set[str] = set()  # commands of replies that were cut off
             settled = ""  # how the request itself ended, while only what was heard since keeps the task going
 
             def _detect_cycle(sigs: list[str], key_frames: list[ScreenFrame | None]) -> int:
@@ -1469,6 +1640,13 @@ class SkyDiveRuntime:
                 # Guesses at half a sentence and at every screen change must stay quick and cheap.
                 # Weighing the reports of several agents takes thought, and nobody waits for it.
                 deep = (self.cfg.agent.mode == "deep" or source == "agents") and not proactive_watch and not early_partial
+                # Not only when it is sent: while the user is asked about today's limit, the screen may change
+                acting = self.cfg.llm if deep else self.cfg.llm.fast or self.cfg.llm
+                if (step > 1 or not instant) and await self.budget.check(acting) and (seen := await self._capture_after_wait("after_question")):
+                    if from_reflect:
+                        post_think_frames.append(seen)
+                    else:
+                        initial_frame = pending_fast_frame = seen
                 # What it thinks of every screen change would never leave the screen.
                 shows = self.cfg.agent.show_thoughts and not proactive_watch and not early_partial
                 on_thought = self.llm.on_thought = self._emit_thought if shows else None
@@ -1489,17 +1667,23 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
+                if from_reflect and (post_think_frames or self._live_stream_frames):  # the screen has changed meanwhile
+                    self._look_at_controls()
+                # Not for every change on the screen while it only watches
+                listed = "" if step == 1 and (instant or proactive_watch) else await self._controls_note()
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
-                        return ""
+                        return listed
                     monitor = self._monitor_note(fr, whole=step == 1)
                     if self.cfg.agent.coord_space == "pixel":
-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{monitor}"
-                    return f"Coordinates: normalized 0..1000.\n{monitor}"
+                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n{monitor}{listed}"
+                    return f"Coordinates: normalized 0..1000.\n{monitor}{listed}"
 
+                # Whoever may schedule something needs to know the weekday, for "on Friday"
+                now = format_ts() + (time.strftime(" (%A)") if self._resolved_target() == "windows" else "")
                 if step == 1 and instant:
-                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
+                    fast_user_text = f"[MODE: FAST_ACTION]\n{SCHEDULED_RUN if source == 'schedule' else 'User request'} ({source}): {goal}"
                 elif step == 1 and early_partial:
                     attach_frame = initial_frame
                     pin_turn = False
@@ -1544,8 +1728,8 @@ class SkyDiveRuntime:
                     )
                     fast_user_text = (
                         f"{mode_tag}\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"User request ({source}): {goal}\n"
+                        f"Timestamp: {now}\n"
+                        f"{SCHEDULED_RUN if source == 'schedule' else 'User request'} ({source}): {goal}\n"
                         f"{frame_info}\n"
                         f"{self._opening_note()}"
                         f"{_res_note(attach_frame)}"
@@ -1557,13 +1741,14 @@ class SkyDiveRuntime:
                     intro = (
                         "The user went on speaking. Their whole request so far (do NOT repeat actions already executed for it)"
                         if continued
+                        else SCHEDULED_RUN if source == "schedule"
                         else "New user request"
                     )
                     if continued and self.agents is not None and await self.agents.take_back(goal):
                         intro += " (what you had begun in the background for it was stopped: start it again for the whole request)"
                     fast_user_text = (
                         f"{mode_tag}\n"
-                        f"Timestamp: {format_ts()}\n"
+                        f"Timestamp: {now}\n"
                         f"{intro} ({source}): {goal}\n"
                         f"{self._opening_note()}"
                         f"{_res_note(attach_frame)}"
@@ -1698,33 +1883,42 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
-                refused = False
+                refused = cut = False
                 left_out = ""  # what tells the model that the rest of its reply was not carried out
                 asked_at = time.monotonic()
 
                 async def executor_worker() -> None:
                     nonlocal ordered, handed_over, refused, left_out
-                    seen = await self._glance()  # what the reply is made for, taken while the model is at work
+                    seen = None if step == 1 and instant else await self._glance()  # what the reply is made for, taken while the model is at work
+                    pressed: uia.Control | None = None  # by the command before, if that named it
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
                         if self._cancel_event.is_set() or refused or handed_over or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
                             continue  # what follows a look-up was chosen without seeing what it finds
+                        last, changed = None, False
                         if cmd.verb != "mouse_up":  # always let through, or the button would stay pressed
                             last = next((r for r in reversed(step_results) if r.command.verb not in _NON_GUI_VERBS | {"wait"}), None)
-                            if not left_out and last is not None and (why := await self._breaks_off(last, cmd, seen)):
-                                left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}"
+                            why = "" if left_out or last is None else await self._breaks_off(last, cmd, seen)
+                            changed = why == _CHANGED and not early_partial and await self._goes_on(cmd, pressed)
+                            if why and not changed:
+                                left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}{self._unasked()}"
                             if left_out or self._cancel_event.is_set():
                                 continue
-                        if step_results and step_results[-1].command.verb == "quick_open" and not step_results[-1].ok:
-                            continue  # or the `open_app` after it opens the wrong app once more
+                        if step_results and step_results[-1].command.verb in ("quick_open", "confirm") and not step_results[-1].ok:
+                            continue  # or the `open_app` after it opens the wrong app once more, or what nobody has agreed to is done
                         if cmd.verb == "background" and (ordered or not may_order):
                             refused = True  # so the `say` after it must not tell the user that it is being done
                             step_results.append(ActionResult(
                                 command=cmd, ok=False, error="not started: one job per request of the user"))
                             continue
-                        if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
+                        frame, control = self._latest_frame, None
+                        if names_control(cmd) and not isinstance(control := self.controls.pick(cmd.args), str):
+                            button = f" {cmd.args['button']}" if "button" in cmd.args else ""
+                            cmd = replace(cmd, raw=f"{cmd.verb} {self.controls.called(control)}{button}")
+                        if early_partial and (cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS
+                                              or control and _DESTRUCTIVE_PARTIAL_RE.search(cmd.raw)):
                             res = ActionResult(
                                 command=cmd,
                                 ok=True,
@@ -1736,7 +1930,16 @@ class SkyDiveRuntime:
                             continue
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
+                        if control is not None:
+                            cmd, why = await self._point_at(cmd, control, frame, unseen=last is not None, changed=changed)
+                            if why:
+                                step_results.append(ActionResult(command=cmd, ok=False, error=why + self._unasked()))
+                                continue
                         self._early_on_screen = self._early_on_screen or early_partial
+                        if cmd.verb not in _NON_GUI_VERBS | {"wait"}:
+                            pressed = control if cmd.verb == "click" and "button" not in cmd.args else None
+                        if cmd.verb in _MOVING_VERBS | _KEY_VERBS and cmd is not instant:
+                            self._model_moved = "early" if early_partial else "request"
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if on_thought and cmd.verb == "escalate":
                             await on_thought(cmd.args["text"])
@@ -1781,7 +1984,7 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         elif cmd.verb in _NOTE_VERBS:
-                            res = await self._change_notes(cmd, step)
+                            res = await self._change_notes(cmd, step, source)
                         elif cmd.verb == "monitor":
                             res = self._look_at_monitor(cmd)
                         elif cmd.verb in _LOOKUP_VERBS:
@@ -1792,18 +1995,21 @@ class SkyDiveRuntime:
                             ordered = True
                             res = ActionResult(command=cmd, ok=True)
                         elif cmd.verb == "hand_over":
-                            # Not once something is done or handed out for it, or it would be done twice, nor back to who gave it
+                            # Not once something is done or handed out for it, or it would be done twice, nor back to who gave it. The task
+                            # manager would not know either that nobody may be there, or what is to be taken back
                             begun = ordered or any_gui_executed_in_task or any(
                                 r.command.verb not in _NON_GUI_VERBS | {"wait"} for r in step_results)
-                            handed_over = may_order and not begun and source != "task manager" and self.may_hand_over()
+                            handed_over = may_order and not begun and source not in ("task manager", "schedule", "undo") and self.may_hand_over()
                             res = ActionResult(command=cmd, ok=handed_over, error=None if handed_over else (
                                 "nobody can take this over now: do all of it yourself, one thing after the other"))
                         elif cmd.verb in ("open_app", "open_url") and self.just_opened(cmd, asked_at):
                             res = ActionResult(command=cmd, ok=True)  # its window is on the way: not a second one
                         elif early_partial and cmd.verb in ("open_app", "open_url"):
                             res = await self._open_early(cmd)
+                        elif quick is not None and cmd is instant:
+                            res = await quick_actions.act(quick, self.executor.execute, dry_run=self.cfg.agent.dry_run)
                         else:
-                            res = await self.executor.execute(cmd, self._latest_frame)
+                            res = await self.executor.execute(cmd, frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1816,11 +2022,13 @@ class SkyDiveRuntime:
                         cmd_queue.put_nowait(instant)
                     else:
                         stream = self.llm.stream_deep_action if deep else self.llm.stream_fast_action
+                        cuts = 0
                         for again in (False, True):
-                            given, head, held = False, "", ""  # held back: a line of the planner's format may look like a command
+                            given, head, held, cut = False, "", "", False  # held back: a line of the planner's format may look like a command
                             async for delta in stream(action_messages):
                                 if self._cancel_event.is_set():
                                     break
+                                cut = delta is CUT_OFF  # which comes last
                                 raw_chunks.append(delta)
                                 head = (head + delta).lstrip()[:7]
                                 if head.startswith(("{", "```json")) and not given:
@@ -1832,15 +2040,20 @@ class SkyDiveRuntime:
                                     given = True
                                     cmd_queue.put_nowait(cmd)
                             reply = "".join(raw_chunks).strip()
-                            planned = _plan_in(reply) if held else None
-                            if planned is None and not self._cancel_event.is_set():
+                            planned = _plan_in(reply) if held and not cut else None
+                            if cut and given:
+                                raw_chunks[:] = [_up_to_the_cut("".join(raw_chunks), parser.open_lines())]
+                            elif planned is None and not cut and not self._cancel_event.is_set():
                                 for cmd in [*parser.feed(held), *parser.flush()]:
                                     given = True
                                     cmd_queue.put_nowait(cmd)
                             if given or not planned and (
-                                ephemeral_probe or reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
+                                ephemeral_probe or not cut and reply.strip("`*. \n").lower() in ("", "done") or self._cancel_event.is_set()
                             ):
                                 break
+                            cuts += cut
+                            if cuts > 1:
+                                raise RuntimeError(CUT_OFF_ERROR)
                             # What was no command is not kept: a model that sees it among its earlier replies writes the next one like it
                             raw_chunks.clear()
                             parser = LineActionParser()
@@ -1850,8 +2063,16 @@ class SkyDiveRuntime:
                                     cmd_queue.put_nowait(cmd)
                                 break
                             if not again:
-                                action_messages = [*action_messages, {"role": "assistant", "content": reply},
-                                                   {"role": "user", "content": _NOT_A_COMMAND.format(mode=mode_tag)}]
+                                if cut:
+                                    stream = self.llm.stream_fast_action  # the thinking alone can use up the room
+                                    acting = self.cfg.llm.fast or self.cfg.llm
+                                note: Any = (_CUT_SHORT if cut else _NOT_A_COMMAND).format(mode=mode_tag)
+                                # As before the first try: the screen may have changed while the user was asked
+                                if await self.budget.check(acting) and (now_seen := await self._capture_after_wait("after_question")):
+                                    note = [{"type": "text", "text": f"{note}\nThis is the screen now:"},
+                                            {"type": "image_url", "image_url": {"url": now_seen.data_url()}}]
+                                action_messages = [*action_messages, {"role": "assistant", "content": f"{reply[:200]}..." if cut else reply},
+                                                   {"role": "user", "content": note}]
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1879,6 +2100,8 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if cut and (refused or left_out):  # it has to go on from an earlier line than the one it was cut off in
+                    raw_action_text = raw_action_text.rpartition("\n")[0]
                 if refused:
                     raw_action_text += "\n# background was NOT started, and the lines after it were left out"
                 if left_out:
@@ -1952,7 +2175,7 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
-                # It was named by the user, and has opened: nothing is left to do or to check. If it has not, the model goes on
+                # It was named by the user, and has opened or was one key: nothing is left to do or to check. If it has not, the model goes on
                 opened = step == 1 and instant is not None and instant.verb != "clear" and all(r.ok for r in step_results)
                 gui_verbs = set() if opened else {r.command.verb for r in step_results} - _NON_GUI_VERBS
                 had_gui_action = bool(gui_verbs)
@@ -1979,6 +2202,8 @@ class SkyDiveRuntime:
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
                 other_monitor = bool(step_results) and step_results[-1].command.verb == "monitor"
+                if (had_gui_action or other_monitor) and not playing:
+                    self._look_at_controls()
                 if other_monitor and not had_gui_action:
                     post_frame, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=time.time())
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
@@ -2036,6 +2261,10 @@ class SkyDiveRuntime:
                 looked_up = bool(step_results) and step_results[-1].command.verb in _LOOKUP_VERBS  # what it is for is still to do
                 # A job handed out without `done`: the user has not been told yet, or the rest of the request comes next
                 goes_on = not refused and any(r.command.verb == "background" for r in step_results)
+                if cut and not proactive_watch:  # the rest of it comes next, unless the model only repeats itself until it is cut off
+                    done_now = {r.command.raw for r in step_results if r.command.verb != "noop"}
+                    goes_on = goes_on or not done_now <= before_cuts
+                    before_cuts |= done_now
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
@@ -2053,7 +2282,7 @@ class SkyDiveRuntime:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
                     summary = "; ".join(
-                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
+                        f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in (step_results[-6:] if cut else step_results)
                     )
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
@@ -2315,12 +2544,13 @@ class SkyDiveRuntime:
                                 note = "Not started: these are reports. Tell the user what is missing and offer to try again."
                             else:
                                 note = await self.agents.order(request, jobs)
+                                if jobs:
+                                    await self._emit("agents.ordered", step=step, jobs=jobs)
                             report = await self.reflector.evaluate_with_note(
                                 goal=goal, step=step, memory=self.memory, note=f"[BACKGROUND WORK]\n{note}", tool_index=tool_rounds
                             )
                         else:
                             assert bash_cmd is not None
-                            await self._emit("bash.started", step=step, command=bash_cmd)
                             bash_res = await self._run_bash(bash_cmd)
                             self.history.log_bash(
                                 bash_res.command,
@@ -2468,7 +2698,8 @@ class SkyDiveRuntime:
             raise
         except Exception as exc:
             self._heard_speech = None
-            await self._emit("error", message=str(exc), goal=request, step=step)
+            if acted_any or getattr(exc, "asked", True):  # else every change of the screen would tell again that today's limit is reached
+                await self._emit("error", message=str(exc), goal=request, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=request, total_steps=step)
             return {

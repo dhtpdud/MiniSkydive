@@ -49,6 +49,7 @@ _MANAGER = "manager"  # has the windows it has opened, until it gives them to a 
 
 Rect = tuple[int, int, int, int]
 Do = Callable[[ActionCommand, ScreenFrame | None], Awaitable[ActionResult]]
+Came = Callable[[ActionCommand, int, bool, Any], None]  # a command has brought up this window, it was not there before, and the desk
 
 
 @dataclass
@@ -71,6 +72,8 @@ class UsersDesk(Desk):
             ("GetWindowTextW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int),
             ("SetWindowPos", w.BOOL, w.HWND, w.HWND, *[ctypes.c_int] * 4, w.UINT),
             ("IsZoomed", w.BOOL, w.HWND),
+            ("ShowWindowAsync", w.BOOL, w.HWND, ctypes.c_int),
+            ("GetCursorPos", w.BOOL, ctypes.POINTER(w.POINT)),
             ("PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM),
             ("GetLastInputInfo", w.BOOL, ctypes.POINTER(w.DWORD * 2)),
         ):
@@ -101,6 +104,12 @@ class UsersDesk(Desk):
         self._own |= {x.pid for x in there if x.handle in own}
         return [x for x in there if x.handle not in own]
 
+    def everything(self) -> set[int]:
+        """Also what `windows` leaves out: a program in the notification area hides its window, and it is not new once that shows."""
+        found: set[int] = set()
+        self._u.EnumWindows(self._visit_type(lambda handle, _: found.add(handle) or True), 0)
+        return found
+
     def title(self, handle: int) -> str:
         text = ctypes.create_unicode_buffer(200)
         self._u.GetWindowTextW(handle, text, 200)
@@ -118,6 +127,24 @@ class UsersDesk(Desk):
     def user_clicks(self) -> bool:
         """Whether a mouse button, Alt or the Windows key is down, or has been since the last call: they may go to another window."""
         return any([self._u.GetAsyncKeyState(key) & 0x8001 for key in (0x01, 0x02, 0x12, 0x5B, 0x5C)])
+
+    def pointer(self) -> tuple[int, int]:
+        at = w.POINT()
+        self._u.GetCursorPos(ctypes.byref(at))
+        return at.x, at.y
+
+    def show(self, handle: int, how: str) -> bool:
+        """"minimize" or "maximize" it. False = it does not, because it cannot or runs as administrator."""
+        if how == "maximize" and not self._u.GetWindowLongW(handle, -16) & 0x00010000:  # WS_MAXIMIZEBOX
+            return False
+        command, is_so = (6, self._u.IsIconic) if how == "minimize" else (3, self._u.IsZoomed)
+        self._u.ShowWindowAsync(handle, command)  # an app that hangs must not hold up MiniSkydive
+        until = time.monotonic() + 1.0
+        while not is_so(handle):
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.01)
+        return True
 
     def areas(self) -> list[Rect]:
         """The displays without their taskbars, the primary one first."""
@@ -158,6 +185,7 @@ class Alone:
         self._window = 0  # 0 = the task has gone elsewhere since, or it is not known
         self._before: set[int] = set()  # the windows that were there already
         self._at = 0.0
+        self.came: Came = lambda *_: None
 
     async def open(self, cmd: ActionCommand, do: Do) -> ActionResult:
         await self._arrived()  # or that would pass for what is opened now
@@ -195,10 +223,12 @@ class Alone:
     async def _open(self, cmd: ActionCommand, do: Do) -> ActionResult:
         self.leave()
         self._before, front = {x.handle for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
+        known = await asyncio.to_thread(self.desk.everything)
         self.desk.user_clicks()  # those before this do not count
         done = await do(cmd, None)
         if done.ok and (window := await self._arrival(cmd, front)):
             self._window = window
+            self.came(cmd, window, window not in known, self.desk)
             try:
                 await asyncio.to_thread(self.desk.front, window)
             except RuntimeError as exc:
@@ -253,6 +283,7 @@ class UsersRoom(Room):
         self._past: dict[int, _Past] = {}
         self._closing: set[int] = set()
         self.in_own_browser = False  # what is opened right now goes into the window that its lead has in front
+        self.came: Came = lambda *_: None
         self._was_shared = False
 
     @property
@@ -413,6 +444,10 @@ class UsersRoom(Room):
         front = self.desk.foreground()
         return {0x11, 0x4E} <= keys and any(x.handle == front and self._is_browser(x) for x in self.desk.windows())  # Ctrl+N
 
+    def owner(self, handle: int) -> str | None:
+        """Who has this window, None = nobody."""
+        return self._owner.get(handle)
+
     def seen_from(self, agent: str) -> float:
         """Only screenshots after this time show its window where it is now."""
         return self._moved.get(agent, -math.inf) + _REDRAW_S
@@ -515,8 +550,10 @@ class UsersRoom(Room):
             try:
                 async with turn():
                     if agent != _MANAGER and (own := await asyncio.to_thread(self._browser_of, agent, cmd)):
+                        self.came(cmd, own, False, self.desk)
                         return await self._open_in_own(own, agent, cmd, frame, do), own
                     known, front = {x.handle: x.pid for x in await asyncio.to_thread(self.desk.windows)}, self.desk.foreground()
+                    everything = await asyncio.to_thread(self.desk.everything)
                     self._awaited, self._awaited_by = agent, cmd
                     self.desk.user_clicks()  # those before this do not count
                     self._clicked = False
@@ -532,7 +569,9 @@ class UsersRoom(Room):
             finally:  # also if it is stopped: what has come up by then is the task's, and may be closed
                 if known is not None:
                     self._take(agent, known, handle or next(iter(came), 0))
-            if not handle:
+            if handle:
+                self.came(cmd, handle, handle not in everything, self.desk)
+            else:
                 self._launch(agent, cmd)  # perhaps it is only late
             await self._user_has_typed()  # they may have begun while it came up
             async with turn():
@@ -633,10 +672,14 @@ class UsersRoom(Room):
         covered.save(out, "JPEG", quality=65)
         return replace(frame, jpeg_bytes=out.getvalue())
 
+    def window(self, agent: str) -> Any | None:
+        """The one that this lead has in front."""
+        return next((x for x in self.desk.windows()
+                     if self._owner.get(x.handle) == agent and not (x.minimized or x.popup or x.parent)), None)
+
     def front(self, agent: str) -> tuple[int, int, int, int] | None:
         """The monitor with the window that this lead has in front."""
-        rect = next((x.rect for x in self.desk.windows()
-                     if self._owner.get(x.handle) == agent and not (x.minimized or x.popup or x.parent)), None)
+        rect = (mine := self.window(agent)) and mine.rect
         return rect and win.windows_monitor_at((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2).bounds
 
     # What the task manager does with the windows

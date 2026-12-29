@@ -731,7 +731,7 @@ def test_standby_while_a_video_talks(tmp_path, auto_standby, done):
     async def run():
         session, llm = _scripted_session(tmp_path, f'<gate>\nstandby\ndone "{done}"')
         session.runtime.cfg.voice.auto_standby = auto_standby
-        await _say(session, "소리 좀 줄여줘")
+        await _say(session, "소리 좀 어떻게 해줘")
         t = np.arange(24000) / 24000
         talking = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.int16).tobytes()
         await session.handle_binary(MEDIA_HEADER.pack(2, 1.0, 1) + talking)
@@ -858,7 +858,7 @@ def test_realtime_provider_hears_nothing_before_the_wake_word(tmp_path):
         async def push_audio_24k(pcm):
             streamed.append(pcm)
 
-        async def submit_text(text):
+        async def submit_text(text, title=None):
             texts.append(text)
 
         bridge = SimpleNamespace(push_audio_24k=push_audio_24k, submit_text=submit_text)

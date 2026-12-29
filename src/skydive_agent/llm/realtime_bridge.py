@@ -17,14 +17,17 @@ import base64
 import importlib.util
 import inspect
 import json
+import math
 import time
 import urllib.request
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from ..actions.parser import match_instant_clear, parse_action_line
+from ..actions.parser import match_instant_clear, names_control, parse_action_line
+from ..actions.risky import REFUSALS
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from . import spending
 from .client import own_instructions, user_instructions
 
 
@@ -265,7 +268,7 @@ def _convert_norm1000_cmd_to_session_space(
     return ActionCommand(verb=cmd.verb, args=args, raw=cmd.raw)
 
 
-_NON_GUI_VERBS = {"say", "done", "noop", "standby", "clear", "pen", "marker", "label", "caption"}
+_NON_GUI_VERBS = {"say", "done", "noop", "standby", "clear", "pen", "marker", "label", "caption", "confirm"}
 
 
 class RealtimeSessionBridge:
@@ -286,6 +289,7 @@ class RealtimeSessionBridge:
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
         common_instructions_getter: Callable[[], str] = str,
+        budget: spending.Budget | None = None,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -299,6 +303,8 @@ class RealtimeSessionBridge:
         self._close_task = on_task_close
         self._pcm24_to_16k = pcm24_to_16k
         self._get_common_instructions = common_instructions_getter
+        self._budget = budget
+        self._asking: asyncio.Task[None] | None = None
 
         self.provider: str | None = None
         self._ws: Any = None
@@ -322,6 +328,8 @@ class RealtimeSessionBridge:
         self._turn_any_cmd: bool = False
         self._step_count: int = 0
         self._turn_cancelled: bool = False
+        self._heard_at = -math.inf  # when the user began to say what has no answer yet
+        self._turn_refused: str = ""
         self._active_turn_opened_task: bool = False
         self._gemini_transcript_buf: str = ""
         self._exec_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -396,6 +404,8 @@ class RealtimeSessionBridge:
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._asking is not None:
+            self._asking.cancel()
         await self._teardown_socket()
 
     async def _ws_send(self, obj: dict[str, Any]) -> bool:
@@ -416,6 +426,7 @@ class RealtimeSessionBridge:
         self._turn_saw_terminal = False
         self._turn_any_cmd = False
         self._turn_cancelled = False
+        self._turn_refused = ""  # what the user did not agree to. The rest of the turn is left out
         self._turn_t0 = time.perf_counter()
         self.last_ttft_ms = None
         if reset_steps:
@@ -423,7 +434,10 @@ class RealtimeSessionBridge:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
+        self._heard_at = -math.inf
         self._line_buf = ""
+        if self._asking is not None and self._asking is not asyncio.current_task():
+            self._asking.cancel()
         while not self._exec_queue.empty():
             try:
                 self._exec_queue.get_nowait()
@@ -435,6 +449,10 @@ class RealtimeSessionBridge:
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
             await self._close_task("cancelled", reason)
+
+    @property
+    def hears_user(self) -> bool:
+        return time.monotonic() - self._heard_at < 30  # if no answer comes, scheduled runs must not wait for ever
 
     async def push_audio_24k(self, pcm24k: bytes) -> None:
         if not pcm24k or not await self.ensure_connected():
@@ -509,13 +527,36 @@ class RealtimeSessionBridge:
             }
         )
 
-    async def submit_text(self, text: str) -> bool:
+    async def _may_go_on(self) -> bool:
+        """Whether today's limit allows one more answer. If not, the user is told.
+        shortcut: the first answer to what is spoken to the provider itself is only counted; hold back the audio too if that is not enough."""
+        cancelled = self._turn_cancelled
+        try:
+            if self._budget is not None:
+                await self._budget.check(self._get_cfg())
+            return True
+        except spending.LimitReached as exc:
+            if self._turn_cancelled == cancelled:  # else the user has pressed Stop instead of answering
+                await self._emit("error", code="realtime", message=str(exc))
+            return False
+
+    async def submit_text(self, text: str, title: str | None = None, *, allowed: bool = False) -> bool:
         goal = text.strip()
         if not goal:
             return False
         if match_instant_clear(goal):
             await self._emit("ink.draw", shape="clear", params={})
             return True
+        if not allowed and self._budget is not None and self._budget.over(self._get_cfg()):
+            self._budget.new_request()
+
+            async def ask() -> None:
+                if await self._may_go_on():
+                    await self.submit_text(goal, title, allowed=True)
+
+            await self.cancel_current(reason="superseded_by_new_input")
+            self._asking = asyncio.create_task(ask())  # the answer comes over the connection that waits for this method
+            return False
         if not await self.ensure_connected():
             await self._emit(
                 "error",
@@ -527,7 +568,7 @@ class RealtimeSessionBridge:
         await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)
         self._active_turn_opened_task = True
-        await self._open_task(goal)
+        await self._open_task(title or goal)
         await self._set_label("Working", "Action")
 
         frame = self._get_latest_frame()
@@ -594,13 +635,13 @@ class RealtimeSessionBridge:
             if item is None:
                 await self._on_turn_finished()
                 continue
-            if self._turn_cancelled:
+            if self._turn_cancelled or self._turn_refused:
                 continue
             raw_line = item.strip().strip("`")
             if not raw_line or raw_line.lower() in ("plaintext", "text", "bash"):
                 continue
             parsed = parse_action_line(raw_line)
-            if parsed is None:
+            if parsed is None or names_control(parsed):  # it is told of no controls
                 continue
             self._turn_any_cmd = True
             verb = parsed.verb.lower()
@@ -615,7 +656,10 @@ class RealtimeSessionBridge:
 
             frame = self._get_latest_frame()
             mapped_cmd = _convert_norm1000_cmd_to_session_space(parsed, frame, self._get_coord_space())
-            await self._execute_action(mapped_cmd, frame)
+            turn = self._turn_t0
+            done = await self._execute_action(mapped_cmd, frame)
+            if done.error in REFUSALS and turn == self._turn_t0:
+                self._turn_refused = done.error
 
     async def _on_turn_finished(self) -> None:
         if self._turn_cancelled:
@@ -631,6 +675,13 @@ class RealtimeSessionBridge:
                 await self._set_label("Listening", None)
                 return
 
+            if not await self._may_go_on():
+                if self._active_turn_opened_task:
+                    self._active_turn_opened_task = False
+                    await self._close_task("error", "daily_limit")
+                await self._set_label("Listening", None)
+                return
+
             # Closed-loop GUI continuation: pull fresh post-action confirmation screenshot & request next step!
             await self._set_label("Working", "Planning")
             cur_seq = (self._get_latest_frame().seq + 1) if self._get_latest_frame() else self._step_count
@@ -638,9 +689,10 @@ class RealtimeSessionBridge:
             next_frame = fresh or self._get_latest_frame()
             if self._turn_cancelled:
                 return
+            refused = self._turn_refused
             self._reset_turn_state(reset_steps=False)
             await self._set_label("Working", "Action")
-            cont_prompt = (
+            cont_prompt = f"[NOT carried out: {refused}]" if refused else (
                 f"[Step {self._step_count} executed. Inspect the updated screen above: "
                 'emit the next required action line(s), or `done "completed"` if the goal is achieved.]'
             )
@@ -753,6 +805,7 @@ class RealtimeSessionBridge:
             if etype == "input_audio_buffer.speech_started":
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
+                self._heard_at = time.monotonic()
                 await self._emit("live.activity", who="user", active=True)
                 await self._set_label("Listening", None)
                 await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
@@ -770,6 +823,10 @@ class RealtimeSessionBridge:
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
+                response = ev.get("response") or {}
+                spending.count(self._get_cfg(), response.get("usage"))
+                if response.get("status") != "cancelled":  # that is the answer the user has just interrupted
+                    self._heard_at = -math.inf
                 self._enqueue_turn_complete()
             elif etype == "error":
                 err_obj = ev.get("error") or {}
@@ -815,10 +872,12 @@ class RealtimeSessionBridge:
             if sc.get("interrupted") is True:
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
+                self._heard_at = time.monotonic()
                 continue
 
             in_tr = sc.get("inputTranscription")
             if isinstance(in_tr, dict) and in_tr.get("text"):
+                self._heard_at = time.monotonic()
                 piece = str(in_tr["text"])
                 self._gemini_transcript_buf += piece
                 clean_tr = self._gemini_transcript_buf.strip()
@@ -837,6 +896,7 @@ class RealtimeSessionBridge:
                         self._enqueue_text_delta(part["text"])
 
             if sc.get("turnComplete") is True:
+                self._heard_at = -math.inf
                 if self._gemini_transcript_buf.strip():
                     tr_done = self._gemini_transcript_buf.strip()
                     self._gemini_transcript_buf = ""

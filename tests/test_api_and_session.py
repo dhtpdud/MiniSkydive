@@ -570,6 +570,31 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
             assert asr.calls == 1
 
 
+def test_what_protects_the_user_is_set_and_reported(tmp_path):
+    from skydive_agent.config import load_config
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    rt = SkyDiveRuntime(cfg, llm=StubLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="protects"))
+    with TestClient(create_app(runtime=rt)) as client:
+        def send(**body):
+            shown = client.post("/v1/config", json=body).json()
+            return [shown[k] for k in ("read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")]
+
+        assert send() == [True, True, True, 5.0]
+        assert send(read_controls=False, hide_secrets=False, confirm_actions=False, daily_limit_usd=10) == [False, False, False, 10.0]
+        # What is not the right kind leaves it as it was: 0 would mean no limit at all
+        assert send(hide_secrets="yes", confirm_actions=1, **{"daily_limit_usd": -1}) == [False, False, False, 10.0]
+        for bad in ("7", True, None, 1e12):
+            assert send(daily_limit_usd=bad)[3] == 10.0
+        assert send(hide_secrets=True, daily_limit_usd=0) == [False, True, False, 0.0]
+        assert (rt.cfg.agent.hide_secrets, rt.cfg.agent.daily_limit_usd) == (True, 0.0)
+
+    file = tmp_path / "config.toml"
+    for written, limit in (("inf", 0), ("-1", 0), ("7", 7)):
+        file.write_text(f"[agent]\ndaily_limit_usd = {written}\n", encoding="utf-8")
+        assert load_config(file).agent.daily_limit_usd == limit  # JSON has no `inf`
+
+
 def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(tmp_path):
     class ThinkingLLM(StubLLM):
         async def stream_fast_action(self, messages):

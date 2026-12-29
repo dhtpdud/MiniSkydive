@@ -238,6 +238,11 @@ class AgentConfig:
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     show_thoughts: bool = False  # Ask for what the model is thinking; a client that shows it turns this on
+    # Windows only
+    read_controls: bool = True  # Tell the model the names of the buttons and fields, so that it can press them by name
+    hide_secrets: bool = True  # Paint over passwords and card numbers in screenshots
+    confirm_actions: bool = True  # Ask the user before sending, paying or deleting
+    daily_limit_usd: float = 5.0  # Ask before the AI costs more than this on one day. 0 = no limit
     post_action_settle_ms: int = 250  # On Windows a click waits at most this long: less once its result is on screen
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
@@ -374,6 +379,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("SKYDIVE_DS_ASR_API_KEY")
     ):
         cfg.asr.api_key_value = v
+    if not 0 < cfg.agent.daily_limit_usd < 1e9:  # `inf` in the file means no limit too, but JSON cannot say it
+        cfg.agent.daily_limit_usd = 0.0
     if cfg.asr.language == "system":
         cfg.asr.language = system_speech_language()
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):

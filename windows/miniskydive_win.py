@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import ctypes
+import functools
 import io
 import json
 import math
@@ -57,7 +58,7 @@ if __package__:
     from .echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
-    from .ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
+    from .ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
     from .ui_theme import is_rich_tk
 else:
     _WIN_DIR = str(Path(__file__).resolve().parent)
@@ -68,10 +69,13 @@ else:
     from echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
-    from ui_i18n import STRINGS, agent_window_texts, resolve_language, tr
+    from ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
     from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
+# Sent to the brain only once chosen here, so that `config.toml` holds until then, and read back
+_BRAIN_KEEPS = ("route_min_actions", "route_max_mb", "history_days",
+                "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
@@ -437,6 +441,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.route_min_actions = saved_init.get("route_min_actions", 3)
         self.route_max_mb = saved_init.get("route_max_mb", 10)
         self.history_days = saved_init.get("history_days", 0)
+        for key in ("read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd"):
+            setattr(self, key, saved_init.get(key, getattr(self, key)))
         self.echo_outputs = str(saved_init.get("echo_outputs", DEFAULT_OUTPUT))  # comma-separated ids
         self.tasks_history: list[dict[str, Any]] = []
         self._reply_expiry: float = 0.0
@@ -1461,6 +1467,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         # For when an agent needs the AI's own screen, which the brain then opens by itself
         cfg_payload["agent_window"] = agent_window_texts(saved.get("ui_language"))
+        cfg_payload["limit_texts"] = limit_texts(saved.get("ui_language"))
         if saved.get("profiles"):
             modes = saved.get("modes") or first_modes(saved, resolve_language(saved.get("ui_language", "auto")))
             cfg_payload.update(brain_modes({**saved, "modes": modes}))
@@ -1471,7 +1478,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         if "keep_requests" in saved:
             cfg_payload["keep_requests"] = bool(saved["keep_requests"])
-        cfg_payload.update({key: saved[key] for key in ("route_min_actions", "route_max_mb", "history_days") if key in saved})
+        cfg_payload.update({key: saved[key] for key in _BRAIN_KEEPS if key in saved})
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
@@ -1526,8 +1533,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
         if isinstance(cfg.get("keep_requests"), bool):
             self.keep_requests_enabled = cfg["keep_requests"]
-        for key in ("route_min_actions", "route_max_mb", "history_days"):
-            if isinstance(cfg.get(key), int):
+        for key in _BRAIN_KEEPS:
+            if isinstance(cfg.get(key), (int, float)):
                 setattr(self, key, cfg[key])
         voice = cfg.get("voice")
         if isinstance(voice, dict):
@@ -1568,11 +1575,12 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         "ts": 0.0,
                         "data": {
                             "client": "MiniSkydive-Windows/0.1",
+                            "pid": os.getpid(),  # so that the AI is kept out of this app's own windows
                             "mode": "drive",
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold", "rhythm", *(["app_control"] if self._rich_ui else [])],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "key_hold", "rhythm", *(["app_control", "confirm"] if self._rich_ui else [])],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -1604,12 +1612,14 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         prev_gray: np.ndarray | None = None
                         prev_bounds = None
                         last_emit = 0.0
+                        hidden = None  # whether secrets were hidden in the last picture
                         while not self.stop_flag.is_set():
                             # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
                             # so manual text tasks have an initial screen reference, then suspend passive capture
                             # until Live is resumed (on-demand `media.frame.request` remains active!), or until the
-                            # floating bar is moved to another monitor.
-                            if not self.live_on and frames.latest is not None and frames.latest.bounds in (None, self._bar_monitor()):
+                            # floating bar is moved to another monitor or the user wants secrets hidden from now on.
+                            if (not self.live_on and frames.latest is not None and frames.latest.bounds in (None, self._bar_monitor())
+                                    and hidden in (None, getattr(self, "hide_secrets", True))):
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -1620,14 +1630,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         pass
                                 continue
                             await asyncio.sleep(0.24)
+                            shot = functools.partial(
+                                capture_windows_screen,
+                                max_edge=self.max_edge,
+                                jpeg_quality=self.jpeg_quality,
+                                seq=0,  # Assigned by the publisher if the frame is sent.
+                                bounds=self._bar_monitor(),
+                            )
                             try:
-                                frame = await asyncio.to_thread(
-                                    capture_windows_screen,
-                                    max_edge=self.max_edge,
-                                    jpeg_quality=self.jpeg_quality,
-                                    seq=0,  # Assigned by the publisher if the frame is sent.
-                                    bounds=self._bar_monitor(),
-                                )
+                                frame = await asyncio.to_thread(shot, hide_secrets=False)
                             except Exception:
                                 continue
                             with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
@@ -1640,7 +1651,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 ratio = _compute_masked_screen_diff(prev_gray, gray)
                                 if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
                                     continue
-                            prev_gray, prev_bounds = gray, frame.bounds
+                            latest, hide = frames.latest, getattr(self, "hide_secrets", True)
+                            if hide:  # Only now: other programs have to be asked where secrets are
+                                try:
+                                    frame = await asyncio.to_thread(shot, hide_secrets=True)
+                                except Exception:
+                                    continue
+                                if frames.latest is not latest:  # The brain has got a newer one meanwhile
+                                    continue
+                            prev_gray, prev_bounds, hidden = gray, frame.bounds, hide
                             last_emit = now
                             await frames.publish(
                                 frame, "media.frame.meta", display=1, width=frame.width,
@@ -1829,6 +1848,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":
                                 self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
+                            elif etype == "confirm.request":
+                                self.ui_queue.put(("ui_callback", lambda d=d: self._ask_question(d)))
+                            elif etype == "confirm.closed":
+                                self.ui_queue.put(("ui_callback", lambda ident=d.get("confirm_id"): self._close_question(ident)))
                             elif etype == "app.command":
                                 def reply(result: dict[str, Any], request_id: Any = d.get("request_id")) -> None:
                                     self._post_net("json", {"type": "app.result", "data": {**result, "request_id": request_id}})
@@ -1847,24 +1870,32 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 err_msg = str(d.get("message") or "").strip()
                                 if d.get("code") == "task_manager":
                                     err_msg = tr(resolve_language(self.ui_language_pref), "msg_request_not_done")
+                                elif d.get("code") == "schedule_undone":
+                                    err_msg = tr(resolve_language(self.ui_language_pref), "msg_schedule_undone", what=d.get("what", ""))
                                 if err_msg:
-                                    self.ui_queue.put(("say", err_msg[:180]))
+                                    whole = d.get("code") == "schedule_undone"  # nothing else names these runs any more
+                                    self.ui_queue.put(("say", err_msg if whole else err_msg[:180]))
                             elif etype == "media.frame.request":
-                                req_id = d.get("request_id", "")
-                                try:
-                                    fresh = await asyncio.to_thread(
-                                        capture_windows_screen,
-                                        max_edge=self.max_edge,
-                                        jpeg_quality=self.jpeg_quality,
-                                        seq=0,
-                                        bounds=self._bar_monitor(),
-                                    )
-                                    await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
-                                except Exception:
-                                    await ws.send(json.dumps({
-                                        "type": "media.frame.result",
-                                        "data": {"request_id": req_id, "ok": False},
-                                    }))
+                                async def send_fresh(req_id: str = d.get("request_id", "")) -> None:
+                                    try:
+                                        fresh = await asyncio.to_thread(
+                                            capture_windows_screen,
+                                            max_edge=self.max_edge,
+                                            jpeg_quality=self.jpeg_quality,
+                                            seq=0,
+                                            bounds=self._bar_monitor(),
+                                            hide_secrets=getattr(self, "hide_secrets", True),
+                                        )
+                                        await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
+                                    except Exception:
+                                        await ws.send(json.dumps({
+                                            "type": "media.frame.result",
+                                            "data": {"request_id": req_id, "ok": False},
+                                        }))
+
+                                # Hiding secrets can take most of a second, and a "stop" must not wait for that
+                                tasks.append(asyncio.create_task(send_fresh()))
+                                tasks[-1].add_done_callback(tasks.remove)
                             elif etype == "computer.commands":
                                 commands.put_nowait(d.get("cmds") or [])
                             elif etype == "computer.commands.cancel":
@@ -1879,6 +1910,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 pass
             finally:
                 self.out_queue = None
+                if getattr(self, "_rich_ui", False):
+                    self.ui_queue.put(("ui_callback", self._close_question))
             if not self.stop_flag.is_set():
                 self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)

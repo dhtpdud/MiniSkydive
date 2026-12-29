@@ -84,6 +84,15 @@ def test_helpers_use_pages_side_by_side(site, tmp_path):
         with pytest.raises(BrowserError):
             await do("b", "press ctrl+l")
 
+        async def pressed(line):
+            return await web.pressed("a", parse_action_line(line), (await web.look("a", 1280, 60))[0], "pixel")
+
+        assert await pressed("click 50 230") == ["ask", "button", False] and await pressed("click 50 130") == ["new", "link", False]
+        assert await pressed("click 50 700") is await pressed("click 50 30") is None  # nothing, and a text field
+        await web._value(list(web._spaces["a"].tabs)[-1], """document.body.innerHTML =
+            '<form><input id=i><textarea>words</textarea><button>Send</button></form>'; document.getElementById('i').focus()""")
+        assert await pressed("press enter") == await pressed('type "x\\n"') == ["Send", "button", True] and await pressed("press space") is None
+
         await web.leave("a")
         assert web.running
         await web.leave("b")

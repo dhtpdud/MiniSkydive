@@ -19,6 +19,7 @@ from ..config import ModeProfile
 from ..context import saved_notes
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import user_instructions
+from ..llm.spending import LimitReached, without_asking
 from ..types import ScreenFrame, format_ts
 from .prompts import agents_list
 from .reflector import _extract_json_dict
@@ -55,6 +56,7 @@ How to decide:
 - The window need not show the right page yet: open the nearest address you are sure of (a web search is fine) and let the lead find the rest.
 - A lead knows nothing but its `job`, neither this conversation nor the other tasks. Write it complete but short, for the user is waiting for your answer: two or three sentences in their language and close to their words, with what to do, under which conditions, when it is done, and what to report. What the user said is added to it by itself.
 - A game is played by its lead, every move of it and against the computer, unless the user says that they want to play it themself. No lead waits for what the user says next: that comes to you.
+- What is to be done at a later time or again and again ("tomorrow at 9", "매일 아침"), or a change to such a scheduled run, is only saved by a lead, and begins by itself then: `start` a task without a window, with the user's words and the time in its `job`, to schedule it. Never begin with the thing itself.
 - When a result is to go into an app (\"write it in Word when the research is done\"): `open` and `place` the app, then `tell` the task whose result it is, with `window` and `later`.
 - When the user takes something back, `stop` that task and `close` its window if it had been opened for it. If its actions have not been carried out yet, just leave them out. All other tasks and windows stay as they are.
 - `close` only what the user wants gone or what you have opened and nobody needs any more. Compare title, app, place, the pages opened in it and the screenshot: of two windows that look alike, the one that holds work is never the one to close. If a window stays open because it asks something ("leave this page?"), the user has clearly asked for it to be closed and no work is lost, `start` a short task with that window: answer the question so that it closes. Otherwise `say` what it asks.
@@ -85,7 +87,7 @@ class Crew(Protocol):
     async def open_window(self, what: str) -> str: ...
     async def manager_says(self, text: str) -> None: ...
     def heard(self, text: str) -> None: ...
-    async def manager_failed(self) -> None: ...
+    async def manager_failed(self, why: str = "") -> None: ...
     async def manager_rests(self) -> None: ...
     async def picture(self) -> ScreenFrame | None: ...
     def user_is_speaking(self) -> bool: ...
@@ -102,8 +104,9 @@ async def choose_manager(owner: SkyDiveRuntime) -> ModeProfile | None:
         return None
     llm = owner.llm.for_session("choice-" + uuid.uuid4().hex[:12]) if hasattr(owner.llm, "for_session") else owner.llm
     try:
-        async with asyncio.timeout(_CHOICE_S):
-            reply = await llm.reflect_low_thinking([{"role": "user", "content": _CHOOSE.format(agents=agents_list(agent)[0])}])
+        with without_asking():  # about today's limit: there is no time for that here, and the manager's own first request does it
+            async with asyncio.timeout(_CHOICE_S):
+                reply = await llm.reflect_low_thinking([{"role": "user", "content": _CHOOSE.format(agents=agents_list(agent)[0])}])
         return others.get(str(_extract_json_dict(reply.content).get("agent") or "").strip(" `"))
     except Exception as exc:  # any agent can do it, so this must not stop the request
         print(f"[MANAGER] No choice made: {type(exc).__name__}", flush=True)
@@ -158,6 +161,8 @@ class TaskManager:
 
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         """A request of the user. `sure`: it is meant for MiniSkydive. `whole`: they went on speaking, and this is all of it."""
+        if sure:
+            self._owner.budget.new_request()
         self._inbox.append(_Said(text, sure, whole, sure or whole))
         self._more.set()
         if not self.busy:
@@ -231,6 +236,10 @@ class TaskManager:
                     warned, report = True, self._log(f"{json.dumps(actions, ensure_ascii=False)} -> {_NO_LEAD.format(names=names)}")
                     continue
                 report = await self._carry_out(actions, patient_until=since + _PATIENCE_S)
+            self._crew.session.undo.decided()
+        except LimitReached as exc:
+            if exc.asked or any(new.sure for new in said):  # else it was only overheard
+                await self._crew.manager_failed(str(exc))
         except Exception as exc:  # the tasks go on without it
             print(f"[MANAGER] {type(exc).__name__}: {exc}", flush=True)
             await self._gives_up(said, report)
@@ -336,6 +345,8 @@ class TaskManager:
                 try:
                     done = await self._do(action, self._named)
                     moved = moved or op not in ("say", "wait")
+                    if op in ("open", "place", "close"):
+                        self._crew.session.undo.also(f"{json.dumps(action, ensure_ascii=False)} -> {done}", manager=self._request)
                     silent = done == _SILENT
                     if op == "open":
                         opened.add(action.get("as"))

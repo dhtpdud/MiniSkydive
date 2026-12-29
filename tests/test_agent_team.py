@@ -16,6 +16,7 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 from skydive_agent.actions.parser import LineActionParser, parse_agents_directive
+from skydive_agent.agent import team
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import _DEEP_OUTPUT, SkyDiveRuntime
 from skydive_agent.agent.team import AgentTeam, _Helper
@@ -60,6 +61,9 @@ class _Desk:
     def windows(self):
         return list(self.open)
 
+    def everything(self):
+        return {x.handle for x in self.open}
+
     def foreground(self):
         return self.open[0].handle if self.open else 0
 
@@ -90,7 +94,8 @@ class _Desk:
     def bounds(self):
         return FULL
 
-    def picture(self, *, max_edge, jpeg_quality, edit):
+    def picture(self, *, max_edge, jpeg_quality, edit, hide_secrets):
+        self.log.append(f"secrets {'hidden' if hide_secrets else 'shown'}")
         out = io.BytesIO()
         edit(Image.new("RGB", SIZE, "white")).save(out, "JPEG")
         return ScreenFrame(out.getvalue(), *SIZE)
@@ -190,6 +195,19 @@ def test_an_agent_pastes_only_what_it_copied_itself():
         await room.act("b", _cmd("hotkey", keys=["ctrl", "c"]), FRAME)
         await room.act("a", _cmd("hotkey", keys=["ctrl", "v"]), FRAME)
         assert hands.done[-1][2] == mine != None  # noqa: E711
+
+    asyncio.run(run())
+
+
+def test_the_setting_for_secrets_reaches_the_other_screen():
+    async def run():
+        screen = _Screen()
+        for hide in (True, False):
+            owner = SimpleNamespace(cfg=SimpleNamespace(agent=SimpleNamespace(hide_secrets=hide)))
+            hands = team._Hands(team.AgentTeam(screen, None, owner, None), "a", "pixel", None)
+            hands._place = "screen"
+            await hands.look(400, 60)
+        assert [line for line in screen.desk.log if "secrets" in line] == ["secrets hidden", "secrets shown"]
 
     asyncio.run(run())
 
@@ -385,6 +403,22 @@ def test_the_planner_hands_out_jobs_and_gets_the_reports(tmp_path, monkeypatch, 
         assert not rt.history.history_path.parent.joinpath("agents").exists()
         assert len(list((tmp_path / "runs" / "agents").iterdir())) == 2
         await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_only_work_that_was_handed_out_is_told_of(tmp_path, monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
+
+    async def run():
+        for plan, jobs in (("run_agents\n- 첫째 일", [["첫째 일"]]), ("stop_agents", [])):
+            rt, ordered = _owner(tmp_path / plan[:4], plan), []
+            rt.agents = AgentTeam(_Screen(), _NoWeb(), rt, lambda *_: asyncio.sleep(0))
+            rt.on_event(lambda ev, ordered=ordered: ordered.append(ev.data["jobs"]) if ev.type == "agents.ordered" else None)
+            await rt.submit_text("비교해줘")
+            assert ordered == jobs
+            await rt.agents.stop()
+            await rt.aclose()
 
     asyncio.run(run())
 

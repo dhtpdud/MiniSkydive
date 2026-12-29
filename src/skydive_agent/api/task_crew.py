@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..actions import uia
 from ..actions.executor import make_platform_executor
 from ..agent.manager import TaskManager, choose_manager
 from ..agent.prompts import LEAD_PROMPT, TASKS_PROMPT
@@ -22,13 +23,14 @@ from ..agent.team import AgentTeam, config_of
 from ..agent_screen.shared import UsersDesk, UsersRoom, open_page
 from ..config import ModeProfile
 from ..context.history_store import HistoryStore
-from ..types import ActionCommand, EngineEvent, ScreenFrame
+from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
 if TYPE_CHECKING:
     from .skydive_session import SkydiveAppSession
 
 _KEPT_LEADS = 5  # that are done, in case the user comes back to their task
-_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality")
+_LIVE_SETTINGS = ("virtual_cursor", "show_thoughts", "max_agents", "own_screen", "watch_max_edge", "jpeg_quality",
+                  "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _ADDED = "\nThe user has added this since:\n"
 _MEANWHILE = (
     "The user has added something to your task while your helpers are still at work on it. They go on, and you will be called "
@@ -154,6 +156,16 @@ class TaskCrew:
         """The monitor with the window that this lead works in."""
         return windows_front_bounds() if lead is self.default and not self.shares() else self.room.front(lead.name)
 
+    def window_of(self, lead: Lead) -> int | None:
+        """The window that this lead works in."""
+        if lead is self.default and not self.shares():
+            return uia.front_window()
+        return (mine := self.room.window(lead.name)) and mine.handle
+
+    def owns(self, lead: Lead, window: int) -> bool:
+        """Whether this lead may press what is in it."""
+        return lead is self.default and not self.shares() or not self.room._foreign(lead.name, window)
+
     def view_of(self, lead: Lead) -> tuple[int, int, int, int] | None:
         """The monitor that this lead sees: the one with its own window, wherever that is moved, unless it asked for another."""
         rt = lead.runtime
@@ -170,6 +182,7 @@ class TaskCrew:
             return
         if self.room is None:
             self.room = UsersRoom(UsersDesk(), self.session.runtime.cfg.agent.coord_space)
+            self.room.came = self.session.undo.came
         task = next((t for t in self._tasks if t.id == task_id), None)
         if task is None:
             for old in self._tasks:
@@ -245,10 +258,13 @@ class TaskCrew:
             frame_provider=lambda seq: self.see(lead, s._provide_latest_frame(seq, self.view_of(lead))),  # type: ignore[arg-type,return-value]
             fresh_frame_provider=look,
         )
+        rt.share_budget(owner.budget)
         rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
+        rt.own_window, rt.is_own = functools.partial(self.window_of, lead), functools.partial(self.owns, lead)
         rt.app_control = owner.app_control
+        rt.ask_user = owner.ask_user and functools.partial(s.ask_user, lead)
         rt.sync_target_prompt()
         rt.on_event(functools.partial(self._on_event, lead))
         return lead
@@ -260,7 +276,7 @@ class TaskCrew:
             while not lead.runtime.is_idle:  # it has just ended its last run
                 await asyncio.sleep(0.02)
             task.outcome, lead.working = "", True  # from here on it can be stopped like any other
-            await s.open_card(task.id, task.title)
+            await s.open_card(task.id, task.title, source)
             self.room.join(lead.name)
         try:
             if self.shares():  # or its first click goes to where its window was in an older screenshot
@@ -279,6 +295,7 @@ class TaskCrew:
     async def _on_event(self, lead: Lead, ev: EngineEvent) -> None:
         s, task = self.session, self.task_of(lead)
         try:
+            s.undo.heard(ev, lead)
             if ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.notes_changed()
             elif ev.type == "mode.made":
@@ -325,11 +342,14 @@ class TaskCrew:
             rt.sync_target_prompt()
 
     def settings_changed(self) -> None:
-        """The leads end their tasks with the models they began with. The other settings are for them as well."""
-        cfg = self.session.runtime.cfg
-        for lead in self._leads:
+        """The leads and helpers end their tasks with the models they began with. The other settings are for them as well."""
+        cfg, team = self.session.runtime.cfg, self.session.runtime.agents
+        helpers = team.helpers if team is not None else ()
+        for rt in (*(lead.runtime for lead in self._leads), *helpers):
             for key in _LIVE_SETTINGS:
-                setattr(lead.runtime.cfg.agent, key, getattr(cfg.agent, key))
+                if key != "read_controls" or rt not in helpers:  # those of the user's screen are not for a helper
+                    setattr(rt.cfg.agent, key, getattr(cfg.agent, key))
+        for lead in self._leads:
             lead.runtime.cfg.voice = cfg.voice
             lead.runtime.sync_target_prompt()
         self._outdated = True
@@ -415,6 +435,21 @@ class TaskCrew:
         """This was said to MiniSkydive."""
         self.session.runtime.history.log_user_input(text, source="task manager")
         self._news.append(f'- The user said: "{text}"')
+
+    def works_in(self, window: int) -> bool:
+        """Whether one of the tasks is at work in this window of the screen."""
+        return self.room.owner(window) in {lead.name for lead in (self.default, *self._leads) if self._works(lead)}
+
+    def did(self, text: str, done: ActionResult) -> None:
+        """The user has said this, and it was done at once, beside the tasks. Whoever hears their next request has to know."""
+        history = self.session.runtime.history
+        history.log_user_input(text, source="quick action")
+        history.log_actions(1, done.command.raw, [done])
+        news = f'The user said: "{text}". That was done at once, with `{done.command.raw}`'
+        self._news.append(f"- {news}")
+        if self.manager is not None:
+            self.manager.memory.append_user(f"{news}, and nothing is left to do.", tag="quick_action")
+            self.manager.memory.append_assistant('{"do": []}', tag="quick_action_reply")
 
     async def _appoint(self) -> None:
         owner = self.session.runtime
@@ -519,8 +554,12 @@ class TaskCrew:
         if text:
             await self.session.emit("say", text=text)
 
-    async def manager_failed(self) -> None:
+    async def manager_failed(self, why: str = "") -> None:
+        if why:
+            return await self.session.emit("error", code="runtime", message=why)
         await self.session.emit("error", code="task_manager", message="Your last request was not carried out. Please say it again.")
 
     async def manager_rests(self) -> None:
+        if self.manager is None or not self.manager.busy:
+            self.session.undo.given_up()
         await self.session._settle_label()

@@ -14,9 +14,11 @@ import asyncio
 import base64
 import copy
 import json
+import math
 import os
 import re
 import signal
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import fields, replace
 from typing import Any
@@ -30,11 +32,14 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
+from ..actions.windows_executor import seconds_since_input, windows_locked
 from ..agent.runtime import SkyDiveRuntime
 from ..agent_screen import AgentScreen
 from ..agent_screen.browser import HiddenBrowser
 from ..config import AIProfile, AppConfig, LLMConfig, ModeProfile, sanitize_ascii_field
+from ..context import schedules
 from ..context.history_store import HistoryStore
+from ..llm import spending
 from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
@@ -66,6 +71,9 @@ class SessionManager:
         self.base = base_runtime
         self._sessions: dict[str, SkyDiveRuntime] = {}
         self._app_sessions: dict[str, SkydiveAppSession] = {}
+        self._waited: dict[str, float] = {}  # until when a scheduled run had to wait for something else
+        self._quiet_since = math.inf
+        self._undone: list[str] = []  # of sessions that have ended before the user was told
 
     def get(self, session_id: str | None) -> SkyDiveRuntime:
         sid = _sanitize_session_id(session_id)
@@ -94,7 +102,59 @@ class SessionManager:
         self._app_sessions[session.session_id] = session
 
     def unregister_app_session(self, session_id: str) -> None:
-        self._app_sessions.pop(session_id, None)
+        if (session := self._app_sessions.pop(session_id, None)) is not None:
+            self._undone += session.undone
+
+    def apps(self) -> list[SkydiveAppSession]:
+        """The newest first; the console page is a client as well, but not the app."""
+        return sorted(reversed(self._app_sessions.values()), key=lambda s: "app_control" not in s.client_capabilities)
+
+    async def run_due(self) -> None:
+        """Start the next scheduled run as soon as that interrupts nothing, or tell the user which could not be done. Called every second."""
+        runs, app = schedules.due(), next(iter(self.apps()), None)
+        if app is None or app.mode == "dry-run" or not (runs or self._undone or app.undone) or windows_locked():
+            self._quiet_since = math.inf
+            return
+        now, ready, missed = schedules.clock(), [], []
+        for run in runs:
+            late = now - max(run.due, self._waited.get(run.key, 0.0)) > schedules.LATE_S
+            (missed if late else ready).append(run)
+        if not (all(s.at_rest for s in self._app_sessions.values()) and all(rt.is_idle for rt in (self.base, *self._sessions.values()))):
+            self._quiet_since = math.inf
+            self._waited |= dict.fromkeys((run.key for run in ready), now)  # however long that takes, but not through a sleep of the PC
+            return
+        for run in missed:
+            if not run.once:
+                schedules.take(run)  # goes on with the next time
+        if ready:
+            if schedules.take(ready[0]):  # written down first: a crash must not make it run twice
+                self._notes_changed()
+                try:
+                    await app.run_scheduled(ready[0].what)
+                except Exception:  # the app has just left
+                    self._undone.append(schedules.missed(ready[0]))
+                    raise
+            return
+        # Not while nobody is there to read it: the user has moved the mouse since all was quiet
+        self._quiet_since = min(self._quiet_since, time.monotonic())
+        if time.monotonic() - self._quiet_since > seconds_since_input():
+            self._undone += app.undone
+            app.undone = []
+            for run in missed:
+                if run.once and schedules.take(run):
+                    self._undone.append(schedules.missed(run))
+            if undone := self._undone:
+                self._undone = []
+                self._notes_changed()
+                try:
+                    await app.tell_undone(undone)
+                except Exception:
+                    self._undone += undone
+                    raise
+
+    def _notes_changed(self) -> None:
+        for session in self._app_sessions.values():
+            session.crew.notes_changed()
 
     async def delete(self, session_id: str) -> bool:
         sid = _sanitize_session_id(session_id)
@@ -181,6 +241,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     hidden_browser = HiddenBrowser()
     history_days_sent = asyncio.Event()
 
+    async def _run_schedules() -> None:
+        said = ""
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                await sessions.run_due()
+                said = ""
+            except Exception as exc:  # an unreadable file, or a full disk: say it once, and go on looking
+                if said != (said := f"[SCHEDULE] {type(exc).__name__}: {exc}"):
+                    print(said, flush=True)
+
     async def _delete_old_history() -> None:
         wait = _SETTLE_S
         while True:
@@ -198,12 +269,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         cleaner = asyncio.create_task(_delete_old_history())
+        scheduler = asyncio.create_task(_run_schedules())
         if hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         try:
             yield
         finally:
             cleaner.cancel()
+            scheduler.cancel()
             agent_screen.stop()
             await sessions.aclose_all()
             await hidden_browser.aclose()
@@ -238,6 +311,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "route_min_actions": rt.cfg.context.route_min_actions,
                 "route_max_mb": rt.cfg.context.route_max_mb,
                 "history_days": rt.cfg.context.history_days,
+                "read_controls": rt.cfg.agent.read_controls,
+                "hide_secrets": rt.cfg.agent.hide_secrets,
+                "confirm_actions": rt.cfg.agent.confirm_actions,
+                "daily_limit_usd": rt.cfg.agent.daily_limit_usd,
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -339,6 +416,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         if isinstance(body.get("agent_window"), dict):
             agent_screen.texts = {str(k): str(v) for k, v in body["agent_window"].items()}
+        if isinstance(body.get("limit_texts"), dict):
+            spending.texts.update({k: v for k, v in body["limit_texts"].items() if k in spending.texts and isinstance(v, str)})
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
             if isinstance(vcur_in, bool):
@@ -365,6 +444,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                         pass
             if type(body.get("history_days")) is int:
                 r.cfg.context.history_days = max(0, min(3650, body["history_days"]))
+            for key in ("read_controls", "hide_secrets", "confirm_actions"):
+                if isinstance(body.get(key), bool):
+                    setattr(r.cfg.agent, key, body[key])
+            limit = body.get("daily_limit_usd")
+            if type(limit) in (int, float) and 0 <= limit < 1e9:  # nothing else, as 0 would mean no limit
+                r.cfg.agent.daily_limit_usd = float(limit)
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
@@ -589,8 +674,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
         body = await req.json()
         args = body.get("args")
-        # The newest first; the console page is a client as well, but not the app
-        apps = sorted(reversed(sessions._app_sessions.values()), key=lambda s: "app_control" not in s.client_capabilities)
+        apps = sessions.apps()
         if not apps:
             return JSONResponse({"ok": False, "error": "The MiniSkydive app is not connected."}, status_code=409)
         result = await apps[0].app_command(str(body.get("command")), args if isinstance(args, dict) else {})

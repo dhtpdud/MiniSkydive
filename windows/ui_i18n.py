@@ -11,6 +11,8 @@ SUPPORTED_UI_LANGUAGES = ("auto", "en", "ko", "zh-CN")
 # What screen.ps1 shows, sent to it when the AI's screen is turned on
 AGENT_WINDOW_TEXTS = ("title", "approve", "preparing", "sign_in", "ready", "disconnected", "retry", "confirm_close",
                       "not_approved", "too_many", "failed")
+# What the brain asks and says once the AI has cost as much today as the user allows. It fills in the amounts
+LIMIT_TEXTS = ("question", "detail", "stopped")
 
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -200,6 +202,20 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "If it is the right one, this PC may only remember an older one. Run this once in a terminal, then try again: "
                                  'runas /user:"MicrosoftAccount\\YOUR E-MAIL" winver',
         "agent_window_failed": "The AI's screen could not be turned on.",
+        "sw_read_controls": "Press buttons by their name",
+        "desc_read_controls": "Windows tells the AI the names of the buttons and fields in the window it works in, so it hits the right one more often.\nWhen off, it goes by the picture alone.",
+        "grp_safety": "Safety & cost",
+        "sw_confirm_actions": "Ask before sending, paying or deleting",
+        "desc_confirm_actions": "A question is shown first, which you can also answer by voice.\nWithout an answer within a minute, it is not done.",
+        "sw_hide_secrets": "Hide passwords and card numbers in screenshots",
+        "desc_hide_secrets": "They are painted over before a picture goes to the AI or is saved.\nOnly what is in an input field is hidden. What stands in ordinary text, photos and PDFs, or in apps that do not tell Windows their texts, stays visible.",
+        "lbl_daily_limit_usd": "Daily cost limit",
+        "desc_daily_limit_usd": "What all AIs together may cost in one day on this PC, estimated from their list prices.\nAbove it, MiniSkydive asks before it goes on.\nClaude Code on a plan and AIs that run on this PC count as free.",
+        "opt_no_limit": "None",
+        "warn_price_unknown": "The price of an AI that may be used is not known, so what it costs does not count toward this limit.",
+        "limit_question": "The AI has cost about {spent} today. Allow {limit} more?",
+        "limit_detail": "Your daily limit is {limit}. You can change it in the settings.",
+        "limit_stopped": "I have stopped: the AI has cost about {spent} today, and the daily limit is {limit}. You can change it in the settings.",
         "grp_history": "History",
         "lbl_history_days": "Keep for",
         "opt_forever": "Always",
@@ -220,6 +236,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "chk_export_keys": "Include API keys",
         "desc_export_keys": "The keys are written as plain text. Anyone who has the file can use them.",
         "import_confirm": "Replace the current settings and profiles with the ones in this file?",
+        "import_turns_off": "This protection is turned off as well:\n{what}",
         "import_failed": "This is not a MiniSkydive settings file, or its contents are damaged.",
         "export_failed": "Could not save the file: {e}",
         "perm_mic": "Microphone",
@@ -247,6 +264,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "note_interrupted": "Interrupted: the connection to the brain was lost.",
         "note_handed_over": "The task manager took this over and splits it into several tasks.",
         "card_warning": "Notice",
+        "confirm_send": "Send this?",
+        "confirm_pay": "Pay for this?",
+        "confirm_delete": "Delete this?",
+        "confirm_settings": "Change MiniSkydive's protection settings?",
+        "confirm_by_voice": "You can also just say it.",
+        "btn_yes": "Yes",
+        "btn_no": "No",
         "lbl_ws": "WebSocket URL",
         "lbl_asr_endpoint": "ASR endpoint",
         "lbl_asr_model": "ASR model",
@@ -281,6 +305,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "msg_not_sent": "Request not sent. Try again after reconnecting.",
         "msg_mic_unavailable": "Microphone unavailable — check Windows Privacy → Microphone settings.",
         "msg_request_not_done": "I could not do that last request. Please say it again.",
+        "msg_schedule_undone": "Scheduled, but not done: {what}",
         "msg_uipi_toast": "Target window is elevated (Windows UIPI blocked). Take over manually or click Restart as Admin in Settings.",
         "age_now": "now",
         "age_min": "{n}m",
@@ -472,6 +497,20 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "如果密码正确，可能是这台电脑只记得旧密码。请在终端中运行一次以下命令，然后重试："
                                  'runas /user:"MicrosoftAccount\\您的邮箱" winver',
         "agent_window_failed": "无法开启AI 专用屏幕。",
+        "sw_read_controls": "按名称点击按钮",
+        "desc_read_controls": "从 Windows 读取所操作窗口中按钮和输入框的名称并告诉 AI，点击更准确。\n关闭后只看截图点击。",
+        "grp_safety": "安全与费用",
+        "sw_confirm_actions": "发送、付款或删除前先询问",
+        "desc_confirm_actions": "会先显示问题，也可以用语音回答。\n一分钟内没有回答就不执行。",
+        "sw_hide_secrets": "在截图中遮盖密码和卡号",
+        "desc_hide_secrets": "在截图发送给 AI 或保存之前涂黑。\n只遮盖输入框中的内容。正文、照片、PDF 以及不向 Windows 提供文字的应用中的内容仍会显示。",
+        "lbl_daily_limit_usd": "每日费用上限",
+        "desc_daily_limit_usd": "本机所有 AI 一天的费用合计，按官方标价估算。\n超过上限时，会先询问是否继续。\n订阅的 Claude Code 和在本机运行的 AI 按免费计算。",
+        "opt_no_limit": "不限",
+        "warn_price_unknown": "可能用到的 AI 中有价格未知的，其费用不计入此上限。",
+        "limit_question": "今天的 AI 费用约为 {spent}。允许再用 {limit} 吗？",
+        "limit_detail": "每日费用上限为 {limit}，可在设置中更改。",
+        "limit_stopped": "已停止：今天的 AI 费用约为 {spent}，每日费用上限为 {limit}。可在设置中更改。",
         "grp_history": "历史记录",
         "lbl_history_days": "保留时间",
         "opt_forever": "一直保留",
@@ -492,6 +531,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "chk_export_keys": "包含 API 密钥",
         "desc_export_keys": "密钥会以明文保存。拿到文件的人都能使用。",
         "import_confirm": "要用此文件的内容替换当前设置和所有配置吗？",
+        "import_turns_off": "以下保护也会关闭：\n{what}",
         "import_failed": "这不是 MiniSkydive 设置文件，或内容已损坏。",
         "export_failed": "无法保存文件：{e}",
         "perm_mic": "麦克风",
@@ -519,6 +559,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "note_interrupted": "已中断：与后端的连接断开。",
         "note_handed_over": "已由任务管理智能体接手，并拆分为多个任务。",
         "card_warning": "提示",
+        "confirm_send": "要发送吗？",
+        "confirm_pay": "要付款吗？",
+        "confirm_delete": "要删除吗？",
+        "confirm_settings": "要更改 MiniSkydive 的保护设置吗？",
+        "confirm_by_voice": "也可以直接说出来。",
+        "btn_yes": "是",
+        "btn_no": "否",
         "lbl_ws": "实时接口地址",
         "lbl_asr_endpoint": "语音接口地址",
         "lbl_asr_model": "语音模型",
@@ -553,6 +600,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "msg_not_sent": "连接已断开，指令未发送。请在重连后再试。",
         "msg_mic_unavailable": "麦克风不可用——请检查 Windows 隐私设置中的麦克风权限。",
         "msg_request_not_done": "刚才的请求没有完成，请再说一遍。",
+        "msg_schedule_undone": "定时任务未能执行：{what}",
         "msg_uipi_toast": "目标窗口需要管理员权限。请手动操作，或在设置的权限页选择「以管理员身份重启」。",
         "age_now": "刚刚",
         "age_min": "{n}m",
@@ -745,6 +793,20 @@ STRINGS: dict[str, dict[str, str]] = {
                                  "암호가 맞다면 이 PC가 예전 암호만 기억하는 것일 수 있습니다. 터미널에서 다음을 한 번 실행한 뒤 다시 켜 주세요: "
                                  'runas /user:"MicrosoftAccount\\내 이메일" winver',
         "agent_window_failed": "AI 전용 화면을 켜지 못했습니다.",
+        "sw_read_controls": "버튼을 이름으로 찾아 누르기",
+        "desc_read_controls": "작업하는 창의 버튼과 입력 칸 이름을 Windows에서 읽어 AI에게 알려 줍니다. 더 정확하게 누릅니다.\n끄면 스크린샷만 보고 누릅니다.",
+        "grp_safety": "안전 및 비용",
+        "sw_confirm_actions": "보내기, 결제, 삭제 전에 물어보기",
+        "desc_confirm_actions": "먼저 질문을 띄웁니다. 말로 답해도 됩니다.\n1분 안에 답이 없으면 하지 않습니다.",
+        "sw_hide_secrets": "스크린샷에서 비밀번호와 카드 번호 가리기",
+        "desc_hide_secrets": "AI에게 보내거나 저장하기 전에 까맣게 칠합니다.\n입력란에 있는 내용만 가립니다. 본문, 사진, PDF 속 글자와 Windows에 내용을 알려 주지 않는 앱의 글자는 그대로 보입니다.",
+        "lbl_daily_limit_usd": "하루 비용 한도",
+        "desc_daily_limit_usd": "이 PC에서 모든 AI가 하루에 쓰는 비용의 합계이며, 공식 가격으로 어림합니다.\n한도를 넘으면 계속할지 물어봅니다.\n구독으로 쓰는 Claude Code와 이 PC에서 실행되는 AI는 무료로 계산합니다.",
+        "opt_no_limit": "없음",
+        "warn_price_unknown": "작업에 쓰일 수 있는 AI 중에 가격을 모르는 것이 있어, 그 비용은 한도에 포함되지 않습니다.",
+        "limit_question": "오늘 AI 비용이 약 {spent}입니다. {limit} 더 써도 될까요?",
+        "limit_detail": "하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
+        "limit_stopped": "오늘 AI 비용이 약 {spent}라서 멈췄습니다. 하루 한도는 {limit}입니다. 설정에서 바꿀 수 있습니다.",
         "grp_history": "대화 기록",
         "lbl_history_days": "보관 기간",
         "opt_forever": "계속 보관",
@@ -765,6 +827,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "chk_export_keys": "API 키 포함",
         "desc_export_keys": "키가 암호화되지 않고 그대로 저장됩니다. 파일을 가진 사람은 누구나 쓸 수 있습니다.",
         "import_confirm": "지금 설정과 프로필을 이 파일의 내용으로 바꿀까요?",
+        "import_turns_off": "다음 보호 기능도 꺼집니다:\n{what}",
         "import_failed": "MiniSkydive 설정 파일이 아니거나 내용이 손상되었습니다.",
         "export_failed": "파일을 저장하지 못했습니다: {e}",
         "perm_mic": "마이크",
@@ -792,6 +855,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "note_interrupted": "중단됨: 서버와의 연결이 끊어졌습니다.",
         "note_handed_over": "작업 관리자가 넘겨받아 여러 작업으로 나눕니다.",
         "card_warning": "알림",
+        "confirm_send": "보낼까요?",
+        "confirm_pay": "결제할까요?",
+        "confirm_delete": "삭제할까요?",
+        "confirm_settings": "MiniSkydive의 보호 설정을 바꿀까요?",
+        "confirm_by_voice": "말로 대답해도 됩니다.",
+        "btn_yes": "예",
+        "btn_no": "아니요",
         "lbl_ws": "WebSocket 주소",
         "lbl_asr_endpoint": "음성 인식 주소",
         "lbl_asr_model": "음성 인식 모델",
@@ -826,6 +896,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "msg_not_sent": "명령을 보내지 못했습니다. 다시 연결된 뒤 시도해 주세요.",
         "msg_mic_unavailable": "마이크를 사용할 수 없습니다. Windows 개인 정보 설정에서 마이크 권한을 확인해 주세요.",
         "msg_request_not_done": "방금 하신 요청을 처리하지 못했습니다. 다시 말씀해 주세요.",
+        "msg_schedule_undone": "예약한 일을 하지 못했습니다: {what}",
         "msg_uipi_toast": "대상 창이 관리자 권한으로 실행 중입니다. 직접 조작하거나 설정의 권한 탭에서 ‘관리자 권한으로 다시 시작’을 누르세요.",
         "age_now": "방금",
         "age_min": "{n}분",
@@ -856,6 +927,11 @@ def detect_system_language() -> str:
 def agent_window_texts(lang: str | None) -> dict[str, str]:
     """The words of the window that shows the AI's own screen. The brain opens it, and knows no language."""
     return {key: tr(lang or "auto", "agent_window_" + key) for key in AGENT_WINDOW_TEXTS}
+
+
+def limit_texts(lang: str | None) -> dict[str, str]:
+    """The words about today's limit on the AI's costs, for the brain too."""
+    return {key: tr(lang or "auto", "limit_" + key) for key in LIMIT_TEXTS}
 
 
 def resolve_language(pref: str | None) -> str:

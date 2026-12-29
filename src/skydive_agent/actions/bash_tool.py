@@ -8,10 +8,13 @@ from __future__ import annotations
 import asyncio
 import locale
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import uia
 
 _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\s+-[^\s]*r[^\s]*\s+(?:/\s*$|/\*|\~/?\s*$|~/?\*|\$HOME\b)", re.IGNORECASE), "destructive recursive delete on root/home"),
@@ -203,6 +206,15 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
     return None
 
 
+_unheard: set[asyncio.Task[None]] = set()
+
+
+async def _empty(pipe: asyncio.StreamReader) -> None:
+    """Read what nobody wants to know, or the command would stand still after a few hundred KB of it."""
+    while await pipe.read(65536):
+        pass
+
+
 async def run_safe_bash(
     command: str,
     *,
@@ -226,6 +238,7 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
+    open_before = {window.handle for window in uia.visible_windows(hidden=True)}
     proc = await asyncio.create_subprocess_shell(
         command,
         cwd=str(cwd),
@@ -245,6 +258,20 @@ async def run_safe_bash(
             stderr=err,
             elapsed_ms=elapsed,
         )
+    except asyncio.CancelledError as why:
+        if why.args[:1] == ("superseded_by_new_input",):  # it goes on by itself, as half a `git rebase` or installation is worse
+            # shortcut: no Stop, undo or time limit reaches it any more, until the session keeps a list of such commands
+            for pipe in (proc.stdout, proc.stderr):
+                _unheard.add(reading := asyncio.create_task(_empty(pipe)))
+                reading.add_done_callback(_unheard.discard)
+        elif proc.returncode is None:  # the user has stopped it
+            if _is_windows() and {window.handle for window in uia.visible_windows(hidden=True)} <= open_before:
+                # With the programs it has started. It takes a second, and finds them only while the shell is there
+                subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+            else:  # the user may have written something in a program with a window
+                proc.kill()
+        raise
     except TimeoutError:
         try:
             proc.kill()

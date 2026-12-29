@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, NamedTuple
 
 from PIL import Image
 
-from ..context.saved_notes import quick_open
+from ..context.saved_notes import is_action, quick_open
 from ..types import ActionCommand, ActionResult, ScreenFrame
 from .parser import hold_ms
 
@@ -162,6 +162,9 @@ WINDOWS_VK: dict[str, int] = {
 EXTENDED_VKS = {
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D,
 }
+
+# Volume and media keys, each with the command that says the same to a window (WM_APPCOMMAND)
+SOUND_COMMANDS = {0xAD: 8, 0xAE: 9, 0xAF: 10, 0xB0: 11, 0xB1: 12, 0xB2: 13, 0xB3: 14}
 
 WINDOWS_APP_ALIASES: dict[str, str] = {
     "chrome": "chrome",
@@ -778,6 +781,32 @@ def windows_front_bounds() -> tuple[int, int, int, int] | None:
     return windows_monitor_at((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2).bounds
 
 
+def windows_locked() -> bool:
+    """Whether the lock screen covers the user's desktop. Where that cannot be told, it does not."""
+    if sys.platform != "win32":
+        return False
+    wts = ctypes.WinDLL("wtsapi32")  # type: ignore[attr-defined]
+    ask = wts.WTSQuerySessionInformationW
+    ask.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+    wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+    info, size = ctypes.c_void_p(), wintypes.DWORD()
+    if not ask(None, 0xFFFFFFFF, 25, ctypes.byref(info), ctypes.byref(size)):  # this session, WTSSessionInfoEx
+        return False
+    # WTSINFOEXW: its level, padding, then the id, the state and the flags of the session. 0 = locked, 1 = not, -1 = unknown
+    level, _, _, _, flags = ctypes.cast(info, ctypes.POINTER(ctypes.c_int * 5)).contents
+    wts.WTSFreeMemory(info)
+    return level == 1 and flags == 0
+
+
+def seconds_since_input() -> float:
+    """Since the mouse or a key was last used on this PC, by the user or by an agent."""
+    if sys.platform != "win32":
+        return 0.0
+    last = (wintypes.DWORD * 2)(8, 0)  # LASTINPUTINFO
+    ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last))  # type: ignore[attr-defined]
+    return ((ctypes.windll.kernel32.GetTickCount() - last[1]) % 2**32) / 1000.0  # type: ignore[attr-defined]
+
+
 def check_windows_permissions() -> dict[str, Any]:
     """Report Windows Win32 availability and primary screen dimensions."""
     info: dict[str, Any] = {
@@ -1049,45 +1078,55 @@ def capture_windows_screen(
     seq: int = 0,
     edit: Callable[[Image.Image], Image.Image] | None = None,
     bounds: tuple[int, int, int, int] | None = None,
+    hide_secrets: bool = True,
 ) -> ScreenFrame:
     """Capture one Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`.
 
-    `edit` changes the full-size picture before it is scaled down. `bounds`: of the display, None = the primary one.
+    `edit` changes the scaled picture, once secrets are hidden in it. `bounds`: of the display, None = the primary one.
+    `hide_secrets`: without passwords and card numbers, as every picture for an AI or the disk has to be if the user wants that.
     """
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
-    bounds = _display(bounds)
-    rgb = _grab_without_overlays(bounds)
-    try:
+    display = _display(bounds)
+
+    def take() -> Image.Image:
+        rgb = _grab_without_overlays(display)
+        try:
+            if rgb is None:
+                import mss  # type: ignore[import-not-found]
+
+                with mss.mss() as sct:
+                    raw = sct.grab(dict(zip(("left", "top", "width", "height"), display)))
+                    rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            rgb = None
+
         if rgb is None:
-            import mss  # type: ignore[import-not-found]
+            rgb = _grab_display(display)
+        return rgb
 
-            with mss.mss() as sct:
-                raw = sct.grab(dict(zip(("left", "top", "width", "height"), bounds)))
-                rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except Exception:
-        rgb = None
+    def shrink(rgb: Image.Image) -> Image.Image:
+        pw, ph = rgb.size
+        longest = max(pw, ph)
+        if 0 < max_edge < longest:
+            scale = max_edge / float(longest)
+            rgb = rgb.resize((max(2, int(round(pw * scale))), max(2, int(round(ph * scale)))), Image.Resampling.BILINEAR)
+        return rgb
 
-    if rgb is None:
-        rgb = _grab_display(bounds)
-    if edit is not None:
-        rgb = edit(rgb)
+    if hide_secrets:
+        from .secret_cover import cover  # which needs this module
 
-    pw, ph = rgb.size
-    longest = max(pw, ph)
-    if max_edge > 0 and longest > max_edge:
-        scale = max_edge / float(longest)
-        out_w = max(2, int(round(pw * scale)))
-        out_h = max(2, int(round(ph * scale)))
-        rgb = rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
+        rgb = cover(take, shrink, display)
     else:
-        out_w, out_h = pw, ph
+        rgb = shrink(take())
+    if edit is not None:
+        rgb = edit(rgb.copy())  # `cover` keeps the other one to compare with
 
     out_buf = io.BytesIO()
     rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq, bounds=bounds)
+    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq, bounds=display)
 
 
 def map_windows_coords(
@@ -1389,6 +1428,14 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
+    def _send_sound_commands(self, vks: list[int]) -> None:
+        """Windows drops our keys while a program that runs as administrator is in front. The taskbar takes these all the same."""
+        user32 = _get_uipi_dlls()[2]
+        taskbar = ctypes.c_void_p(user32.FindWindowW("Shell_TrayWnd", None))
+        for vk in vks:
+            if not taskbar or not user32.PostMessageW(taskbar, 0x0319, None, ctypes.c_void_p(SOUND_COMMANDS[vk] << 16)):
+                raise RuntimeError("the taskbar does not take the volume and media keys")
+
     def _hold(self, vk: int, ms: int, let_go: threading.Event) -> None:
         """Wait while the keys are down. `vk`, the last of them, repeats: some games move only on every repeat."""
         end = time.perf_counter() + ms / 1000.0
@@ -1595,8 +1642,12 @@ class WindowsExecutor:
             return
 
         if verb in ("press", "hotkey"):
-            _guard_uipi(None, None)
             raw_keys = [str(k).strip() for k in cmd.args.get("keys", []) if str(k).strip()]
+            sounds = [vk for k in raw_keys if (vk := resolve_windows_vk(k)) in SOUND_COMMANDS]
+            if sounds and len(sounds) == len(raw_keys) and not check_windows_uipi_target()[0]:
+                self._send_sound_commands(sounds)
+                return
+            _guard_uipi(None, None)
             if not raw_keys:
                 return
             in_combo = len(raw_keys) >= 2
@@ -1642,7 +1693,7 @@ class WindowsExecutor:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
-        if kept := quick_open(cleaned):  # the user calls something by this name
+        if (kept := quick_open(cleaned)) and not is_action(kept):  # the user calls something by this name
             if "://" in kept:
                 return await self._open_url(kept)
             os.startfile(kept)  # type: ignore[attr-defined]

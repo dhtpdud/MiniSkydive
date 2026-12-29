@@ -30,6 +30,7 @@ import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..context.saved_notes import HEADER
+from . import spending
 from .claude_code import SCHEME, ClaudeCodeTransport, is_claude_code
 
 
@@ -151,28 +152,52 @@ def _claude_usage(usage: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class _CutOff(str):
+    pass
+
+
+# The last piece of a streamed reply that ran out of room: its last line may be half a command. It adds no text to the reply.
+CUT_OFF = _CutOff()
+CUT_OFF_ERROR = "The AI's reply was too long and was cut off twice. Try a lower effort, another model, or a smaller request."
+_NO_ROOM = {"length", "max_tokens", "model_context_window_exceeded"}
+
+
+def _out_of_room(end: dict[str, Any]) -> bool:
+    return (end.get("finish_reason") or end.get("stop_reason")) in _NO_ROOM
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
 def _raise_if_refused(stop: dict[str, Any]) -> None:
     # A refusal is an HTTP 200 that can cut the reply short; finishing normally would run a truncated action.
     if stop.get("stop_reason") == "refusal":
         raise RuntimeError(f"Claude declined this request ({(stop.get('stop_details') or {}).get('category')})")
 
 
-def _read_reply(data: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
-    """(text, reasoning, usage) from a chat-completions or Claude Messages response body."""
+def _read_reply(data: dict[str, Any]) -> tuple[str, str, dict[str, Any], bool]:
+    """(text, reasoning, usage, whether its end is missing) from a chat-completions or Claude Messages response body."""
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if data.get("type") == "message":
         _raise_if_refused(data)
         blocks = data.get("content") or []
         # What was written before a web search is not part of the answer.
         start = max((i for i, b in enumerate(blocks) if b.get("type") == "web_search_tool_result"), default=0)
-        text = "".join(b["text"] for b in blocks[start:] if b.get("type") == "text")
-        return text.strip(), "", _claude_usage(usage)
+        text = "".join(b["text"] for b in blocks[start:] if b.get("type") == "text").strip()
+        return text, "", _claude_usage(usage), _out_of_room(data) and not _is_json(text)
     choices = data.get("choices") or []
     msg = choices[0].get("message") if choices else {}
     if not isinstance(msg, dict):
-        return "", "", usage
+        return "", "", usage, False
     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-    return (msg.get("content") or "").strip(), reasoning.strip(), usage
+    text = (msg.get("content") or "").strip()
+    # Some models go on with blank lines after a whole answer until they run out of room
+    return text, reasoning.strip(), usage, bool(choices) and _out_of_room(choices[0]) and not _is_json(text)
 
 
 @dataclass
@@ -182,6 +207,7 @@ class LLMCallResult:
     elapsed_ms: float = 0.0
     ttft_ms: float | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    cut_off: bool = False  # it ran out of room at the second try too, so there is no `content`
 
 
 class DualModeLLM(Protocol):
@@ -189,6 +215,7 @@ class DualModeLLM(Protocol):
     last_ttft_ms: float | None
     on_thought: Callable[[str], Awaitable[None]] | None  # gets each line that a streamed action was thought through with
 
+    # Both end with `CUT_OFF` if the reply ran out of room
     def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     def stream_deep_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult: ...
@@ -214,6 +241,7 @@ class UnifiedDualModeLLM:
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
         self.on_thought: Callable[[str], Awaitable[None]] | None = None
+        self.budget: spending.Budget | None = None  # today's limit, set by the runtime. None = nothing holds it back
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
@@ -230,6 +258,7 @@ class UnifiedDualModeLLM:
             child._dedup_enabled = self._dedup_enabled
             child._fallback_active = self._fallback_active
         child._refused = self._refused
+        child.budget = self.budget
         return child
 
     def clients(self) -> list["UnifiedDualModeLLM"]:
@@ -242,6 +271,7 @@ class UnifiedDualModeLLM:
         if self._fast is None or self._fast.cfg is not self.cfg.fast:
             self._fast = UnifiedDualModeLLM(self.cfg.fast, http_client=self._client, session_id=self.session_id)
             self._fast._refused = self._refused
+        self._fast.budget = self.budget
         return [self, self._fast]
 
     def _can_fallback(self) -> bool:
@@ -485,12 +515,14 @@ class UnifiedDualModeLLM:
         read_s = self._patience(self.cfg.reflect_reasoning_effort, not self._supports_template_kwargs())
         while True:
             sent = self._adapt(dict(payload))
-            resp = await self._client.post(
-                self._endpoint(),
-                headers=self._headers(sent),
-                json=self._body(sent),
-                timeout=httpx.Timeout(read_s, connect=10.0),
-            )
+            async with spending.Bill(self.cfg, self.budget) as bill:
+                resp = await self._client.post(
+                    self._endpoint(),
+                    headers=self._headers(sent),
+                    json=self._body(sent),
+                    timeout=httpx.Timeout(read_s, connect=10.0),
+                )
+                bill.answer(resp)
             if resp.status_code not in (400, 422) or not self._learn_refusal(sent, resp.text):
                 return resp
 
@@ -534,11 +566,11 @@ class UnifiedDualModeLLM:
         for attempt in itertools.count():
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self._adapt(self.build_fast_action_payload(wire_msgs, effort))
-            yielded_any = False
+            yielded_any = cut = thinks_apart = False
             held = thought = ""
             claude_usage: dict[str, Any] = {}
             try:
-                async with self._client.stream(
+                async with spending.Bill(self.cfg, self.budget) as bill, self._client.stream(
                     "POST", self._endpoint(), headers=self._headers(payload), json=self._body(payload),
                     timeout=httpx.Timeout(read_s, connect=10.0),
                 ) as resp:
@@ -560,6 +592,7 @@ class UnifiedDualModeLLM:
                             continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body[:300]}")
                     self._uploaded_img_keys.update(newly_sent)
+                    bill.answered = True
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -577,8 +610,12 @@ class UnifiedDualModeLLM:
                             # The first event counts the prompt, the last one the output.
                             counts = (ev.get("message") or ev).get("usage") or {}
                             claude_usage |= {k: v for k, v in counts.items() if v is not None}
+                            bill.usage = claude_usage
                             self.last_usage = _claude_usage(claude_usage)
                             _raise_if_refused(ev.get("delta") or {})
+                            cut = _out_of_room(ev.get("delta") or {})
+                            if cut and yielded_any:
+                                break  # Claude Code would have the model go on, in the middle of a command
                             continue
                         if ev.get("type") == "content_block_delta":
                             content = ev["delta"].get("text")  # Thinking deltas carry no "text".
@@ -587,13 +624,16 @@ class UnifiedDualModeLLM:
                             content = "\n"  # or a command after the search would be glued to what came before it
                         else:
                             if isinstance(ev.get("usage"), dict):
-                                self.last_usage = ev["usage"]
+                                self.last_usage = bill.usage = ev["usage"]
                             choices = ev.get("choices") or []
                             if not choices:
                                 continue
+                            cut = cut or _out_of_room(choices[0])
                             delta = choices[0].get("delta") or {}
                             content = delta.get("content")
-                            thought += delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            thinking = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            thinks_apart = thinks_apart or bool(thinking)
+                            thought += thinking
                         # Some servers send a thought word by word: pass on whole lines, the last one when the answer starts.
                         *lines, thought = f"{thought}\n".split("\n") if content else thought.split("\n")
                         for thought_line in lines:
@@ -607,8 +647,12 @@ class UnifiedDualModeLLM:
                                 continue
                             yielded_any = True
                             yield content
+                    if cut and not thinks_apart and "</think>" not in held and self._supports_template_kwargs():
+                        held = ""  # it may all be a thought: some of these servers mark only its end
                     if held:
                         yield held.rpartition("</think>")[2].partition("<think>")[0]  # the second for a thought cut short
+                    if cut:
+                        yield CUT_OFF
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
@@ -649,34 +693,37 @@ class UnifiedDualModeLLM:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
             raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
-        content, reasoning, usage = _read_reply(resp.json())
+        content, reasoning, usage, cut = _read_reply(resp.json())
         self.last_usage = usage
-        if not content:
-            # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
+        if cut or not content:
+            # Reasoning hit reflect_max_tokens inside <think>, or left too little room for the answer: rescue strict JSON
+            # immediately with thinking disabled.
+            half = f"[Your answer so far: too long, so its end was cut off]\n{content[:2000]}\n\n" if content else ""
             rescue_msgs = list(wire_msgs) + [
                 {
                     "role": "user",
                     "content": (
-                        f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
-                        "Output ONLY the final valid JSON object with exact keys: "
-                        "task_completed, should_continue, next_action_plan."
+                        f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n{half}"
+                        "Output ONLY the final valid JSON object that is asked for above, with exactly those keys, and keep it short."
                     ),
                 }
             ]
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512 if self._supports_template_kwargs() else self._reasoning_tokens()
             rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._post_chat(rescue_payload)
+            content = ""
             if r2.status_code < 400:
-                content = _read_reply(r2.json())[0]
+                content, _, _, cut = _read_reply(r2.json())
+                content = "" if cut else content
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
             reasoning_content=reasoning,
             elapsed_ms=elapsed_ms,
             usage=usage,
+            cut_off=cut,
         )
 
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:

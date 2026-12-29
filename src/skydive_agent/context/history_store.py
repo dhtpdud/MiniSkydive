@@ -384,8 +384,8 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
 
 
 def _not_the_user(head: str) -> bool:
-    """Half-heard speech, and the reports of helper agents: `[USER:...]` entries that are not a request of the user."""
-    return "[USER:voice_partial]" in head or "[USER:agents]" in head
+    """Half-heard speech, reports of helper agents and scheduled runs: `[USER:...]` entries that are not a request of the user."""
+    return any(f"[USER:{source}]" in head for source in ("voice_partial", "agents", "schedule"))
 
 
 class HistoryStore:
@@ -755,12 +755,13 @@ class HistoryStore:
         for dt, blk, _owner in entries:
             head = blk[0]
             ts_short = dt.strftime("%Y-%m-%d %H:%M:%S")
-            if _not_the_user(head):
+            scheduled = "[USER:schedule]" in head
+            if _not_the_user(head) and not scheduled:
                 continue
             if "[USER:" in head:
                 goal_txt = head.split("]", 2)[-1].strip()[:110]
                 if goal_txt:
-                    snippets.append(f"- [{ts_short}] User: {goal_txt}")
+                    snippets.append(f"- [{ts_short}] {'Scheduled run' if scheduled else 'User'}: {goal_txt}")
                     last_user_idx = len(snippets) - 1
             elif "[FAST_ACTION" in head and last_user_idx >= 0:
                 says: list[str] = []

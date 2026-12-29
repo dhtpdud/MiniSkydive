@@ -12,7 +12,7 @@ from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore, read_lines
-from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.llm.client import CUT_OFF, LLMCallResult
 from skydive_agent.types import ActionResult
 
 
@@ -824,7 +824,7 @@ def test_post_action_capture_waits_for_fresh_frame_instead_of_reusing_stale_cach
     )
 
     t0 = time.monotonic()
-    res = asyncio.run(rt.submit_text("暂停视频", wait=True))
+    res = asyncio.run(rt.submit_text("暂停左边的视频", wait=True))
     elapsed = time.monotonic() - t0
 
     assert res["status"] == "completed"
@@ -864,7 +864,7 @@ def test_post_action_capture_timeout_fallback_warns_model_not_to_retry_toggle(tm
     )
 
     t0 = time.monotonic()
-    res = asyncio.run(rt.submit_text("暂停视频", wait=True))
+    res = asyncio.run(rt.submit_text("暂停左边的视频", wait=True))
     elapsed = time.monotonic() - t0
 
     assert res["status"] == "completed"
@@ -908,7 +908,7 @@ def test_app_session_requests_on_demand_fresh_frame_after_action(tmp_path):
 
             # Initial cached ScreenCaptureKit frame (playing video).
             ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + old_jpg)
-            ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.2, "data": {"text": "暂停视频"}})
+            ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.2, "data": {"text": "暂停左边的视频"}})
 
             fresh_request_seen = False
             for _ in range(80):
@@ -1081,8 +1081,8 @@ def test_full_wait_when_a_change_cannot_tell(monkeypatch, tmp_path, timeline, ho
     assert 0.38 <= waited < 0.6
 
 
-def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05, **agent):
-    """What is done of `reply`, and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
+def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05, cut=False, **agent):
+    """What is done of `reply` (`cut`: which ran out of room), and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
     shown: list[tuple[float, int]] = [(0.0, 240)]
 
     def thumbnail(_monitor=None) -> Image.Image:
@@ -1098,6 +1098,8 @@ def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05
         async def stream_fast_action(self, messages):
             self.fast_messages.append(list(messages))
             yield reply if len(self.fast_messages) == 1 else 'done "ok"\n'
+            if cut and len(self.fast_messages) == 1:
+                yield CUT_OFF
 
         stream_deep_action = stream_fast_action
 
@@ -1154,6 +1156,13 @@ def test_a_reply_ends_where_the_screen_is_no_longer_the_one_it_was_made_for(monk
     real = [line for line in reply if not line.startswith("wait")]
     assert ran == real[:done]
     assert seen.startswith(reply[0]) and f"\n# `{real[done]}` and the lines after it were NOT carried out: " in seen
+
+
+def test_a_reply_that_broke_off_earlier_is_not_gone_on_with_where_it_was_cut_off(monkeypatch, tmp_path):
+    ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join([*_FORM, "click 9"]), changes=_FORM[:1], cut=True)
+    assert ran == _FORM[:1] and seen.startswith("\n".join(_FORM) + f"\n# `{_FORM[1]}` and the lines after it were NOT carried out: ")
+    ran, seen = _carry_out(monkeypatch, tmp_path / "b", "\n".join([*_FORM, "click 9"]), cut=True)
+    assert ran == _FORM and seen.startswith("\n".join(_FORM) + "\n# Your reply was too long") and "`click 9...` was NOT carried out" in seen
 
 
 def test_deep_mode_still_waits_for_the_result_of_its_move(monkeypatch, tmp_path):
@@ -1244,7 +1253,7 @@ def test_design3_30_silent_watch_noops_never_pollute_or_evict_early_user_task(tm
     async def _run():
         cfg = AppConfig(
             vad=VADConfig(backend="energy"),
-            context=ContextConfig(max_tokens=11264, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
+            context=ContextConfig(max_tokens=12288, reserve_output_tokens=1024, runs_dir=str(tmp_path)),
             agent=AgentConfig(
                 dry_run=True,
                 reflect_mode="smart",
@@ -2051,3 +2060,115 @@ def test_commands_written_as_json_run_while_they_stream(tmp_path):
         patch.setattr(runtime, "LineActionParser", Parser)
         res, ran, _, _ = _run_mixed_up(tmp_path, [pieces], [_OVER])
     assert len(ran) == 3 and began[:3] == pieces
+
+
+import httpx
+
+from skydive_agent.llm.client import CUT_OFF_ERROR, UnifiedDualModeLLM
+
+
+def _run_with_a_limit(tmp_path, replies, *, screen_watch=False, **agent):
+    """`replies`: what the server sends, and why it ends there, call after call and then the last one for ever. Returns
+    the result, what was carried out, what the server was sent, and the errors that the user sees."""
+    ran, sent, errors = [], [], []
+
+    def server(request):
+        if not request.content:
+            return httpx.Response(404)
+        sent.append(body := json.loads(request.content))
+        text, end = replies[min(len(sent), len(replies)) - 1]
+        if not body["stream"]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": text, "reasoning_content": "Hm."}, "finish_reason": end}]})
+        events = [{"choices": [{"delta": {"content": text[i:i + 9]}, "finish_reason": None}]} for i in range(0, len(text), 9)]
+        events += [{"choices": [{"delta": {}, "finish_reason": end}]}, {"choices": [], "usage": {"prompt_tokens": 5}}]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
+
+    async def execute(cmd, frame):
+        await asyncio.sleep(0.01)  # the reply is there long before its commands are carried out
+        ran.append(cmd.raw)
+        return ActionResult(command=cmd)
+
+    async def _run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
+                        llm=LLMConfig(dialect="openai", base_url="https://api.example.com/v1", model="m"),
+                        agent=AgentConfig(**{"dry_run": True, "post_action_settle_ms": 0, **agent}))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+            rt = SkyDiveRuntime(cfg, llm=UnifiedDualModeLLM(cfg.llm, http_client=http), asr=MockASR(), executor=CallbackExecutor(execute),
+                                history=HistoryStore(tmp_path, session_id="cut"),
+                                frame_provider=lambda seq: ScreenFrame(_total_steps_jpeg(), 800, 500, seq=seq))
+            rt.on_event(lambda ev: errors.append(ev.data["message"]) if ev.type == "error" else None)
+            if screen_watch:
+                res = await rt.submit_screen_watch(ScreenFrame(_total_steps_jpeg(), 800, 500, seq=1), change_ratio=0.3, wait=True)
+            else:
+                res = await rt.submit_text("write it", wait=True)
+            await rt.aclose()
+        return res
+
+    return asyncio.run(_run()), ran, sent, errors
+
+
+def _said_by_the_model(body):
+    return [m["content"] for m in body["messages"] if m["role"] == "assistant"]
+
+
+def test_half_a_command_is_not_carried_out(tmp_path):
+    res, ran, sent, _ = _run_with_a_limit(tmp_path, [
+        ('click 10 10\nclick 20 20\ntype "half a sen', "length"), ('type "half a sentence"\ndone "ok"', "stop"), (_OVER, "stop")])
+    assert res["status"] == "completed"
+    assert ran == ["click 10 10", "click 20 20", 'type "half a sentence"', 'done "ok"']
+    assert _said_by_the_model(sent[1])[-1] == (
+        "click 10 10\nclick 20 20\n# Your reply was too long and was cut off here. `type \"half a sen...` was NOT carried out. "
+        "Go on from here, and divide a long text among several commands.")
+
+
+@pytest.mark.parametrize("half", ['say "Hotels:\n- Plaka: 9.1\n- Her', '{"verb": "say", "text": "Hot', "", "click 30 3"],
+                         ids=["over several lines", "json", "nothing", "a shorter number"])
+def test_the_rest_of_a_cut_off_reply_comes_next(tmp_path, half):
+    """Without it, a task of which only the beginning was said or drawn counted as done."""
+    res, ran, sent, _ = _run_with_a_limit(tmp_path, [
+        ('pen 1 1 9 9\nsay "one"\n' + half, "length"), ('say "two"\ndone "ok"', "stop")])
+    assert res["status"] == "completed" and ran == ["pen 1 1 9 9", 'say "one"', 'say "two"', 'done "ok"'] and len(sent) == 2
+    assert _said_by_the_model(sent[1])[-1].startswith('pen 1 1 9 9\nsay "one"\n# Your reply was too long')
+
+
+def test_a_model_that_repeats_itself_until_it_is_cut_off_is_not_asked_for_ever(tmp_path):
+    res, ran, sent, _ = _run_with_a_limit(tmp_path, [('say "hi"\n' * 9 + "say", "length")])
+    assert res["status"] == "completed" and len(sent) == 2 and set(ran) == {'say "hi"'}
+
+
+@pytest.mark.parametrize("reply", [
+    'type "a very long text',
+    "",  # it has only thought
+    '{"task_completed": false, "next_action_plan": "Now:\nclick 1 2\nclick 3 4\nclick 5',
+    '```json\n{"task_completed": true, "should_continue": false, "next_action_plan": ""}\n```\nclick 1',
+], ids=["one command", "nothing", "half a plan", "after a plan"])
+def test_a_reply_without_one_whole_command_is_asked_for_once_more(tmp_path, reply):
+    res, ran, sent, errors = _run_with_a_limit(tmp_path, [(reply, "length"), ('say "short"\ndone "ok"', "stop")])
+    assert res["status"] == "completed" and ran == ['say "short"', 'done "ok"'] and not errors
+    assert "much shorter" in sent[1]["messages"][-1]["content"] and sent[1]["messages"][-2] == {"role": "assistant", "content": f"{reply[:200]}..."}
+
+    res, ran, sent, errors = _run_with_a_limit(tmp_path / "b", [(reply, "length")])
+    assert res["status"] == "error" and ran == [] and len(sent) == 2 and errors == [CUT_OFF_ERROR] and len(CUT_OFF_ERROR) < 160  # the app shows 180
+
+
+def test_a_deep_thinker_without_room_for_its_answer_is_asked_again_with_hardly_any_thinking(tmp_path):
+    _, ran, sent, _ = _run_with_a_limit(tmp_path, [("", "length"), ('say "short"\ndone "ok"', "stop")], mode="deep")
+    assert ran == ['say "short"', 'done "ok"']
+    assert [body["reasoning_effort"] for body in sent] == ["low", "none"]
+
+
+def test_a_cut_off_reaction_to_the_screen_troubles_nobody(tmp_path):
+    for n, (reply, said) in enumerate({'say "half a sen': [], 'say "Done loading"\nsay "half': ['say "Done loading"']}.items()):
+        res, ran, sent, errors = _run_with_a_limit(tmp_path / str(n), [(reply, "length")], screen_watch=True)
+        assert res["status"] == ("completed" if said else "noop") and ran == said and len(sent) == 1 and not errors
+
+
+def test_the_planner_is_never_followed_halfway(tmp_path):
+    half = '{"task_completed": false, "should_continue": true, "next_action_plan": "click 5 5\nclick 9'
+    res, ran, sent, errors = _run_with_a_limit(
+        tmp_path, [('click 1 2\ndone "ok"', "stop"), (half, "length"), (_OVER, "stop")])
+    assert res["status"] == "completed" and ran == ["click 1 2", 'done "ok"'] and len(sent) == 3
+    assert _said_by_the_model(sent[2]) == ['click 1 2\ndone "ok"'] and "so its end was cut off" in sent[2]["messages"][-1]["content"]
+
+    res, ran, sent, errors = _run_with_a_limit(tmp_path / "b", [('click 1 2\ndone "ok"', "stop"), (half, "length")])
+    assert res["status"] == "error" and errors == [CUT_OFF_ERROR] and len(sent) == 3 and ran == ["click 1 2", 'done "ok"']

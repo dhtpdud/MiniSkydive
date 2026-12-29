@@ -106,7 +106,12 @@ def test_settings_are_shown_and_changed_by_name(app):
     assert app("settings", "set", "history_days", "30") == {"history_days": 30}
     assert app.client._post_config.call_args.args[0]["history_days"] == 30
     assert app("settings", "set", "history_days", "0") == {"history_days": 0} and app.saved["history_days"] == 0
-    changed = {"theme": "dark", "wake_enabled": False, "keep_requests": True, "route_max_mb": 5, "wake_words": "자비스, 헤이"}
+    assert app("settings", "set", "daily_limit_usd", "2.5") == {"daily_limit_usd": 2.5}
+    assert app.client._post_config.call_args.args[0]["daily_limit_usd"] == 2.5 == app.client.daily_limit_usd
+    assert app("settings", "set", "daily_limit_usd", "0") == {"daily_limit_usd": 0} and app.saved["daily_limit_usd"] == 0
+    assert app("settings", "set", "read_controls", "off") == {"read_controls": False} and app.saved["read_controls"] is False
+    changed = {"theme": "dark", "wake_enabled": False, "keep_requests": True, "route_max_mb": 5, "wake_words": "자비스, 헤이",
+               "daily_limit_usd": 0, "read_controls": False}
     assert app("settings") == {**before, **changed}
     assert before["task_manager"] == "auto" and before["max_tasks"] == "1"
     assert app("settings", "set", "task_manager", "deep") == {"task_manager": "Deep"} and app.saved["task_manager"] == "deep"
@@ -123,6 +128,9 @@ def test_settings_are_shown_and_changed_by_name(app):
     ("settings set task_manager nobody", "There is: Normal, Deep"),
     ("settings set route_max_mb 99", "1 to 20"), ("settings set route_max_mb 0", "1 to 20"),
     ("settings set history_days 9999", "0 = never"), ("settings set history_days -1", "0 = never"), ("settings set wake_idle soon", "wake_idle"),
+    ("settings set daily_limit_usd -1", "0 = no limit"), ("settings set daily_limit_usd nan", "0 = no limit"),
+    ("settings set daily_limit_usd $5", "0 = no limit"), ("settings set confirm_actions off", "Only the user can turn off confirm_actions"),
+    ("settings set hide_secrets off", "General > Safety & cost"), ("settings set hide_secrets maybe", "on or off"),
     ("settings set capture_max_edge 5", "640"), ("profile set nobody --model x", "There is: 오푸스, 빠름"),
     ("profile add 빠름 --url http://x", "taken"), ("profile add new", "--provider or --url"),
     ("profile add new --provider claude", "not one of"), ("profile delete 빠름", "used by: Normal"),
@@ -137,6 +145,24 @@ def test_what_does_not_fit_changes_nothing(app, line, error):
     changed = {k: v for k, v in app.saved.items() if json.loads(before).get(k) != v}
     assert not changed.keys() & {"profiles", "modes", "api_keys", "voice", "url", "token"}
     assert app("profile", "list")  # and the next command is served
+
+
+def test_no_command_turns_off_what_protects_the_user_but_any_may_turn_it_on(app):
+    was = app_cli._ask(0, "settings.get")["document"]
+    lowered = json.loads(json.dumps(was))
+    lowered["settings"].update(confirm_actions=False, hide_secrets=False, theme="dark")
+    lowered["profiles"].pop()
+    before = json.dumps(app.saved)
+    with pytest.raises(SystemExit, match="confirm_actions and hide_secrets"):
+        app_cli._ask(0, "settings.put", document=lowered, was=was)  # without the command line's own checks
+    assert json.dumps(app.saved) == before and app.client.confirm_actions and app.client.hide_secrets
+
+    app.client.confirm_actions = app.client.hide_secrets = False  # the user did, in the window
+    assert app("settings", "set", "theme", "dark") == {"theme": "dark"} and app.saved["hide_secrets"] is False
+    assert app("settings", "set", "confirm_actions", "on") == {"confirm_actions": True} and app.client.confirm_actions
+    assert app.client._post_config.call_args.args[0]["confirm_actions"] is True
+    with pytest.raises(SystemExit, match="off confirm_actions, by hand"):
+        app("settings", "set", "confirm_actions", "off")
 
 
 def test_open_settings_and_changes_made_meanwhile_are_never_overwritten(app, monkeypatch):

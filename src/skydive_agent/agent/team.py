@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from ..actions.bash_tool import BashExecResult
+from ..actions import risky
+from ..actions.bash_tool import BashExecResult, check_bash_safety
 from ..agent_screen import AgentScreen, ScreenGone
 from ..agent_screen.browser import SIZE, BrowserError, HiddenBrowser, SiteRefused
 from ..config import AppConfig, ModeProfile
@@ -66,10 +67,17 @@ class _Hands:
         self._apps: set[str] = set()
         self._address = ""
         self.notes: list[str] = []  # what the next picture does not show
+        self.job = ""
+
+    @property
+    def asks_first(self) -> bool:
+        """The user cannot be asked from here. So what they would be asked about on their own screen is not done at all."""
+        return self._team._owner.asks_first
 
     async def look(self, max_edge: int, jpeg_quality: int) -> ScreenFrame:
         if self._place == "screen":
-            return await self._team.screen.look(self._name, max_edge=max_edge, jpeg_quality=jpeg_quality)
+            return await self._team.screen.look(
+                self._name, max_edge=max_edge, jpeg_quality=jpeg_quality, hide_secrets=self._team.hide_secrets)
         if self._place != "web":
             return _blank()
         frame, address = await self._team.browser.look(self._name, max_edge, jpeg_quality)
@@ -96,7 +104,7 @@ class _Hands:
             self._apps.add(app)
         done = await self._team.screen.call(
             "act", agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
-            width=frame.width if frame else 0, height=frame.height if frame else 0,
+            width=frame.width if frame else 0, height=frame.height if frame else 0, job=self.job if self.asks_first else None,
         )
         return None if done.get("ok") else str(done.get("error"))
 
@@ -107,6 +115,10 @@ class _Hands:
         if cmd.verb != "open_url":
             if not self._place:
                 return "nothing is open yet"
+            if self.asks_first and risky.matters(cmd):
+                pressed = await self._team.browser.pressed(self._name, cmd, frame, self._coord_space)
+                if pressed and risky.of_name(pressed[0], pressed[1], typed=pressed[2]) and not risky.asked_for_ai("", pressed[0], self.job):
+                    return risky.NEEDS_YES
             note = await self._team.browser.act(self._name, cmd, frame, self._coord_space)
         else:
             url = str(cmd.args.get("text", "")).strip()
@@ -132,6 +144,8 @@ class _Hands:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         if cmd.verb in ("say", "done", "noop", "escalate", "standby"):
             return ActionResult(command=cmd)
+        if cmd.verb == "confirm":
+            return ActionResult(command=cmd, ok=False, error=risky.NEEDS_YES)
         if cmd.verb in _OVERLAY_VERBS:
             return ActionResult(command=cmd, ok=False, error="nobody watches this screen; put it into your `say` report")
         began = time.perf_counter()
@@ -160,6 +174,7 @@ class _Helper(SkyDiveRuntime):
     def __init__(self, owner: SkyDiveRuntime, team: AgentTeam, name: str, mode: ModeProfile | None) -> None:
         cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
+        cfg.agent.read_controls = False  # those are the windows of the user's screen
         cfg.agent.max_steps_per_task = _MAX_STEPS
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
         self._team = team
@@ -175,6 +190,7 @@ class _Helper(SkyDiveRuntime):
             history=history,
             fresh_frame_provider=self._look,
         )
+        self.share_budget(owner.budget)
 
     async def _look(self, _seq: int = 0) -> ScreenFrame:
         frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
@@ -183,6 +199,7 @@ class _Helper(SkyDiveRuntime):
         return frame
 
     async def work(self, job: str) -> dict:
+        self._hands.job = job
         self._store_captured_frame(await self._look(), "initial")
         order = _ORDER.format(folder=self.history.session_dir.resolve(), apps=_APPS if self._team.apps else _NO_APPS)
         return await self.submit_text(order + job, source="planner")
@@ -202,6 +219,8 @@ class _Helper(SkyDiveRuntime):
         return frame
 
     async def _run_bash(self, command: str) -> BashExecResult:
+        if self._hands.asks_first and risky.of_shell(command) and check_bash_safety(command) is None:
+            return BashExecResult(command, -1, "", f"Not run: {risky.NEEDS_YES}", 0.0)
         if not self._team.screen_ready:
             return await super()._run_bash(command)
         limit_s = self.cfg.agent.slow_bash_timeout_s
@@ -221,6 +240,7 @@ class _Floor:
         self.board: dict[str, str] = {}
         self.made: dict[str, ModeProfile] = {}  # modes of the planners' own, for this session
         self.shown: dict[str, ModeProfile] = {}  # those of them that the user has been shown
+        self.helpers: set[_Helper] = set()  # at work now
 
 
 class AgentTeam:
@@ -244,6 +264,11 @@ class AgentTeam:
         """Whether there is work that has not been reported to the lead yet."""
         return bool(self._orders)
 
+    @property
+    def helpers(self) -> set[_Helper]:
+        """Those at work now, for all tasks."""
+        return self._floor.helpers
+
     def disband(self) -> None:
         self._floor.teams.remove(self)
 
@@ -251,6 +276,10 @@ class AgentTeam:
     def apps(self) -> bool:
         """Whether any app can be used, on the AI's own screen. It is opened once one is needed."""
         return self._owner.cfg.agent.own_screen and self.screen.state != "unsupported"
+
+    @property
+    def hide_secrets(self) -> bool:
+        return self._owner.cfg.agent.hide_secrets
 
     @property
     def screen_ready(self) -> bool:
@@ -378,6 +407,7 @@ class AgentTeam:
                     if mode is not None and self._made.get(mode.name) is mode:
                         await self.tried(mode)
                     helper = _Helper(self._owner, self, name, mode)
+                    self.helpers.add(helper)
                     helper.on_event(listen)
                     async with asyncio.timeout(_JOB_S):
                         result = await helper.work(task)
@@ -391,6 +421,7 @@ class AgentTeam:
                     outcome = f"failed: {exc}"
                 finally:
                     if helper is not None:
+                        self.helpers.discard(helper)
                         await helper.aclose()
                     leaving = asyncio.create_task(self._leave(name))  # may have to wait for its turn, which Stop must not
                     self._leaving.add(leaving)

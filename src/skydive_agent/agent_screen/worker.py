@@ -28,6 +28,7 @@ if __name__ == "__main__":  # Started by its path and without a console, in a se
 
 from PIL import Image, ImageDraw
 
+from skydive_agent.actions import risky
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.bash_tool import run_safe_bash
 from skydive_agent.config import _default_user_data_dir
@@ -196,8 +197,8 @@ class Desk:
                 self._k.GlobalUnlock(data)
                 self._u.SetClipboardData(13, data)
 
-    def picture(self, *, max_edge: int, jpeg_quality: int, edit: Any) -> ScreenFrame:
-        return win.capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, edit=edit)
+    def picture(self, *, max_edge: int, jpeg_quality: int, edit: Any, hide_secrets: bool) -> ScreenFrame:
+        return win.capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, edit=edit, hide_secrets=hide_secrets)
 
     def bounds(self) -> tuple[int, int, int, int]:
         return win.get_windows_primary_bounds()
@@ -255,6 +256,7 @@ class Room:
         self._menus_before: set[int] = set()
         self._copied: dict[str | None, str | None] = {}
         self._copies = desk.copies()
+        self._typed: dict[int, str] = {}  # window -> what was typed there and not sent yet
 
     @contextlib.asynccontextmanager
     async def turn(self, agent: str | None) -> AsyncIterator[None]:
@@ -359,14 +361,25 @@ class Room:
         """Why `cmd` would hit somebody else's window. None = it would not."""
         return _NOT_YOURS if any(self._foreign(agent, h) for h in self._hit(cmd, frame)) else None
 
-    async def act(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
-        """Do it. Returns what went wrong, None = nothing."""
+    def _risk(self, cmd: ActionCommand, frame: ScreenFrame | None, job: str) -> risky.Risk | None:
+        if not risky.matters(cmd):
+            return None
+        points = [win.map_windows_coords(x, y, frame=frame, primary_bounds=self.desk.bounds(), coord_space=self.hands.coord_space)
+                  for x, y in risky.spots(cmd)]
+        return risky.look(cmd, points, self._typed, goal=job)
+
+    async def act(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None, job: str | None = None) -> str | None:
+        """Do it. Returns what went wrong, None = nothing. `job`: given if nothing may be sent, paid or deleted without the user's yes."""
         async with self.turn(agent):
             if refusal := await asyncio.to_thread(self._refusal, agent, cmd, frame):
                 return refusal
+            if job is not None and await asyncio.to_thread(self._risk, cmd, frame, job):
+                return risky.NEEDS_YES
             known, front = {x.handle for x in self.desk.windows()}, self.desk.foreground()
             done = await self.hands.execute(cmd, frame)
             error = done.error if not done.ok else None
+            if job is not None and done.ok:
+                await asyncio.to_thread(risky.note, cmd, None, self._typed)
             if cmd.verb in ("open_app", "open_url") and error is None:
                 error = await self._wait_for_window(agent, known, front)
             else:
@@ -388,10 +401,11 @@ class Room:
                 return "it opens only once and another agent is using it; do it with something else, or report that it is taken"
         return None
 
-    async def look(self, agent: str, max_edge: int, jpeg_quality: int) -> ScreenFrame:
+    async def look(self, agent: str, max_edge: int, jpeg_quality: int, hide_secrets: bool = True) -> ScreenFrame:
         async with self.turn(agent):
             frame = await asyncio.to_thread(
-                self.desk.picture, max_edge=max_edge, jpeg_quality=jpeg_quality, edit=functools.partial(self._cover, agent))
+                self.desk.picture, max_edge=max_edge, jpeg_quality=jpeg_quality, edit=functools.partial(self._cover, agent),
+                hide_secrets=hide_secrets)
             await asyncio.to_thread(self._step_back, agent, "look")
             return frame
 
@@ -425,10 +439,10 @@ async def answer(room: Room, msg: dict[str, Any]) -> dict[str, Any]:
         if msg["op"] == "act":
             frame = ScreenFrame(b"", msg["width"], msg["height"]) if msg["width"] else None
             room.hands.coord_space = msg["coord_space"]
-            error = await room.act(msg["agent"], ActionCommand(msg["verb"], msg["args"], msg["raw"]), frame)
+            error = await room.act(msg["agent"], ActionCommand(msg["verb"], msg["args"], msg["raw"]), frame, msg.get("job"))
             return {"id": msg["id"], "ok": error is None, "error": error}
         if msg["op"] == "look":
-            shot = await room.look(msg["agent"], msg["max_edge"], msg["jpeg_quality"])
+            shot = await room.look(msg["agent"], msg["max_edge"], msg["jpeg_quality"], msg["hide_secrets"])
             return {"id": msg["id"], "ok": True, "jpeg": base64.b64encode(shot.jpeg_bytes).decode("ascii"),
                     "width": shot.width, "height": shot.height}
         if msg["op"] == "bash":

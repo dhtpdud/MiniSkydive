@@ -7,7 +7,8 @@ When the memories are full, the model moves the facts that matter least to a thi
 That file may grow without limit, because the model only gets what it searches for there (`find_old`).
 The user may have a password remembered, so the files are protected like the API keys: encrypted on Windows, readable only
 by the user elsewhere.
-A fourth file has the names by which the user calls apps and sites, and what each opens (`quick_opens`).
+A fourth file has the names by which the user calls apps, sites, keys and scrolls, and what each opens or does
+(`quick_opens`), a fifth what they have scheduled (`schedules.py`).
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from ..config import _default_user_data_dir
 from ..dpapi import seal, unseal
 from .task_routes import pick
 
-_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat", "Q": "quick_opens.dat"}  # O: older facts, still as `M3 text`
+_FILES = {"M": "saved_notes.dat", "S": "saved_skills.dat", "O": "saved_old_notes.dat", "Q": "quick_opens.dat", "T": "schedules.dat"}  # O: older facts, still as `M3 text`
 _MAX_CHARS = {"M": 500, "S": 2000, "O": 500}
 _MAX_NAME_CHARS = 80
 _MAX_BYTES = 16 * 1024  # of what every request carries: the memories and the names of the skills
@@ -164,8 +165,14 @@ def _pairs(text: str) -> set[str]:
 
 
 def quick_opens() -> dict[str, str]:
-    """What each name opens on this PC, in the order they were saved: a program, a shortcut, `shell:AppsFolder\\...` or a web address."""
+    """What each name opens on this PC, in the order they were saved: a program, a shortcut, `shell:AppsFolder\\...` or a web address.
+
+    Or what it does (`is_action`): `press ctrl+tab`, `scroll 600`."""
     return _readable("Q")
+
+
+def is_action(target: str) -> bool:
+    return target.startswith(("press ", "scroll "))
 
 
 def _same(name: str) -> str:
@@ -202,7 +209,7 @@ def forget_quick_open(name: str) -> str:
 
 def shown_target(target: str) -> str:
     """A target of `quick_opens` as the user and the model get to see it: "KakaoTalk" for its path."""
-    if "://" in target:
+    if "://" in target or is_action(target):
         return target
     if target.startswith("shell:"):  # shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App
         return target.rpartition("\\")[2].partition("_")[0]
@@ -273,7 +280,7 @@ def prompt(*, opens: bool = False) -> str:
            "`forget ALL_OLDER` deletes them all: only if the user wants everything forgotten." if moved else "")
     )
     listed = "" if not names else (
-        "Quick opens, as `names -> what they open on this PC`:\n"
+        "Quick opens, as `names -> what they open or do on this PC`:\n"
         + "\n".join(f"- {', '.join(same)} -> {shown_target(target)}" for target, same in names.items())
     )
     return HEADER + "\n\n".join(filter(None, (said, listed))) if said or listed else ""

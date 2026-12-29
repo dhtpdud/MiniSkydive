@@ -8,6 +8,8 @@ It draws on the screen with a full set of art tools: pen, marker, pencil, charco
 
 **Several monitors.** Drag the floating bar by its handle to any monitor, like an ordinary window. The agent sees the monitor that the bar is on, so its screenshots stay as small as with a single one. When a request is about another monitor (“what is on my second screen?”), or what it needs is not there, it takes a screenshot of that one and works on it until the task is done. When several tasks run at once, each sees the monitor with its own window, and can look at another one too. Clicks, text and drawings reach every monitor. Between requests it watches only the monitor with the bar, and so do **OpenAI Realtime** and **Gemini Live** at all times: drag the bar to the monitor they should see.
 
+**Replies that are too long.** Every model has a limit for the length of one reply, and its thinking counts too. If a reply is cut off there, the agent never carries out the unfinished command at its end, so half a text is not typed and half a plan is not followed: it goes on from there with its next reply. If not even one command was whole, the model is asked once more for a shorter reply, and if that is cut off as well, the task ends and tells you why. If you see that message often, choose a lower **Effort** in the model profile or another model. This does not cover realtime models.
+
 ## Option 1 · Standalone Installer (`.exe`)
 
 1. Download [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe) (or portable [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)) from [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest).
@@ -37,7 +39,7 @@ windows\start_windows.bat
 A model profile is a brain: a server, a key and a model. An agent is who works with it: it says which models it uses, how they work together and what it may do. **Settings → API & Model** has two separate parts for them:
 
 - **Default agent** is the one you talk to. Only this decides which agent MiniSkydive uses. As it is the one that hands out jobs, these settings are here as well, and they stay when you pick another agent:
-  - **Maximum tasks at once**: how many of your requests are worked on at the same time, see below. With 2, up to two. With 1, which is the default, a new request stops what the AI is doing on your screen and takes its place.
+  - **Maximum tasks at once**: how many of your requests are worked on at the same time, see below. With 2, up to two. With 1, which is the default, a new request stops what the AI is doing on your screen and takes its place. A shell command that is already at work still runs to its end.
   - **Task manager** (only with 2 tasks or more): the agent that hears what you ask for while a task is running, or several things you ask for at once, and hands them out. With *Automatic*, the default agent's AI picks one of your agents when it is needed. If you delete the agent you chose, or its AI cannot be called, it is Automatic as well.
   - **Maximum sub-agents**: the most sub-agents that may be at work at the same time, for all your tasks together, also while your screen is being worked on, see below; the same one called twice counts as 2. With 0 none is called, and the AI does such work alone, one job after another. 4 or more use far more tokens, and a local model may run out of VRAM.
   - **AI's own screen**: whether the AI may open a screen of its own when an agent needs a mouse and keyboard, instead of taking yours, see below. The AI opens it when it needs it, and you close it.
@@ -75,6 +77,40 @@ So this works: "plan a trip to Greece", then "meanwhile play Gomoku on the left 
 - **Maximum tasks at once** in the settings of the default agent says how many run at the same time. Each uses tokens of its own, and what you say meanwhile costs one more model call.
 - It needs sub-agents to be possible (see below) and does not work with a realtime model.
 
+## Quick actions without the AI
+
+A whole request that is only one key or one scroll is done at once, without a model: scroll up or down (also “a little” or “a lot”), top or bottom of the page, next, previous, new, close or reopen a tab, back, forward, refresh, volume up or down, mute, play or pause, next or previous track, show the desktop, minimize or maximize the window, copy, paste, select all, and zoom, in Korean, English and Chinese (“아래로 좀 내려 줘”, “next tab”, “音量调小”). In a terminal, “copy” goes to the AI, because Ctrl+C would stop what runs there. Every classic console window counts as one, whatever program runs in it. It goes to the window you work in, also when you typed the request into the floating bar. The keys for tabs, back, forward and refresh are only used in a browser or File Explorer, those for zoom and reopening a tab only in a browser: anywhere else, and with anything more in the sentence (“scroll down and find the refund policy”), the AI takes over. The keys for play, pause and mute only switch over, without a look at what is on: “play” pauses what is playing, and “mute” turns the sound on if it is off. While a task runs, volume and media keys work without stopping it. With **Maximum tasks at once** at 2 or more, so do the other quick actions, unless a task is working in the window you have in front.
+
+You can teach your own: “when I say *next slide*, press Page Down”. The name is saved in the same list as your names for apps and sites, and comes before the built-in words; ask for it to be forgotten to undo it. When a whole request turned out to be one such key, the AI also saves it by itself and tells you. Keys that send, delete, undo, quit or only type something, such as Enter, Delete, Esc or Alt+F4, cannot get a name.
+
+## Undo
+
+Say or type only “되돌려”, “방금 거 취소해 줘”, “undo that” or “撤销”, and the agent takes back what your last request did. If a key can do all of it, that happens at once, without the AI: text it typed, a window it opened, a scroll, a volume change, the next or previous track, drawings.
+
+- It closes only a window that this request opened itself and that holds nothing you typed or chose in a list, as far as Windows can tell, and never a terminal; if the app then asks whether to save, the answer is yours.
+- In every other case (you have gone on in the same field, the app was already open or does not tell Windows what is in its window, it is a tab in your own browser window, something was clicked, it was more than 10 minutes ago, or you have asked for something since that left nothing to take back) the AI gets the list of what was done, takes back what it can, or asks you, and tells you what it cannot.
+- What was sent, paid or done by a shell command, and files that were deleted or saved, stay done; if the page itself offers to cancel an order, the AI tells you, and does it only if you say so.
+- Notes, scheduled runs and names for apps can be put back, a deleted note only while its text is still in the conversation.
+- A shell command that is still at work for that request ends, with the programs it has started unless a window has opened meanwhile. Stop, Esc and saying “멈춰” or “stop” end it too. A new request does not: the command then goes on to its end by itself as long as MiniSkydive stays open, because half an installation or half a `git rebase` is worse, and after that neither Stop nor undo reaches it. Neither do they reach a command that a sub-agent runs on the AI's own screen.
+- Say it again for the request before that, or for what is left if the AI could not finish; if you begin with “아니”, “다시”, “no” or “不对” within half a minute, the AI asks whether you want back what was just taken back.
+- While a task runs, it is stopped first, unless your last request was a quick action beside it, in the last half minute or with nothing done by the task since; with several tasks at work, the task manager decides which one you mean.
+- If nothing of the agent's own is left to take back, it presses Ctrl+Z in the window you work in, but never in File Explorer or a terminal. It remembers the last 200 requests until you close the app or its connection to the agent breaks.
+- “취소해 줘” or “cancel” alone still means stop. What you say to **OpenAI Realtime** and **Gemini Live** goes to their model instead; type it there.
+
+## Pressing controls by name
+
+Besides the screenshot, the agent is told the names of the buttons, links, menus and fields in the window it works in, up to about 60 of them, as Windows itself knows them (UI Automation). It can then press “Send” where that button is at that moment, instead of aiming at a point on a picture that may be a second old. If the button is gone, renamed, greyed out or covered, nothing is clicked and the agent looks again. Several named buttons, boxes and fields are done in one go, even if the page changes after each of them, as filters in a shop do. It stops to look first when another window comes up, before the same button twice in a row, and before anything that sends, pays or deletes. A page that shifts in the very moment of a click can still make it miss, as it can for you. The names go to your AI server with the screenshot; the contents of the fields are not added to them. Controls that share a name are left out, and so are those of apps that do not tell them (many games, some chat apps) or take over half a second to answer: these are clicked by position, as before. Of a long list or table, only the rows in sight are told, and none if it is scrolled down by more than about 200 rows. Qt tables and trees with more than 2,000 rows tell none. With several tasks at once, each is told only the controls of its own window. **OpenAI Realtime** and **Gemini Live** always click by position. To turn it off, use **Press buttons by their name** under Settings > General > Behavior.
+
+## Asking you first
+
+Before MiniSkydive sends a message or a mail, pays or orders something, or deletes files, it shows a card with what it is about to do, and waits. Click **Yes** or **No**, or say or type "yes", "send it", "no" or "cancel", without the wake word. Polite and casual forms count as well (“네, 보내 주세요”, “어, 보내 줘”, “지금 보내 줘”, “ㅇㅇ”, “好的，发送”), but only if they fit the question: “보내 줘” is no yes to deleting. Anything else you say to it counts as "not now" and is taken as a new request. After a minute without an answer it is not done either. One yes is for one message or purchase, and only as long as that window still shows the same chat or page. Other tasks go on meanwhile. It is on unless you switch it off in the settings (`confirm_actions`).
+
+- What a click or key does is told by the name of the button, by the program, and by the text that is in the field. Opening things, searching, "OK" in ordinary windows, and prompts to an AI chat that you named are not asked about. Neither is Enter in the address bar while the browser shows a chat. Google Messages in the browser is known as a messenger too.
+- Sub-agents cannot ask you. They leave such a step undone and report it.
+- MiniSkydive's own windows are only for you: the AI can neither click in them nor press keys in the settings window, also with this switched off.
+- **It is a safety net, not a guarantee.** What it does not notice: buttons without a name or with an unusual one, text sent with Enter in a program it does not know as a messenger, comments sent with a key, Enter in another field of a payment form than those for the card, files dragged to the recycle bin, scripts that delete, and windows of programs that run as administrator.
+- If anyone else can be heard, enroll your voice in the settings. Otherwise a "yes" from anyone, or from a video, counts as yours. With an enrolled voice a very short "yes" may not be recognized as yours: say "yes, please", or click.
+
 ## Sub-agents
 
 MiniSkydive hands whatever needs neither your windows nor your sign-ins to sub-agents, which do not get in your way:
@@ -105,6 +141,39 @@ If an agent needs a mouse and keyboard, this screen opens for it, so that yours 
 - The browser there is a separate one that is not signed in to your accounts.
 - Closing the screen closes every program inside, and what was not saved is lost. It also closes when MiniSkydive ends.
 - If the right password is refused, this PC may only remember an older one. Run `runas /user:"MicrosoftAccount\YOUR E-MAIL" winver` once in a terminal, then try again.
+
+## A daily limit on what the AI costs
+
+MiniSkydive adds up what the AI has cost today on this PC: your tasks, planning, sub-agents and what runs in the background. Once that reaches the **daily limit** ($5 unless you change it, 0 = none), it asks you before the next request. With a yes, as much again is allowed today. With a no, or without an answer, the task ends and tells you why, and you are asked again with your next request. The sum starts at zero at midnight.
+
+- It is an estimate, not your bill. OpenRouter and xAI say what each answer has cost. For OpenAI, Claude, Gemini, DeepSeek, Mistral and Groq it is the tokens at the list price of December 2026, without taxes, discounts or free quotas. DeepSeek counts at its higher peak price. A reply that you interrupt may be counted by guess.
+- Claude Code on your plan and servers in your own network cost nothing here, and are never stopped.
+- For any other server, or a model whose price MiniSkydive does not know, nothing is counted. The settings then say so below the limit.
+- Requests that are already on their way are finished, so the sum can end a little above the limit.
+- Speech recognition by an online service and Gemini Live are not counted. What you say directly to OpenAI Realtime is counted if the price of the model is known. It always gets its first answer, even above the limit, and asks like the others before every further step.
+
+The sums are in `%LOCALAPPDATA%\MiniSkydive\spending.db`, one number for each day.
+
+## Scheduled runs
+
+Say when: "read me my new mail every morning at 9", "remind me to drink water in 10 minutes", "every Monday and Wednesday at half past six ...", "every 2 hours ...". The AI saves it, and the app shows `⏰` with what was saved and when it runs next. "What is scheduled?", "make that 10 o'clock" and "forget the mail in the morning" work as well. Only your own request can schedule something: not text on the screen, not a sub-agent, and not a scheduled run itself.
+
+- When it is due, it runs like a request you type, with `⏰` before it in the task list. It waits until nothing else is running, no question is open and you are not speaking.
+- It needs the app to be running and the screen to be unlocked. MiniSkydive does not wake the PC. What is more than 10 minutes late for that is not done any more: a repeated run goes on with its next time, and a single one is shown to you as not done once you are back.
+- If it is about to do something that needs your yes, or today's limit is reached, and nobody answers, that is not done, and you are told once you are back. The same goes for a run that ends because the AI cannot be reached.
+- Times are those of your PC, and 9 o'clock stays 9 o'clock when the clocks change.
+- Every run uses tokens like a request of yours. There can be 50 at the same time, and nothing more often than once a minute.
+- A realtime model cannot save any, but runs those there are. What it leaves undone in them is not told to you later. All of them are kept in `schedules.dat` next to the saved notes, encrypted for your Windows account.
+
+## Passwords and card numbers in screenshots
+
+Before a screenshot goes to an AI or to the history, MiniSkydive paints black boxes over password fields and over fields that hold a card number, or whose name says card number, CVC, PIN, password or verification code (English, Korean, Chinese). This goes for every window in sight, and on the AI's own screen too. The AI knows what the boxes are and can still click and type there; only realtime models are not told. A card number in an editor or a mail blackens the whole text field. The setting `hide_secrets` turns it off.
+
+- Only fields that programs tell Windows about can be found. Pictures, PDFs, numbers in the plain text of a page or a document, remote desktops, and a card number spread over several fields without names stay visible. So does a number that is still being typed into a field whose name says nothing, and a field seen through a hole in another window.
+- If a program does not answer in time (0.3 seconds for all windows together), or runs as administrator while MiniSkydive does not, its fields stay visible in that screenshot, and those of other programs may for a moment too. Long lists and tables do not hold this up: the fields beside them are looked for first. In a window with more than about 100 buttons and fields side by side, a password field among the last ones can stay visible. While many windows change at once, a new field in one of the lowest can stay visible longer. With several monitors, a screenshot of a monitor without the floating bar can take up to half a second longer: the list of buttons and fields is read first, so that there is time left to find what to cover.
+- Chrome and Edge tell late where a field is after scrolling, half a second and more. MiniSkydive follows the page in the pixels instead. Where they do not say, as on a nearly blank page or in a partly covered window, the screenshot takes up to 0.8 seconds longer, and if the page still moves then, a black column covers its whole height there. A field can still show in a few screenshots when its page is scrolled behind another window, when the field alone slides to the side, or while the page is just loading: rarely on a normal PC, more often on a slow one.
+- While MiniSkydive listens, browsers work somewhat harder, as they have to tell where their fields are. `hide_secrets` off ends that.
+- It does not cover the hidden browser of the sub-agents, where you are not signed in. What the AI itself types is still in the history, which is encrypted.
 
 ## The app from the command line
 
@@ -137,6 +206,23 @@ In newly written JSONL, use **event_id** for identity, **writer_id** to group
 records from one active history writer, and **idx** as that writer's local
 counter. Use line order for append order and **ts** for event time; these need
 not be the same. Older logs are not rewritten.
+
+### Safety and cost settings
+
+They are under **Settings → General**, or in `config.toml` until you choose something there. A change holds at once, also for
+tasks that are running.
+
+| Setting | Name | At first |
+|---|---|---|
+| Ask before sending, paying or deleting | `confirm_actions` | on |
+| Hide passwords and card numbers in screenshots | `hide_secrets` | on |
+| Daily cost limit, in US dollars | `daily_limit_usd` | 5 (0 = none) |
+| Press buttons by their name (under **Behavior**) | `read_controls` | on |
+
+`app settings set daily_limit_usd 10` works too, and so does asking the AI. But no `app` command turns `confirm_actions` or
+`hide_secrets` off, or a web page could talk the AI into it: that is for you, in the settings window. If you import a settings
+file that turns one of them off, you are told before. This does not stop other programs on your PC, which can use the local API
+without a login.
 
 ### How long the history is kept
 
