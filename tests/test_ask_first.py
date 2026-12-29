@@ -219,7 +219,7 @@ def test_what_the_field_holds_counts_also_if_the_user_typed_it(pc):
     for name in ("주소창 및 검색창", "地址和搜索栏", "網址與搜尋列", "使用 Google 搜索，或者输入网址", "Address and search bar", "이메일 주소 입력"):
         pc.focus = control("field", name)
         assert look('type "naver.com\\n"') is None, name
-    for name in ("#주소록에 메시지 보내기", "Message #주소록", "Message #address", "在 #地址 发消息", "메시지 입력"):
+    for name in ("#주소록에 메시지 보내기", "Message #주소록", "Message #address", "在 #地址 发消息", "메시지 입력", "Reply to 주소", "스레드에 답글 달기 #주소-변경"):
         pc.focus = control("field", name)
         assert look('type "hi\\n"') == ("send", "hi"), name
     pc.front, pc.focus = CHAT, control("field", "Password", "", password=True)
