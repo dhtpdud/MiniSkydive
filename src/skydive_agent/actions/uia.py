@@ -49,7 +49,7 @@ class Control:
 
 
 class Part(list[Control]):
-    """Not everything: most of the rows of a long list are missing, and nothing else."""
+    """Not everything: rows of a long list are missing, and nothing else."""
 
 
 class Late(Part):
@@ -499,7 +499,7 @@ def _read(windows: Callable[[], list[int]], typed: bool, budget_s: float) -> lis
 
 def read(window: int | None = None, *, budget_s: float = 0.3) -> list[Control] | None:
     """The controls on the screen that can be used, of the front window or the given one with its open menus, in the order
-    of the window. `Part`: only the first rows of a long list. None = not known, or not in time.
+    of the window. `Part`: without the rows of a long list that is scrolled far down. None = not known, or not in time.
     """
     window = window or front_window()
     found = _read(lambda: _with_popups(window), False, budget_s) if window else None
