@@ -1173,7 +1173,7 @@ def test_deep_mode_still_waits_for_the_result_of_its_move(monkeypatch, tmp_path)
 
 def test_several_commands_at_once_only_in_the_fast_mode_on_windows():
     """Elsewhere nothing would notice between them that the screen has changed."""
-    assert "up to 6 in all" in _FAST_OUTPUT and all("exactly one GUI command" in rule for rule in (_ONE_OUTPUT, _DEEP_OUTPUT))
+    assert "however many they are" in _FAST_OUTPUT and all("exactly one GUI command" in rule for rule in (_ONE_OUTPUT, _DEEP_OUTPUT))
     for target in ("macos", "windows", "linux", "android"):
         prompt = build_system_prompt(target)
         assert ("EXACTLY ONE** executable" in prompt, "What is hard to undo" in prompt) == ((False, True) if target == "windows" else (True, False))

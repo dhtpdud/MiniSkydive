@@ -1094,9 +1094,15 @@ class SkydiveMobileBrain(
         }
         val parser = LineActionParser()
         val onThought: ((String) -> Unit)? = if (settingsProvider().showThoughts) ::showThought else null
-        val reply = withContext(ioDispatcher) { transport.streamAction(llm, messages, onThought) { chunk -> take(parser.feed(chunk)) } }
-        take(parser.flush())
-        return commands to reply.trim()
+        var cut = false
+        val reply = withContext(ioDispatcher) {
+            transport.streamAction(llm, messages, onThought) { chunk -> if (chunk == CUT_OFF) cut = true else take(parser.feed(chunk)) }
+        }.trim()
+        val rest = parser.flush()
+        // It may be half a command. Alone it is not shown to the model either, or it would be taken for an answer in prose.
+        if (cut && (commands.isNotEmpty() || rest.isNotEmpty())) return commands to if (commands.isEmpty()) CUT_NOTE else "$reply\n$CUT_NOTE"
+        take(rest)
+        return commands to reply
     }
 
     /**
@@ -1147,7 +1153,6 @@ class SkydiveMobileBrain(
                     val why = when {
                         follower == null -> break
                         !ok -> "it failed"
-                        done >= MAX_PER_REPLY -> "they were more than $MAX_PER_REPLY"
                         again -> continue
                         cmd.verb in OPENING_VERBS -> "what it opens has not been seen yet"
                         // The model chose them without seeing what this one did.
@@ -1319,8 +1324,9 @@ class SkydiveMobileBrain(
         const val SHOWN_ROUTES_BYTES = 4096
         val LOOKUP_VERBS = setOf("open_skill", "find_old") // the model needs their result before it can go on
         val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old", "quick_open")
-        const val MAX_PER_REPLY = 6
         const val MAX_PLAYED = 5
+        const val CUT_NOTE = "# Your reply was too long and was cut off here, so its last command may NOT have been carried out: see the previous action. " +
+            "Divide a long text among several commands."
         const val SCREEN_CHANGED = 0.02 // less may be only a key's highlight, or the digits it has typed
         val OPENING_VERBS = setOf("open_app", "open_url")
         val STROKES = setOf("stroke", "circle", "ellipse")
@@ -1364,14 +1370,14 @@ class SkydiveMobileBrain(
         const val GAME_TOUCHES = "in a real-time game `play` and up to $MAX_PLAYED touches after it"
         const val FAST_OUTPUT = "If the goal is visibly achieved, emit `done \"brief summary\"`. Otherwise emit the next action " +
             "(with `standby` on the line before it if sound will play; $GAME_TOUCHES) and, on the lines after it, those that this screenshot " +
-            "already settles, up to $MAX_PER_REPLY in all: `type` into the field you tap, the other keys, fields and boxes in view, the same " +
+            "already settles, however many they are: `type` into the field you tap, the other keys, fields and boxes in view, the same " +
             "`scroll` again to go far. Stop before one whose target is not in view yet or depends on what comes up, and give one that sends, " +
             "submits, pays or deletes a reply of its own; $NO_ACTION_OUTPUT, " +
             "or only `escalate \"my turn: ...\"` when a turn-based game or puzzle needs a move the planner has not given you. No thinking or prose."
         const val SKILL_RULE = " If a saved skill fits the request, even in other words, and it is not open yet, emit only `open_skill S<number>` now."
         const val DEEP_OUTPUT = "Think first. If the goal is visibly achieved, emit `done \"brief summary\"`. Otherwise emit exactly one action " +
             "(with `standby` on the line before it if sound will play, and `wait MS` on the line after it if its result takes time; $GAME_TOUCHES; " +
-            "the keys of a keypad or calculator, up to $MAX_PER_REPLY in one reply), " +
+            "the keys of a keypad or calculator, all in one reply), " +
             "$NO_ACTION_OUTPUT, or only `escalate \"what for\"` when you need one of the planner's tools. No prose."
 
         const val SCREEN_STILL = 0.005 // less is a caret, clock or spinner

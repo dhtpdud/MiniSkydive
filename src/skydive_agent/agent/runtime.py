@@ -108,7 +108,7 @@ _FAST_REST = (
 _ONE_OUTPUT = f"Emit exactly one GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}), " + _FAST_REST
 _FAST_OUTPUT = (  # only for Windows, where `_breaks_off` can look at the screen in between
     f"Emit the next GUI command (with `standby` on the line before it if sound will play; {_GAME_KEYS}) and, on the lines after it, "
-    "those that this screenshot already settles, up to 6 in all: `type` into the field you click, the other fields and boxes in view, "
+    "those that this screenshot already settles, however many they are: `type` into the field you click, the other fields and boxes in view, "
     "the same `scroll` again to zoom or go far. Stop before one whose target is not in view yet or depends on what comes up, "
     "and give one that sends, submits, pays or deletes a reply of its own, "
     + _FAST_REST
