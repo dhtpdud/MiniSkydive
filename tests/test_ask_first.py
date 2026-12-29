@@ -360,7 +360,7 @@ PICTURE = ScreenFrame(_jpeg.getvalue(), 100, 100, bounds=(0, 0, 100, 100))
 
 ANSWERS = {  # what the user says, by the questions that it is a yes to. "own": one in the model's own words
     "send pay delete settings limit own":
-        "응|네.|예|넵|그래|응응|좋아요|맞아요|확인|오케이|해 줘|해 주세요|진행해 주세요|네, 진행해 주세요|네, 그렇게 해 주세요|ㅇㅇ|ㅇㅋ"
+        "응|네.|예|넵|그래|응응|좋아요|맞아요|확인|오케이|해 줘|해 주세요|네, 해도 돼요|해도 됩니다|진행해 주세요|네, 진행해 주세요|네, 그렇게 해 주세요|ㅇㅇ|ㅇㅋ"
         "|어, 그래.|음, 네.|아, 네.|아 예|어, 응|Yes.|ok|go ahead|Sure, please|Uh, yes.|Umm, ok|好的|是的|嗯，好的|可以|确认",
     "send pay own": "보내|보내 줘|네, 보내 주세요.|어, 보내 줘.|아 네 보내 주세요|지금 보내 줘|그대로 보내 줘|네, 이대로 보내 주세요|보내도 돼요|보내도 됩니다|yes, send it",
     "send own": "보내세요|전송|전송해 주세요|네, 전송해 주세요|Send!|发送|好的，发送|嗯，发送",
@@ -371,7 +371,7 @@ ANSWERS = {  # what the user says, by the questions that it is a yes to. "own": 
     "no": "아니|아니요.|아뇨|어, 아뇨|어 아니|음 하지 마|음, 사지 마|취소|취소해 주세요|아니, 하지 마|보내지 마|지우지 마|안 보내|안 돼요"
           "|No.|cancel|don't|Uh, no|No, don't send it|not now|不要|嗯，不要|不是|否|取消|别发",
     "": "|음|어...|음, 음|嗯|嗯嗯|uh|Um...|uh-huh|응?|네？|Yes?!|더 써도 돼?"
-        "|지금|바로|그대로|네, 지금|계속|먼저 보여 줘|어 지금 보내지 마|안 보내도 돼|안 사도 돼|주문 취소해 줘|지우면 안 돼|바꾸지 마"
+        "|지금|바로|그대로|네, 지금|계속|먼저 보여 줘|어 지금 보내지 마|안 해도 돼|해도 돼?|안 보내도 돼|안 사도 돼|주문 취소해 줘|지우면 안 돼|바꾸지 마"
         "|아예|아예 보내지 마|아네|아 그래|아니면 삭제해|어서 보내|어제 보내|어떻게 해|음식 보내|음식 사 줘|어묵 사 줘"
         "|내일 보내 줘|보내기 전에 보여 줘|아니 내일 보내|응 근데 7시로 바꿔|어 근데 7시로 바꿔|엄마한테 보내 줘|고쳐 써 줘|더 써 줘|확인해 줘|그래서"
         "|지금 주문하세요|지금 바로 결제하세요|결제 내역|전송 완료|멈춰|yesterday|no problem|send it tomorrow|buy now|please don't|pay attention|umbrella"

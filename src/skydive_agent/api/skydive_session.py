@@ -104,7 +104,7 @@ _STOP_PHRASE_RE = re.compile(
 )
 _AGAIN_RE = re.compile(r"더|다시|again|more|再")  # said after a quick action, this wants it once more
 # What answers a question of `ask`, said or typed on its own: without spaces and punctuation, in small letters
-_YES = "응|네|넵|예|그래|그래요|좋아|좋아요|맞아|맞아요|확인(?!해)|오케이|해|해요|해줘|해줘요|해주세요|진행해|진행해줘|진행해주세요|그렇게해|그렇게해줘|그렇게해주세요|ㅇㅇ|ㅇㅋ|yes|yeah|yep|sure|ok|okay|goahead|doit|please|confirm|好|好的|是|是的|可以|行|对|确认"
+_YES = "응|네|넵|예|그래|그래요|좋아|좋아요|맞아|맞아요|확인(?!해)|오케이|해|해요|해줘|해줘요|해주세요|해도돼|해도돼요|해도됩니다|진행해|진행해줘|진행해주세요|그렇게해|그렇게해줘|그렇게해주세요|ㅇㅇ|ㅇㅋ|yes|yeah|yep|sure|ok|okay|goahead|doit|please|confirm|好|好的|是|是的|可以|行|对|确认"
 _YES_FOR = {
     "send": "보내|보내요|보내줘|보내줘요|보내주세요|보내세요|보내도돼|전송|전송해|전송해줘|send|sendit|发送|发吧|发",
     "pay": "결제해|결제해줘|결제해주세요|결제하세요|결제해도돼|구매해|구매해줘|주문해|주문해줘|사|사줘|송금해|송금해줘|이체해|입금해|보내|보내줘|pay|payit|sendit|buy|buyit|order|orderit|支付|付款|购买",
