@@ -404,6 +404,15 @@ class TaskLoopTest {
         advanceUntilIdle()
         assertEquals(listOf("click 1 5", "click 2 5"), executed)
         assertTrue(replyBefore, replyBefore.endsWith(SkydiveMobileBrain.CUT_NOTE))
+
+        executed.clear()
+        actionCalls.clear()
+        acts = { n -> if (n == 1) "click 500 3$CUT_OFF" else "done \"끝\"" }
+        plans = { verdict(next = true, plan = "Tap it") }
+        brain().onUserUtterance("그것도 눌러 줘")
+        advanceUntilIdle()
+        assertEquals("also if it is the only one", emptyList<String>(), executed)
+        assertTrue("$spoken", actionCalls.size > 1 && spoken.none { "click" in it })
     }
 
     @Test

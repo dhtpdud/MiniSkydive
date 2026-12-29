@@ -1098,9 +1098,10 @@ class SkydiveMobileBrain(
         val reply = withContext(ioDispatcher) {
             transport.streamAction(llm, messages, onThought) { chunk -> if (chunk == CUT_OFF) cut = true else take(parser.feed(chunk)) }
         }.trim()
-        // Its last line may be half a command. The next reply goes on from there, if this one has got anywhere.
-        if (cut && commands.isNotEmpty()) return commands to "$reply\n$CUT_NOTE"
-        take(parser.flush())
+        val rest = parser.flush()
+        // It may be half a command. Alone it is not shown to the model either, or it would be taken for an answer in prose.
+        if (cut && (commands.isNotEmpty() || rest.isNotEmpty())) return commands to if (commands.isEmpty()) CUT_NOTE else "$reply\n$CUT_NOTE"
+        take(rest)
         return commands to reply
     }
 
@@ -1324,7 +1325,8 @@ class SkydiveMobileBrain(
         val LOOKUP_VERBS = setOf("open_skill", "find_old") // the model needs their result before it can go on
         val NOTE_VERBS = LOOKUP_VERBS + setOf("remember", "forget", "move_old", "quick_open")
         const val MAX_PLAYED = 5
-        const val CUT_NOTE = "# Your reply was too long and was cut off here: its last line was NOT carried out."
+        const val CUT_NOTE = "# Your reply was too long and was cut off here, so its last command may NOT have been carried out: see the previous action. " +
+            "Divide a long text among several commands."
         const val SCREEN_CHANGED = 0.02 // less may be only a key's highlight, or the digits it has typed
         val OPENING_VERBS = setOf("open_app", "open_url")
         val STROKES = setOf("stroke", "circle", "ellipse")
