@@ -123,33 +123,42 @@ def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, level
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
-def test_a_long_list_is_read_in_part_and_everything_beside_it_first():
+def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_first():
     """As its program stands still for each row."""
+    asked = []
+
     def element(kind, name, *parts):
         made = [element(*part) for part in parts]
         for one, after in zip(made, made[1:]):
             one["next"] = after
-        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: "Win32", uia._BOUNDS: (0, 0, 9, 9), "first": made and made[0]}
-
-    asked = []
+        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: "Win32", uia._BOUNDS: (0, 0, 9, 9), uia._EXPANDED: bool(made),
+                uia._OFFSCREEN: name.startswith("far"), "first": made and made[0]}
 
     def step(method, _, at, __):
         asked.append(at)
         return at.get("first" if method is uia._first_child else "next")
 
-    reader, rows = uia._Reader.__new__(uia._Reader), [(uia._ITEM, f"row {n}", (uia._TEXT, "a column")) for n in range(500)]
+    reader = uia._Reader.__new__(uia._Reader)
     reader.walker = reader.cache = None
     reader._get = lambda element, prop: element.get(prop)
-    window = element(50032, "window", (50008, "", *rows), (50033, "", (uia._FIELD, "name"), (uia._FIELD, "password")), (50000, "OK"))
 
-    def read(typed, until=float("inf")):
-        found, missing = reader._step_by_step(SimpleNamespace(get=step), window, 7, typed, until, 20)
+    def read(typed, *parts, until=float("inf")):
+        asked.clear()
+        found, missing = reader._step_by_step(SimpleNamespace(get=step), element(50032, "window", *parts), 7, typed, until, 30)
         return [c.name for c in found], missing
 
-    assert read(True) == (["name", "password"], 1)
-    names, missing = read(False)
-    assert names[:2] == ["row 0", "row 1"] and names[-3:] == ["name", "password", "OK"] and missing == 1  # in the order of the window
-    assert len(asked) < 70 and read(True, 0.0) == ([], 2)
+    def rows(*names):
+        return 50008, "", *((uia._ITEM, name, (uia._TEXT, "a column"), (uia._TEXT, "another")) for name in names)
+
+    far = [f"far {n}" for n in range(500)]
+    beside = (50033, "", (uia._FIELD, "name"), (uia._FIELD, "password")), (50000, "OK")
+    assert read(False, rows("a", "b", *far), *beside) == (["a", "b", "name", "password", "OK"], 0) and len(asked) < 20
+    assert read(True, rows("a", "b", *far), *beside) == (["name", "password"], 0) and len(asked) < 20
+    assert read(False, rows(*far, "a"), *beside) == (["name", "password", "OK"], 1) and len(asked) < 50
+    assert read(True, (50023, "", *((50024, name) for name in far)), *beside) == (["name", "password"], 0)
+    assert read(True, rows("a"), *beside, until=0.0) == ([], 2)
+    assert read(True, (50008, "", (uia._ITEM, "", (uia._FIELD, "to be renamed")), (uia._ITEM, "", (uia._FIELD, "this too"))))[0] == ["to be renamed", "this too"]
+    assert read(False, (50023, "", (50002, "open", (50002, "in it"))))[0] == ["open", "in it"]  # a tree with checkboxes
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

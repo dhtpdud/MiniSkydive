@@ -12,7 +12,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from ctypes import wintypes
@@ -67,7 +67,8 @@ class Window:
 
 _FIELD, _DOCUMENT = 50004, 50030
 _TYPED = (50003, _FIELD, 50016, _DOCUMENT)
-_ITEM, _TEXT, _NODE, _CUSTOM = 50007, 50020, 50024, 50025  # node: of a tree
+_ITEM, _TEXT, _CUSTOM = 50007, 50020, 50025
+_ROWS = (50002, _ITEM, 50024, _CUSTOM)  # checkbox, as in some trees, and tree item
 _LISTS = (50008, 50023, 50028, 50036)  # list, tree, data grid, table
 _WITHOUT_PARTS = (50000, 50002, 50006, 50013, _TEXT)  # button, checkbox, image, radio
 _KINDS = {
@@ -84,7 +85,7 @@ _READ = (_RUNTIME_ID, _BOUNDS, _PID, _TYPE, _NAME, _ENABLED, _HELP, _PASSWORD, _
 _VT_I4, _VT_R8, _VT_BSTR, _VT_BOOL, _VT_ARRAY = 3, 5, 8, 11, 0x2000
 _MOST = 2000  # controls of one window
 BROWSERS = ("Chrome_WidgetWin_", "MozillaWindowClass")  # Edge and Electron apps too
-_ROWS_PER_S = 240  # steps in lists for each second that a reading may take. Not by the clock, or no two readings would be alike
+_ROWS_PER_S = 400  # steps in lists for each second that a reading may take. Not by the clock, or no two readings would be alike
 _SPARE_S = 0.02  # so long before its caller gives up a reading ends with what it has
 _PTR = ctypes.c_void_p
 _OUT = ctypes.POINTER(_PTR)
@@ -284,8 +285,10 @@ class _Reader:
         Asked for all at once, a native program stands still until it has told every row: seconds for 1,000, minutes for 200,000.
         """
         found: list[tuple[tuple[int, ...], Control]] = []  # with the way to each, which is the order of the window
-        todo: deque[Any] = deque([(None, element, (), False)])
+        # The step to it, from where, the way there, and the step to the next row if it is the first column of one
+        todo: deque[Any] = deque([(None, element, (), None)])
         in_lists: deque[Any] = deque()
+        seen: Counter[tuple[int, ...]] = Counter()  # rows in sight
         missing = 0
         while here := todo or in_lists:
             in_list = here is in_lists
@@ -293,30 +296,46 @@ class _Reader:
             if rows < 0 or time.monotonic() > until:
                 missing = max(missing, 1 if in_list else 2)
                 break
-            step, element, way, column = here.popleft()
+            step, element, way, row = here.popleft()
             try:
                 if step and not (element := refs.get(step, self.walker, element, self.cache)):
                     continue
-                kind, framework, unseen = (self._get(element, prop) for prop in (_TYPE, _FRAMEWORK, _OFFSCREEN))
-                native = framework in ("Win32", "WinForm")
-                if way and not (column and kind == _TEXT):  # Then the others are texts too
-                    here.append((_next_sibling, element, (*way[:-1], way[-1] + 1), column))
-                if in_list and (kind == _NODE and native and typed or kind == _CUSTOM and unseen and not typed):
-                    pass  # There is nothing in it. The field in which a node is renamed belongs to the tree
-                elif framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
-                    missing = max(missing, 1)  # It goes through all rows to find those in sight
+                kind, framework, handle, unseen = (self._get(element, prop) for prop in (_TYPE, _FRAMEWORK, _HANDLE, _OFFSCREEN))
+                drawn = in_list and not handle and framework in ("Win32", "WinForm", "")  # by a native list: a row or a part of one
+                a_row, columns = drawn and kind in _ROWS, drawn and framework and kind == _ITEM
+                if drawn and framework and kind == _TEXT:
+                    continue  # The other columns are texts too
+                if typed and row:
+                    here.append(row)  # Its rows can be renamed, so each begins with a field
+                if a_row and typed and not columns:
+                    continue  # The field in which one is edited comes before all rows
+                if a_row and not typed:
+                    seen[way[:-1]] += not unseen
+                    if unseen and seen[way[:-1]] > 1:  # one may be the header
+                        continue  # All others are further down
+                after = way and (_next_sibling, element, (*way[:-1], way[-1] + 1), None)
+                if after and not (typed and columns):
+                    here.append(after)
+                if framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
+                    # It goes through all rows to find those in sight.
+                    # shortcut: a QListView does not tell how many it has, ask less often if one of 50,000 (0.5 s) matters to anybody
+                    missing = max(missing, 1)
                 # WPF goes on working meanwhile, web pages and the lists of Explorer know only the rows in sight or tell them from memory,
                 # and the rows of a WinForms table are small
                 elif framework in ("WPF", "XAML", "Chrome", "Gecko", "InternetExplorer") or (
-                        kind in _LISTS if framework in ("DirectUI", "Qt") else in_list and kind == _CUSTOM):
+                        kind in _LISTS if framework in ("DirectUI", "Qt") else in_list and kind == _CUSTOM and not unseen):
                     found += (((*way, n), control) for n, control in enumerate(self._at_once(element, window, typed)))
                 else:
                     if (kind in _TYPED or self._get(element, _PASSWORD) if typed else not unseen) and (
                             control := self._control(element, window, any_kind=typed)):
                         found.append((way, control))
-                    # A label or a picture can be the background of a login
-                    if kind not in _WITHOUT_PARTS or framework == "Qt" or ctypes.windll.user32.GetWindow(wintypes.HWND(self._get(element, _HANDLE) or 0), 5):
-                        (in_lists if kind in _LISTS else here).append((_first_child, element, (*way, 0), native and kind == _ITEM))
+                    if a_row:
+                        inside = columns and (typed or not unseen) or self._get(element, _EXPANDED) == 1
+                    else:  # A label or a picture can be the background of a login
+                        inside = kind not in _WITHOUT_PARTS or framework == "Qt" or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
+                            wintypes.HWND(handle or 0), 5)
+                    if inside:
+                        (in_lists if kind in _LISTS else here).append((_first_child, element, (*way, 0), columns and after))
             except OSError:  # It has just gone, and with it the way to what comes after it
                 missing = max(missing, 1 if in_list else 2)
         return [control for _, control in sorted(found, key=lambda one: one[0])], missing
