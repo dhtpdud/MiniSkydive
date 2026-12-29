@@ -169,7 +169,7 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
     framework = ""  # Not one of Windows' own lists: any row can hold a field
     assert read(True, (50008, "", (uia._ITEM, "a"), (uia._ITEM, "b", (uia._FIELD, "password"))))[0] == ["password"]
     framework = "Qt"  # tells all that is in a part as quickly as one
-    assert read(True, *beside)[0] == ["name", "password"] and len(asked) == 1  # whether anything is in the button
+    assert read(True, *beside)[0] == ["name", "password"] and not asked
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

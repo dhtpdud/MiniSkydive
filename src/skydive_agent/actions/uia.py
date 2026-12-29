@@ -337,7 +337,7 @@ class _Reader:
                     if a_row:
                         inside = columns and (typed or not unseen) or self._get(element, _EXPANDED) == 1
                     else:  # A label or a picture can be the background of a login
-                        inside = kind not in _WITHOUT_PARTS or framework == "Qt" or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
+                        inside = kind not in _WITHOUT_PARTS or framework == "Qt" and kind != 50000 or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
                             wintypes.HWND(handle or 0), 5)
                     if framework == "Qt" and kind not in _WITHOUT_PARTS:  # tells all of them as quickly as one
                         here.extend((None, part, (*way, n), None, False) for n, part in enumerate(
