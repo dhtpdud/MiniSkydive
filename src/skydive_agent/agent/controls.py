@@ -13,7 +13,7 @@ from typing import Any
 
 from ..actions import uia
 from ..actions import windows_executor as win
-from ..actions.uia import Control
+from ..actions.uia import Control, Part
 from ..types import ScreenFrame
 
 _Rect = tuple[int, int, int, int]  # x, y, width, height
@@ -175,7 +175,7 @@ def find(control: Control, is_own: Callable[[int], bool]) -> Control | str:
             return "its app does not answer, so its place is not known: use `click X Y`"
         here = next((c for c in everything if c.id == control.id), None)
         if here is None:
-            return "it is gone"
+            return "it is gone, or far down in a long list: use `click X Y`" if isinstance(everything, Part) else "it is gone"
         # A window of another task steps aside when it is this one's turn
         if uia.now(here, budget_s=READ_S) is None and ((over := uia.at(*here.center)) is None or is_own(over.window)):
             return "something else lies over the middle of it: use `click X Y`, or close that first"

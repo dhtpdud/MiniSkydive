@@ -537,7 +537,7 @@ class Undo:
         if there is None or did.desk.program(there.pid) in quick_actions._TERMINALS or secret_cover._class(there) == "ConsoleWindowClass":
             return True  # it does not tell what runs in it
         found, written = uia.read(did.window, budget_s=1.0), uia.typed(did.window, budget_s=1.0)  # the second: also what is scrolled away
-        if found is None or written is None:
+        if found is None or written is None or isinstance(written, uia.Part):
             return True
         found = [c for c in found if c.window == did.window]
         # Lists and number fields mostly hold something from the start

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,6 +33,7 @@ def window():
                        "text": ("EDIT", "Hello", 0x50810000, 100), "secret": ("EDIT", "geheim", 0x50810020, 140),
                        "list": ("LISTBOX", "", 0x50810100, 180)}.items():
         made[name] = add(*args, top)
+    add("EDIT", "In a label", 0x50810000, 0, add("STATIC", "Login", 0x50000000, 280, top))
     user.SendMessageW(w.HWND(made["list"]), 0x180, 0, ctypes.c_wchar_p("Row"))  # LB_ADDSTRING
     ready.set()
     msg = w.MSG()
@@ -43,7 +45,7 @@ ready.wait(5)
 '''
 _READS = _WINDOW + r'''
 found = {c.name or c.value or "secret": c for c in uia.read(made["top"], budget_s=10)}
-fields = uia.read(made["top"], fields=True, budget_s=10)
+fields = uia.typed(made["top"], budget_s=10)
 send = found["보내기"]
 user.MoveWindow(w.HWND(made["send"]), 20, 250, 300, 26, True)
 moved = [c for c in uia.read(made["top"], budget_s=10) if c.id == send.id]
@@ -73,7 +75,7 @@ def test_a_real_window_tells_its_controls_but_no_password():
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "PYTHONIOENCODING": "utf-8"})
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.splitlines()[-1]) == {
-        "send": ["button", True, [300, 26]], "off": False, "secret": [True, ""], "fields": ["Hello", ""], "down": 230}
+        "send": ["button", True, [300, 26]], "off": False, "secret": [True, ""], "fields": ["Hello", "", "In a label"], "down": 230}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
@@ -118,6 +120,36 @@ def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, level
 
     asked_for = Gone()
     assert [c.name for c in reader._outwards(refs, first, 7, levels)] == ["Row"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_a_long_list_is_read_in_part_and_everything_beside_it_first():
+    """As its program stands still for each row."""
+    def element(kind, name, *parts):
+        made = [element(*part) for part in parts]
+        for one, after in zip(made, made[1:]):
+            one["next"] = after
+        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: "Win32", uia._BOUNDS: (0, 0, 9, 9), "first": made and made[0]}
+
+    asked = []
+
+    def step(method, _, at, __):
+        asked.append(at)
+        return at.get("first" if method is uia._first_child else "next")
+
+    reader, rows = uia._Reader.__new__(uia._Reader), [(uia._ITEM, f"row {n}", (uia._TEXT, "a column")) for n in range(500)]
+    reader.walker = reader.cache = None
+    reader._get = lambda element, prop: element.get(prop)
+    window = element(50032, "window", (50008, "", *rows), (50033, "", (uia._FIELD, "name"), (uia._FIELD, "password")), (50000, "OK"))
+
+    def read(typed, until=float("inf")):
+        found, missing = reader._step_by_step(SimpleNamespace(get=step), window, 7, typed, until, 20)
+        return [c.name for c in found], missing
+
+    assert read(True) == (["name", "password"], 1)
+    names, missing = read(False)
+    assert names[:2] == ["row 0", "row 1"] and names[-3:] == ["name", "password", "OK"] and missing == 1  # in the order of the window
+    assert len(asked) < 70 and read(True, 0.0) == ([], 2)
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

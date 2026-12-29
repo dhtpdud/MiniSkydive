@@ -11,6 +11,8 @@ import ctypes
 import re
 import sys
 import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from ctypes import wintypes
@@ -46,6 +48,14 @@ class Control:
         return x + w // 2, y + h // 2
 
 
+class Part(list[Control]):
+    """Not everything: most of the rows of a long list are missing, and nothing else."""
+
+
+class Late(Part):
+    """The time was over, or something did not answer: anything may be missing."""
+
+
 @dataclass(frozen=True)
 class Window:
     """An open window that is not minimized. `bounds` as those of a `Control`."""
@@ -56,6 +66,10 @@ class Window:
 
 
 _FIELD, _DOCUMENT = 50004, 50030
+_TYPED = (50003, _FIELD, 50016, _DOCUMENT)
+_ITEM, _TEXT, _NODE, _CUSTOM = 50007, 50020, 50024, 50025  # node: of a tree
+_LISTS = (50008, 50023, 50028, 50036)  # list, tree, data grid, table
+_WITHOUT_PARTS = (50000, 50002, 50006, 50013, _TEXT)  # button, checkbox, image, radio
 _KINDS = {
     50000: "button", 50002: "checkbox", 50003: "combobox", _FIELD: "field", 50005: "link", 50007: "listitem", 50011: "menuitem",
     50013: "radio", 50015: "slider", 50016: "spinner", 50019: "tab", 50024: "treeitem", 50029: "row", _DOCUMENT: "field",
@@ -63,11 +77,15 @@ _KINDS = {
 }
 _RUNTIME_ID, _BOUNDS, _PID, _TYPE, _NAME, _ENABLED, _HELP, _PASSWORD, _OFFSCREEN = (
     30000, 30001, 30002, 30003, 30005, 30010, 30013, 30019, 30022)
-_CAN_INVOKE, _VALUE, _READ_ONLY, _EXPANDED, _SELECTED, _TOGGLED = 30031, 30045, 30046, 30070, 30079, 30086
+_HANDLE, _FRAMEWORK, _CAN_INVOKE, _VALUE, _READ_ONLY, _LENGTH, _EXPANDED, _SELECTED, _TOGGLED = (
+    30020, 30024, 30031, 30045, 30046, 30062, 30070, 30079, 30086)
 _READ = (_RUNTIME_ID, _BOUNDS, _PID, _TYPE, _NAME, _ENABLED, _HELP, _PASSWORD, _CAN_INVOKE, _VALUE, _READ_ONLY, _EXPANDED,
-         _SELECTED, _TOGGLED, _OFFSCREEN)
+         _SELECTED, _TOGGLED, _OFFSCREEN, _HANDLE, _FRAMEWORK, _LENGTH)
 _VT_I4, _VT_R8, _VT_BSTR, _VT_BOOL, _VT_ARRAY = 3, 5, 8, 11, 0x2000
 _MOST = 2000  # controls of one window
+BROWSERS = ("Chrome_WidgetWin_", "MozillaWindowClass")  # Edge and Electron apps too
+_ROWS_PER_S = 240  # steps in lists for each second that a reading may take. Not by the clock, or no two readings would be alike
+_SPARE_S = 0.02  # so long before its caller gives up a reading ends with what it has
 _PTR = ctypes.c_void_p
 _OUT = ctypes.POINTER(_PTR)
 # Of fields that show what they hold, such as after "show password"
@@ -117,6 +135,8 @@ _transaction_timeout = _method(63, wintypes.DWORD)
 _find_all = _method(8, ctypes.c_int, _PTR, _PTR, _OUT)
 _updated = _method(9, _PTR, _OUT)
 _property = _method(12, ctypes.c_int, ctypes.POINTER(_Variant))
+_first_child = _method(10, _PTR, _PTR, _OUT)
+_next_sibling = _method(12, _PTR, _PTR, _OUT)
 _parent = _method(9, _PTR, _PTR, _OUT)
 _length = _method(3, ctypes.POINTER(ctypes.c_int))
 _element = _method(4, ctypes.c_int, _OUT)
@@ -180,10 +200,8 @@ class _Reader:
         shown = when(_OFFSCREEN, _VT_BOOL, 0)
         secret = when(_PASSWORD, _VT_BOOL, -1)
         usable = any_of([*(when(_TYPE, _VT_I4, kind) for kind in _KINDS), when(_CAN_INVOKE, _VT_BOOL, -1), secret])
-        fields = any_of([when(_TYPE, _VT_I4, _FIELD), secret])
         self.usable = forever.get(_both, self.automation, shown, usable)
-        self.fields = forever.get(_both, self.automation, shown, fields)
-        self.typed = any_of([*(when(_TYPE, _VT_I4, kind) for kind in (50003, 50016, _DOCUMENT)), fields])
+        self.typed = any_of([*(when(_TYPE, _VT_I4, kind) for kind in _TYPED), secret])
 
     def _get(self, element: Any, prop: int) -> Any:
         got = _Variant()
@@ -232,26 +250,76 @@ class _Reader:
             enabled=self._get(element, _ENABLED) is not False, password=secret, value=value, state=state, window=window,
             shown=self._get(element, _OFFSCREEN) is not True)
 
-    def read(self, windows: list[int], fields: bool, typed: bool = False) -> list[Control]:
+    def read(self, windows: list[int], typed: bool, until: float, rows: int) -> list[Control]:
+        """`rows`: steps in the lists of each window."""
         found: dict[str, Control] = {}
+        missing = 0
         for window in windows:
             with _Refs() as refs:
                 try:
-                    root = refs.get(_element_from_handle, self.automation, window, self.cache)
-                    which = self.typed if typed else self.fields if fields else self.usable
-                    every = root and refs.get(_find_all, root, 7, which, self.cache)
-                    if not every:
-                        continue
-                    count = ctypes.c_int()
-                    _length(every, ctypes.byref(count))
-                    for i in range(min(count.value, _MOST)):
-                        with _Refs() as one:
-                            control = self._control(one.get(_element, every, i), window, any_kind=typed)
-                        if control:
+                    if root := refs.get(_element_from_handle, self.automation, window, self.cache):
+                        controls, less = (self._at_once(root, window, typed), 0) if _class(window).startswith(BROWSERS) else (
+                            self._step_by_step(refs, root, window, typed, until, rows))
+                        missing = max(missing, less)
+                        for control in controls:
                             found.setdefault(control.id, control)
                 except OSError:  # Closed just now, or it does not answer: the others may still
+                    missing = 2 if typed else missing
+        return (list, Part, Late)[missing](found.values())
+
+    def _at_once(self, element: Any, window: int, typed: bool) -> list[Control]:
+        controls = []
+        with _Refs() as refs:
+            if every := refs.get(_find_all, element, 7, self.typed if typed else self.usable, self.cache):
+                count = ctypes.c_int()
+                _length(every, ctypes.byref(count))
+                for i in range(min(count.value, _MOST)):
+                    with _Refs() as one:
+                        controls.append(self._control(one.get(_element, every, i), window, any_kind=typed))
+        return [c for c in controls if c]
+
+    def _step_by_step(self, refs: _Refs, element: Any, window: int, typed: bool, until: float, rows: int) -> tuple[list[Control], int]:
+        """The same with a question for each element, the insides of lists last, and what is missing: 0 = nothing, 1 = rows, 2 = more.
+
+        Asked for all at once, a native program stands still until it has told every row: seconds for 1,000, minutes for 200,000.
+        """
+        found: list[tuple[tuple[int, ...], Control]] = []  # with the way to each, which is the order of the window
+        todo: deque[Any] = deque([(None, element, (), False)])
+        in_lists: deque[Any] = deque()
+        missing = 0
+        while here := todo or in_lists:
+            in_list = here is in_lists
+            rows -= in_list
+            if rows < 0 or time.monotonic() > until:
+                missing = max(missing, 1 if in_list else 2)
+                break
+            step, element, way, column = here.popleft()
+            try:
+                if step and not (element := refs.get(step, self.walker, element, self.cache)):
                     continue
-        return list(found.values())
+                kind, framework, unseen = (self._get(element, prop) for prop in (_TYPE, _FRAMEWORK, _OFFSCREEN))
+                native = framework in ("Win32", "WinForm")
+                if way and not (column and kind == _TEXT):  # Then the others are texts too
+                    here.append((_next_sibling, element, (*way[:-1], way[-1] + 1), column))
+                if in_list and (kind == _NODE and native and typed or kind == _CUSTOM and unseen and not typed):
+                    pass  # There is nothing in it. The field in which a node is renamed belongs to the tree
+                elif framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
+                    missing = max(missing, 1)  # It goes through all rows to find those in sight
+                # WPF goes on working meanwhile, web pages and the lists of Explorer know only the rows in sight or tell them from memory,
+                # and the rows of a WinForms table are small
+                elif framework in ("WPF", "XAML", "Chrome", "Gecko", "InternetExplorer") or (
+                        kind in _LISTS if framework in ("DirectUI", "Qt") else in_list and kind == _CUSTOM):
+                    found += (((*way, n), control) for n, control in enumerate(self._at_once(element, window, typed)))
+                else:
+                    if (kind in _TYPED or self._get(element, _PASSWORD) if typed else not unseen) and (
+                            control := self._control(element, window, any_kind=typed)):
+                        found.append((way, control))
+                    # A label or a picture can be the background of a login
+                    if kind not in _WITHOUT_PARTS or framework == "Qt" or ctypes.windll.user32.GetWindow(wintypes.HWND(self._get(element, _HANDLE) or 0), 5):
+                        (in_lists if kind in _LISTS else here).append((_first_child, element, (*way, 0), native and kind == _ITEM))
+            except OSError:  # It has just gone, and with it the way to what comes after it
+                missing = max(missing, 1 if in_list else 2)
+        return [control for _, control in sorted(found, key=lambda one: one[0])], missing
 
     def under(self, x: int, y: int) -> list[Control]:
         """What is at a point, from the innermost part outwards."""
@@ -345,6 +413,12 @@ def _marked(window: int) -> bool:
     return bool(ctypes.windll.user32.GetPropW(wintypes.HWND(window), win._OVERLAY_PROP))  # type: ignore[attr-defined]
 
 
+def _class(window: int) -> str:
+    name = ctypes.create_unicode_buffer(32)
+    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 32)  # type: ignore[attr-defined]
+    return name.value
+
+
 def _pid(window: int) -> int:
     pid = wintypes.DWORD()
     ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))  # type: ignore[attr-defined]
@@ -399,17 +473,25 @@ def _with_popups(window: int) -> list[int]:
     return [window]  # The desktop
 
 
-def read(window: int | None = None, *, fields: bool = False, budget_s: float = 0.3) -> list[Control] | None:
+def _read(windows: Callable[[], list[int]], typed: bool, budget_s: float) -> list[Control] | None:
+    until = time.monotonic() + budget_s - _SPARE_S
+    return _ask(lambda reader: reader.read(windows(), typed, until, round(_ROWS_PER_S * budget_s)), budget_s)
+
+
+def read(window: int | None = None, *, budget_s: float = 0.3) -> list[Control] | None:
     """The controls on the screen that can be used, of the front window or the given one with its open menus, in the order
-    of the window. `fields`: only what is typed into, which is much quicker. None = not known.
+    of the window. `Part`: only the first rows of a long list. None = not known, or not in time.
     """
     window = window or front_window()
-    return _ask(lambda reader: reader.read(_with_popups(window), fields), budget_s) if window else None
+    found = _read(lambda: _with_popups(window), False, budget_s) if window else None
+    return None if isinstance(found, Late) else found
 
 
 def typed(window: int, *, budget_s: float = 0.3) -> list[Control] | None:
-    """All that is typed into in this one window, also what is scrolled out of sight, and its web pages (of kind "text"). None = not known."""
-    return _ask(lambda reader: reader.read([window], True, typed=True), budget_s)
+    """All that is typed into in this one window, also what is scrolled out of sight, and its web pages (of kind "text"). `Part` and
+    `Late`: not all of it. None = not known.
+    """
+    return _read(lambda: [window], True, budget_s)
 
 
 def at(x: int, y: int, *, budget_s: float = 0.2) -> Control | None:
