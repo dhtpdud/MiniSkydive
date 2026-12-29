@@ -123,7 +123,7 @@ def test_the_place_is_not_the_one_that_comes_with_the_control(monkeypatch, level
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
-def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_first():
+def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_first(monkeypatch):
     """As its program stands still for each row."""
     asked = []
 
@@ -131,16 +131,19 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
         made = [element(*part) for part in parts]
         for one, after in zip(made, made[1:]):
             one["next"] = after
-        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: "Win32", uia._BOUNDS: (0, 0, 9, 9), uia._EXPANDED: bool(made),
-                uia._OFFSCREEN: name.startswith("far"), "first": made and made[0]}
+        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: framework, uia._BOUNDS: (0, 0, 9, 9), uia._EXPANDED: bool(made),
+                uia._OFFSCREEN: name.startswith("far"), "first": made and made[0], "parts": made}
 
     def step(method, _, at, __):
         asked.append(at)
-        return at.get("first" if method is uia._first_child else "next")
+        return at if method is uia._element_from_handle else at.get("first" if method is uia._first_child else "next")
 
     reader = uia._Reader.__new__(uia._Reader)
-    reader.walker = reader.cache = None
+    reader.walker = reader.cache = reader.automation = reader.no_button = None
     reader._get = lambda element, prop: element.get(prop)
+    reader._all = lambda refs, element, scope, which: element["parts"]
+    framework, windows = "Win32", []
+    monkeypatch.setattr(uia, "_windows_in", lambda window: windows)
 
     def read(typed, *parts, until=float("inf")):
         asked.clear()
@@ -160,6 +163,13 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
     assert read(True, rows("a"), *beside, until=0.0) == ([], 2)
     assert read(True, (50008, "", (uia._ITEM, "", (uia._FIELD, "to be renamed")), (uia._ITEM, "", (uia._FIELD, "this too"))))[0] == ["to be renamed", "this too"]
     assert read(False, (50023, "", (50002, "open", (50002, "in it"))))[0] == ["open", "in it"]  # a tree with checkboxes
+    windows.append(element(uia._FIELD, "being typed"))
+    real, reader._get = reader._get, lambda element, prop: 5 if prop == uia._HANDLE and element.get(uia._NAME) == "the list" else real(element, prop)
+    assert read(True, (50008, "the list", *((uia._ITEM, name) for name in far)))[0] == ["being typed"]
+    framework = ""  # Not one of Windows' own lists: any row can hold a field
+    assert read(True, (50008, "", (uia._ITEM, "a"), (uia._ITEM, "b", (uia._FIELD, "password"))))[0] == ["password"]
+    framework = "Qt"  # tells all that is in a part as quickly as one
+    assert read(True, *beside)[0] == ["name", "password"] and len(asked) == 1  # whether anything is in the button
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):

@@ -513,6 +513,14 @@ def test_a_question_of_our_own_is_waited_for_but_not_one_that_hangs(answers):
 
 
 @on_windows
+def test_a_window_that_changed_while_it_was_read_is_read_again_at_once(answers):
+    """Such as the next page of a login."""
+    told = iter([None, uia.Late()])
+    answers[6] = 0, lambda: next(told, [_field(260)])
+    assert not _count(_look_again(), PINK) and 6 not in secret_cover._slow
+
+
+@on_windows
 def test_a_window_that_tells_only_a_part_is_left_alone_for_a_while(answers):
     answers[6] = 0, uia.Late([_field(260)])
     assert not _count(_look_again(), PINK) and 6 in secret_cover._slow

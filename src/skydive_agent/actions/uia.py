@@ -127,9 +127,11 @@ _element_from_point = _method(11, wintypes.POINT, _PTR, _OUT)
 _focused_element = _method(12, _PTR, _OUT)
 _control_walker = _method(14, _OUT)
 _cache_request = _method(20, _OUT)
+_true = _method(21, _OUT)
 _condition = _method(23, ctypes.c_int, _Variant, _OUT)
 _both = _method(25, _PTR, _PTR, _OUT)
 _either = _method(28, _PTR, _PTR, _OUT)
+_not = _method(31, _PTR, _OUT)
 _auto_set_focus = _method(59, wintypes.BOOL)
 _connection_timeout = _method(61, wintypes.DWORD)
 _transaction_timeout = _method(63, wintypes.DWORD)
@@ -202,6 +204,8 @@ class _Reader:
         secret = when(_PASSWORD, _VT_BOOL, -1)
         usable = any_of([*(when(_TYPE, _VT_I4, kind) for kind in _KINDS), when(_CAN_INVOKE, _VT_BOOL, -1), secret])
         self.usable = forever.get(_both, self.automation, shown, usable)
+        self.anything = forever.get(_true, self.automation)
+        self.no_button = forever.get(_not, self.automation, when(_TYPE, _VT_I4, 50000))
         self.typed = any_of([*(when(_TYPE, _VT_I4, kind) for kind in _TYPED), secret])
 
     def _get(self, element: Any, prop: int) -> Any:
@@ -268,16 +272,17 @@ class _Reader:
                     missing = 2 if typed else missing
         return (list, Part, Late)[missing](found.values())
 
+    def _all(self, refs: _Refs, element: Any, scope: int, which: Any) -> list[Any]:
+        """`scope`: 2 = its children, 7 = itself and all that is in it."""
+        every, count = refs.get(_find_all, element, scope, which, self.cache), ctypes.c_int()
+        if every:
+            _length(every, ctypes.byref(count))
+        return [refs.get(_element, every, i) for i in range(min(count.value, _MOST))]
+
     def _at_once(self, element: Any, window: int, typed: bool) -> list[Control]:
-        controls = []
         with _Refs() as refs:
-            if every := refs.get(_find_all, element, 7, self.typed if typed else self.usable, self.cache):
-                count = ctypes.c_int()
-                _length(every, ctypes.byref(count))
-                for i in range(min(count.value, _MOST)):
-                    with _Refs() as one:
-                        controls.append(self._control(one.get(_element, every, i), window, any_kind=typed))
-        return [c for c in controls if c]
+            every = self._all(refs, element, 7, self.typed if typed else self.usable)
+            return [c for one in every if (c := self._control(one, window, any_kind=typed))]
 
     def _step_by_step(self, refs: _Refs, element: Any, window: int, typed: bool, until: float, rows: int) -> tuple[list[Control], int]:
         """The same with a question for each element, the insides of lists last, and what is missing: 0 = nothing, 1 = rows, 2 = more.
@@ -285,8 +290,8 @@ class _Reader:
         Asked for all at once, a native program stands still until it has told every row: seconds for 1,000, minutes for 200,000.
         """
         found: list[tuple[tuple[int, ...], Control]] = []  # with the way to each, which is the order of the window
-        # The step to it, from where, the way there, and the step to the next row if it is the first column of one
-        todo: deque[Any] = deque([(None, element, (), None)])
+        # The step to it, from where, the way there, the step to the next row if it is the first column of one, and whether a native list holds it
+        todo: deque[Any] = deque([(None, element, (), None, False)])
         in_lists: deque[Any] = deque()
         seen: Counter[tuple[int, ...]] = Counter()  # rows in sight
         missing = 0
@@ -296,24 +301,24 @@ class _Reader:
             if rows < 0 or time.monotonic() > until:
                 missing = max(missing, 1 if in_list else 2)
                 break
-            step, element, way, row = here.popleft()
+            step, element, way, row, native = here.popleft()
             try:
                 if step and not (element := refs.get(step, self.walker, element, self.cache)):
                     continue
                 kind, framework, handle, unseen = (self._get(element, prop) for prop in (_TYPE, _FRAMEWORK, _HANDLE, _OFFSCREEN))
-                drawn = in_list and not handle and framework in ("Win32", "WinForm", "")  # by a native list: a row or a part of one
+                drawn = native and not handle  # by the list itself: a row or a part of one
                 a_row, columns = drawn and kind in _ROWS, drawn and framework and kind == _ITEM
+                after = step and way and (_next_sibling, element, (*way[:-1], way[-1] + 1), None, native)
                 if drawn and framework and kind == _TEXT:
                     continue  # The other columns are texts too
                 if typed and row:
                     here.append(row)  # Its rows can be renamed, so each begins with a field
                 if a_row and typed and not columns:
-                    continue  # The field in which one is edited comes before all rows
+                    continue  # No row holds a field, but for the windows below
                 if a_row and not typed:
                     seen[way[:-1]] += not unseen
                     if unseen and seen[way[:-1]] > 1:  # one may be the header
                         continue  # All others are further down
-                after = way and (_next_sibling, element, (*way[:-1], way[-1] + 1), None)
                 if after and not (typed and columns):
                     here.append(after)
                 if framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
@@ -323,7 +328,7 @@ class _Reader:
                 # WPF goes on working meanwhile, web pages and the lists of Explorer know only the rows in sight or tell them from memory,
                 # and the rows of a WinForms table are small
                 elif framework in ("WPF", "XAML", "Chrome", "Gecko", "InternetExplorer") or (
-                        kind in _LISTS if framework in ("DirectUI", "Qt") else in_list and kind == _CUSTOM and not unseen):
+                        kind in _LISTS if framework in ("DirectUI", "Qt") else drawn and kind == _CUSTOM and not unseen):
                     found += (((*way, n), control) for n, control in enumerate(self._at_once(element, window, typed)))
                 else:
                     if (kind in _TYPED or self._get(element, _PASSWORD) if typed else not unseen) and (
@@ -334,8 +339,15 @@ class _Reader:
                     else:  # A label or a picture can be the background of a login
                         inside = kind not in _WITHOUT_PARTS or framework == "Qt" or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
                             wintypes.HWND(handle or 0), 5)
-                    if inside:
-                        (in_lists if kind in _LISTS else here).append((_first_child, element, (*way, 0), columns and after))
+                    if framework == "Qt" and kind not in _WITHOUT_PARTS:  # tells all of them as quickly as one
+                        here.extend((None, part, (*way, n), None, False) for n, part in enumerate(
+                            self._all(refs, element, 2, self.no_button if typed else self.anything)))
+                    elif inside:
+                        its_own = kind in _LISTS and framework in ("Win32", "WinForm")
+                        (in_lists if kind in _LISTS else here).append((_first_child, element, (*way, 0), columns and after, native or its_own))
+                        if typed and its_own and handle:  # The field in which a row is edited is anywhere among the rows, but a window of its own
+                            in_lists.extend((None, part, (*way, 0, n), None, False) for n, child in enumerate(_windows_in(handle))
+                                            if (part := refs.get(_element_from_handle, self.automation, child, self.cache)))
             except OSError:  # It has just gone, and with it the way to what comes after it
                 missing = max(missing, 1 if in_list else 2)
         return [control for _, control in sorted(found, key=lambda one: one[0])], missing
@@ -436,6 +448,20 @@ def _class(window: int) -> str:
     name = ctypes.create_unicode_buffer(32)
     ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 32)  # type: ignore[attr-defined]
     return name.value
+
+
+def _windows_in(window: int) -> list[int]:
+    """Those in sight, without a question to its program."""
+    found: list[int] = []
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+
+    def visit(handle: int, _param: int) -> bool:
+        if user32.IsWindowVisible(wintypes.HWND(handle)):
+            found.append(handle)
+        return True
+
+    user32.EnumChildWindows(wintypes.HWND(window), ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit), 0)  # type: ignore[attr-defined]
+    return found
 
 
 def _pid(window: int) -> int:

@@ -375,14 +375,13 @@ def _read(window: Window, budget_s: float) -> list[Control] | None:
     while True:
         others = uia.busy()  # with a question about another window, which is not the fault of this one
         found = uia.typed(window.handle, budget_s=until - time.monotonic())
-        if isinstance(found, uia.Late) or found is None and time.monotonic() >= until - 0.02:
-            if not others:
-                _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
-        elif found is not None:
+        if found is not None and not isinstance(found, uia.Late):
             _slow.pop(window.handle, None)
-        else:
+        elif time.monotonic() < until - 0.02:  # Such as a page that was replaced meanwhile
             time.sleep(0.02)
             continue
+        elif not others:
+            _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
         return found and type(found)(c for c in found if c.password or c.kind == "text")
 
 
