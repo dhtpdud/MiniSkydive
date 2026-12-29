@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
         Look.use(this, AppPreferences.option(this, "theme"))
         if (Look.isLight) setTheme(androidx.appcompat.R.style.Theme_AppCompat_Light_NoActionBar) // for the dialogs and switches
         super.onCreate(savedInstanceState)
+        wasOpened = true
         if (Look.isGlass) window.run {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
@@ -193,7 +194,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** TVs leave some of these screens out, or answer with a stub that only says so. */
-    private fun openSettings(action: String, data: Uri? = null) {
+    internal fun openSettings(action: String, data: Uri? = null) {
         val screen = Intent(action, data)
         if (screen.resolveActivity(packageManager)?.packageName?.contains("frameworkpackagestubs") == false) return startActivity(screen)
         if (action == Settings.ACTION_ACCESSIBILITY_SETTINGS) {
@@ -420,6 +421,10 @@ class MainActivity : AppCompatActivity() {
     companion object {
         /** On the screen now, so the user may be changing something. */
         var isOpen = false
+            private set
+
+        /** Since the app was started. */
+        var wasOpened = false
             private set
     }
 }

@@ -20,19 +20,25 @@ import android.content.IntentFilter
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.text.format.Formatter
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.core.graphics.drawable.toDrawable
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -53,9 +59,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 class TermuxConnection(private val ui: MainActivity) {
     private val ownPackage = Uri.parse("package:${ui.packageName}")
     private val bar = ProgressBar(ui, null, android.R.attr.progressBarStyleHorizontal)
+    private val code = ImageView(ui).apply { visibility = View.GONE }
     private val dialog = AlertDialog.Builder(ui).setTitle(R.string.termux_title).setMessage(R.string.connecting_termux).setCancelable(false)
-        .setView(FrameLayout(ui).apply {
+        .setView(LinearLayout(ui).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(24), ui.dp(12), ui.dp(24), 0)
+            addView(code, LinearLayout.LayoutParams(ui.dp(170), ui.dp(170)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = ui.dp(12)
+            })
             addView(bar)
         })
         .setPositiveButton(R.string.btn_retry, null).setNeutralButton(R.string.btn_see_termux, null).setNegativeButton(android.R.string.cancel, null)
@@ -98,12 +110,11 @@ class TermuxConnection(private val ui: MainActivity) {
     /** Null when all went well, else what the user has to know. */
     private suspend fun attempt(key: String): String? {
         step(R.string.connecting_termux)
-        if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) return ui.getString(R.string.need_64_bit)
         // Needed only afterwards, but then nobody expects to be asked for it.
-        if (!ui.isTelevision()) allow(R.string.toast_need_overlay, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, ownPackage)) { Settings.canDrawOverlays(ui) }
+        if (!ui.isTelevision()) allow(R.string.toast_need_overlay, Settings.ACTION_MANAGE_OVERLAY_PERMISSION) { Settings.canDrawOverlays(ui) }
         // It comes a little later than the app when both have just been started.
         if (ui.isAccessibilityEnabled()) withTimeoutOrNull(5_000L) { while (MiniSkydiveAccessibilityService.activeInstance == null) delay(LOOK_MS) }
-        allow(R.string.toast_need_accessibility, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), ui.getString(R.string.perm_restricted_tip)) { MiniSkydiveAccessibilityService.activeInstance != null }
+        allow(R.string.toast_need_accessibility, Settings.ACTION_ACCESSIBILITY_SETTINGS, ui.getString(R.string.perm_restricted_tip)) { MiniSkydiveAccessibilityService.activeInstance != null }
         val installed = try {
             signers(ui.packageManager.getPackageInfo(TERMUX, PackageManager.GET_SIGNING_CERTIFICATES))
         } catch (_: PackageManager.NameNotFoundException) {
@@ -120,6 +131,7 @@ class TermuxConnection(private val ui: MainActivity) {
         dialog.setMessage(text)
         bar.visibility = View.VISIBLE
         bar.isIndeterminate = true
+        code.visibility = View.GONE
         dialog.getButton(BUTTON_NEUTRAL).visibility = View.GONE
         dialog.getButton(BUTTON_POSITIVE).run {
             visibility = if (button == null) View.GONE else View.VISIBLE
@@ -149,11 +161,14 @@ class TermuxConnection(private val ui: MainActivity) {
     }
 
     /** Opens the page of the settings where the user can switch on what is missing, and comes back by itself after that. */
-    private suspend fun allow(what: Int, page: Intent, tip: String = "", allowed: () -> Boolean) {
+    private suspend fun allow(what: Int, page: String, tip: String = "", allowed: () -> Boolean) {
         if (allowed()) return
-        fun ask() = open(page).also { if (it) Toast.makeText(ui, what, Toast.LENGTH_LONG).show() }
-        step("${ui.getString(what)}\n\n$tip".trim(), R.string.btn_open_settings) { ask() }
-        if (!ask()) return
+        fun ask() {
+            Toast.makeText(ui, what, Toast.LENGTH_LONG).show()
+            ui.openSettings(page, ownPackage.takeIf { page != Settings.ACTION_ACCESSIBILITY_SETTINGS })
+        }
+        step("${ui.getString(what)}\n\n$tip".trim(), R.string.btn_open_settings, ::ask)
+        ask()
         while (!allowed()) delay(LOOK_MS)
         toFront()
     }
@@ -172,7 +187,8 @@ class TermuxConnection(private val ui: MainActivity) {
     }
 
     private suspend fun installTermux(): String? = coroutineScope {
-        if (ui.cacheDir.usableSpace < NEEDED_BYTES) return@coroutineScope ui.getString(R.string.need_space)
+        val needed = if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) 900_000_000L else 1_500_000_000L // Claude Code for Node is smaller
+        if (ui.cacheDir.usableSpace < needed) return@coroutineScope ui.getString(R.string.need_space, Formatter.formatShortFileSize(ui, needed))
         val downloading = async(Dispatchers.IO) {
             var shown = -1
             TermuxApk.download(ui.cacheDir) { percent ->
@@ -182,7 +198,7 @@ class TermuxConnection(private val ui: MainActivity) {
             }
         }
         // Meanwhile, so that nobody has to wait for it.
-        allow(R.string.termux_allow, Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, ownPackage)) {
+        allow(R.string.termux_allow, Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES) {
             ui.packageManager.canRequestPackageInstalls()
         }
         step(R.string.termux_downloading)
@@ -252,7 +268,8 @@ class TermuxConnection(private val ui: MainActivity) {
         val said = Channel<String>(Channel.UNLIMITED)
         launch(Dispatchers.IO) { while (true) said.send(reports.next() ?: break) }
         try {
-            val command = TermuxSetup.command(key, reports.port) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
+            val noBrowser = Intent(Intent.ACTION_VIEW, Uri.parse("https://claude.ai")).resolveActivity(ui.packageManager) == null
+            val command = TermuxSetup.command(key, reports.port, byPhone = ui.isTelevision() || noBrowser) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
             var report = MiniSkydiveAccessibilityService.activeInstance?.runInTermux(command, TERMUX_START_MS) { said.tryReceive().getOrNull() }
             if (report == null) {
                 paste(command)
@@ -281,6 +298,7 @@ class TermuxConnection(private val ui: MainActivity) {
                     if (have != null && have < size) progress((have * 100 / size).toInt()) else bar.isIndeterminate = true
                 }
                 "open" -> signIn(value)
+                "scan" -> scan(value.substringBefore(' '), value.substringAfter(' ').split('/'))
                 "end" -> return when (value) {
                     "OK" -> null
                     "offline" -> ui.getString(R.string.termux_download_failed)
@@ -303,7 +321,17 @@ class TermuxConnection(private val ui: MainActivity) {
         show()
     }
 
-    /** Where this app cannot type, as before Android 13. */
+    /** The page of login.py, for the user's phone. `rows` of 0 and 1 are its QR code. */
+    private fun scan(address: String, rows: List<String>) {
+        step(ui.getString(R.string.claude_code_scan, address))
+        val size = rows.size + 8 // with the white edge that it needs
+        val image = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565).apply { eraseColor(Color.WHITE) }
+        rows.forEachIndexed { y, row -> row.forEachIndexed { x, dark -> if (dark == '1') image.setPixel(x + 4, y + 4, Color.BLACK) } }
+        code.setImageDrawable(image.toDrawable(ui.resources).apply { isFilterBitmap = false })
+        code.visibility = View.VISIBLE
+    }
+
+    /** Where this app cannot type, as with a shell that shows no usual prompt. */
     private fun paste(command: String) {
         val clip = ClipData.newPlainText("MiniSkydive", command)
         clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
@@ -318,6 +346,5 @@ class TermuxConnection(private val ui: MainActivity) {
         const val LOOK_MS = 300L
         const val TERMUX_START_MS = 300_000L // Android may ask something first, for example about notifications
         const val SILENCE_MS = 20_000L // it reports each second
-        const val NEEDED_BYTES = 1_500_000_000L
     }
 }

@@ -14,7 +14,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.zip.GZIPOutputStream
 
-/** What setup.sh says while it runs: `alive BYTES` each second, `size BYTES` of Claude Code, `open URL`, and `end OK` or `end REASON`. */
+/** What setup.sh says while it runs: `alive BYTES` each second, `size BYTES` of Claude Code, `open URL`, `scan URL QR`, and `end OK` or `end REASON`. */
 class TermuxReports(private val key: String) : Closeable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port get() = server.localPort
@@ -83,9 +83,10 @@ object TermuxSetup {
         false
     }
 
-    /** One line, because a paste of several would be run piece by piece. */
-    fun command(key: String, port: Int, readFile: (String) -> String): String {
+    /** One line, because a paste of several would be run piece by piece. `byPhone`: the user signs in there, not here. */
+    fun command(key: String, port: Int, byPhone: Boolean, readFile: (String) -> String): String {
         val script = readFile("setup.sh").replace("@BRIDGE@", readFile("bridge.py")).replace("@TRANSPORT@", readFile("claude_code.py"))
+            .replace("@LOGIN@", readFile("login.py")).replace("@PHONE@", if (byPhone) "1" else "")
             .replace("@KEY@", key).replace("@PORT@", "$port").replace("\r", "") // which a checkout on Windows adds
         val packed = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(script.toByteArray()) } }.toByteArray()
         return " bash -c \"$(echo ${Base64.getEncoder().encodeToString(packed)} | base64 -d | gzip -d)\"$CLOSE"

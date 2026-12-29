@@ -102,6 +102,15 @@ class AppPreferences(
     }
 
     /** Null when there are keys that this phone cannot decrypt: they have to be entered again. */
+    /**
+     * The profile that Termux is being connected for, and whether to act with it then. It is still there when Android has ended the app
+     * meanwhile, as Android 11 does once the user lets the app install others. After a while nobody expects that to go on.
+     */
+    var connecting: Pair<String, Boolean>?
+        get() = prefs.getString(CONNECTING, null)?.split(' ', limit = 3)
+            ?.takeIf { (since) -> System.currentTimeMillis() - since.toLong() in 0..CONNECTING_MS }?.let { (_, use, id) -> id to use.toBoolean() }
+        set(value) = prefs.edit().putString(CONNECTING, value?.let { (id, use) -> "${System.currentTimeMillis()} $use $id" }).apply()
+
     private fun readKeys(): Map<String, String>? {
         val stored = prefs.getString(SECRETS, null) ?: return emptyMap()
         return try {
@@ -145,6 +154,8 @@ class AppPreferences(
         private const val TAG = "AppPreferences"
         private const val FILE = "miniskydive_prefs"
         private const val SETTINGS = "settings"
+        private const val CONNECTING = "connecting"
+        private const val CONNECTING_MS = 600_000L
         private const val SECRETS = "secrets"
         private val LEGACY_FIELDS = listOf(
             "llm_base_url", "llm_model", "llm_api_key", "asr_mode", "asr_endpoint", "asr_model", "asr_api_key",

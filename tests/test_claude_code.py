@@ -13,6 +13,7 @@ import tempfile
 import time
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
+from types import ModuleType
 
 import httpx
 import pytest
@@ -388,9 +389,10 @@ def _termux_bridge():
 
 
 @asynccontextmanager
-async def _bridge_running():
-    transport = claude_code.ClaudeCodeTransport()
-    async with await _termux_bridge().serve(transport, "secret", 0) as server:
+async def _bridge_running(signed_out=None):
+    transport, bridge = claude_code.ClaudeCodeTransport(), _termux_bridge()
+    bridge._SIGNED_OUT = signed_out
+    async with await bridge.serve(transport, "secret", 0) as server:
         yield server
     await transport.aclose()
 
@@ -408,7 +410,7 @@ async def _bridge_request(server, ask, *, key="secret", stream=True, timeout=20.
     ("aarch64", "echo 9.9.9", "OK"),
     ("aarch64", "echo changed on the way", "offline"),
     ("aarch64", "exit 3", "cannot-start"),
-    ("arm", "echo 9.9.9", "Claude Code needs a 64-bit device"),
+    ("arm", "echo 9.9.9", "offline"),  # not the archive that is known
     ("aarch64", "", "nothing, as the user has cancelled"),
 ])
 def test_the_setup_in_termux_installs_only_the_published_claude_code(tmp_path, cpu, program, said):
@@ -445,10 +447,11 @@ def test_the_setup_in_termux_installs_only_the_published_claude_code(tmp_path, c
         pkill() {{ false; }}
         apt-get() {{ :; }}
         python() {{ "{Path(sys.executable).as_posix()}" "$@"; }}
-        zstd() {{ cp "$zst" "$bin.new"; }}
+        zstd() {{ cp "$part" "$bin.new"; }}
         sleep() {{ command sleep 0.1; }}
         curl() {{ [ -s sent ] || command sleep 20; case $*:${{@: -1}} in -fsSI*) echo "Content-Length: $(stat -c %s sent)" ;; *:*/stable) echo 9.9.9 ;; *:*/9.9.9/manifest.json) cat manifest.json ;;
-            *:*/9.9.9/linux-arm64/claude.zst) tail -c "+$(($(stat -c %s "$zst" 2>/dev/null || echo 0) + 1))" sent | head -c 9 >> "$zst" ;; esac; }}
+            *:*/9.9.9/linux-arm64/claude.zst) tail -c "+$(($(stat -c %s "$part" 2>/dev/null || echo 0) + 1))" sent | head -c 9 >> "$part" ;;
+            *) head -c 18679326 /dev/zero > "$part" ;; esac; }}
     '''
     setup = (ROOT / "android" / "termux" / "setup.sh").read_text(encoding="utf-8").partition("# Only the app may open a page")[0]
     setup = setup.replace("@KEY@", "secret").replace("@PORT@", str(app.getsockname()[1]))
@@ -459,16 +462,17 @@ def test_the_setup_in_termux_installs_only_the_published_claude_code(tmp_path, c
         assert out.returncode != 0 and "MiniSkydive: OK" not in out.stdout and not (tmp_path / "usr/bin/claude").exists(), out
         return
     assert reports[-1] == f"secret end {said}", (reports, out)
-    assert ("secret size " + str(len(program) + 1) in reports) == (cpu == "aarch64")
+    assert ("secret size " + str(len(program) + 1) in reports) == (cpu == "aarch64") and ("secret size 18679326" in reports) == (cpu == "arm")
     installed = [(tmp_path / name).exists() for name in (".miniskydive/claude", "usr/bin/claude")]
     assert installed == [said == "OK"] * 2, "a broken one would count as installed the next time"
-    kept = (tmp_path / ".miniskydive/9.9.9.zst").exists()
+    kept = (tmp_path / ".miniskydive/9.9.9.part").exists()
     assert kept == (said == "cannot-start"), "only what is sound is worth keeping for another try"
 
 
-def test_the_bridge_in_termux_answers_only_the_app(started):
+def test_the_bridge_in_termux_answers_only_the_app(started, tmp_path):
+    marker = tmp_path / "signed-out"
     async def scenario():
-        async with _bridge_running() as server:
+        async with _bridge_running(marker) as server:
             refused = [await _bridge_request(server, "hello", key=key) for key in ("", "secre")]
             assert [r.status_code for r in refused] == [401] * 2 and not started
 
@@ -480,10 +484,60 @@ def test_the_bridge_in_termux_answers_only_the_app(started):
             async with httpx.AsyncClient() as app:
                 models = await app.get(f"http://127.0.0.1:{port}/v1/models?limit=1000", headers={"x-api-key": "secret"})
             assert [m["id"] for m in models.json()["data"]][-1] == "claude-opus-4-8"
-            signed_out = await _bridge_request(server, "signed out")
-            assert signed_out.status_code == 500 and "claude auth login" in signed_out.text
+            assert not marker.exists()
+            assert (await _bridge_request(server, "signed out")).status_code == 401 and marker.exists()
 
     asyncio.run(scenario())
+
+
+def test_the_sign_in_page_for_a_tv_keeps_only_an_accepted_token(tmp_path, monkeypatch):
+    for name in ("fcntl", "pty", "termios", "pyte", "segno"):  # what only Termux has
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    spec = importlib.util.spec_from_file_location("termux_login", ROOT / "android" / "termux" / "login.py")
+    login = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(login)
+    asked = []
+
+    class FakeSetupToken:
+        def __init__(self):
+            self.address = f"https://claude.example/authorize?state=a&try={len(asked)}"
+
+        def token(self, code):
+            asked.append(code)
+            return "the-token" if code == "right-code#state" else ""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(login, "SetupToken", FakeSetupToken)
+    monkeypatch.setattr(login, "__file__", str(tmp_path / "login.py"))
+    login.Page.claude = FakeSetupToken()
+    server = login.ThreadingHTTPServer(("127.0.0.1", 0), login.Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as phone:
+            page = login.Page.path_wanted
+            assert phone.get("/").status_code == phone.post("/", data={"code": "right-code#state"}).status_code == 404
+            assert "state=a&amp;try=0" in phone.get(page).text
+            for wrong in ("wrong-code#state", "right-code#state\nrm -rf ~"):
+                assert "did not accept" in phone.post(page, data={"code": wrong}).text
+            assert asked == ["wrong-code#state"] and not (tmp_path / "token").exists()
+            assert "try=1" in phone.get(page).text
+            assert "연결했습니다" in phone.post(page, data={"code": " right-code#state "}, headers={"Accept-Language": "ko-KR"}).text
+            assert (tmp_path / "token").read_text() == "the-token" and login.Page.told.is_set()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_32_bit_device_uses_models_that_its_old_claude_code_knows(monkeypatch):
+    bridge = _termux_bridge()
+    ask = '{"model":"%s","messages":[{"role":"user","content":"a \\"model\\":\\"claude-haiku-9\\""}]}'
+    assert bridge._with_known_model((ask % "claude-opus-5-6").encode()) == (ask % "claude-opus-5-6").encode()
+    monkeypatch.setattr(bridge, "_32_BIT", True)
+    for asked, used in {"claude-opus-5-6": "opus", "claude-sonnet-5-6": "sonnet", "claude-haiku-5-5": "haiku", "claude-fable-5-2": "opus",
+                        "sonnet": "sonnet"}.items():
+        assert json.loads(bridge._with_known_model((ask % asked).encode())) == json.loads(ask % used)
 
 
 def test_several_helpers_can_ask_the_bridge_at_once(started):

@@ -655,8 +655,8 @@ class SkydiveMobileBrain(
                 if (reports) return@launch // the screen is on again now, so they are told next
                 queue { clear() } // after so long the user has something else in mind
                 bridge.getString(R.string.brain_screen_was_off)
-            } catch (_: ClaudeCodeClosed) {
-                bridge.getString(R.string.claude_code_closed)
+            } catch (e: ClaudeCodeClosed) {
+                bridge.getString(e.shown)
             } catch (e: Exception) {
                 bridge.getString(R.string.brain_model_error, (e.message ?: bridge.getString(R.string.brain_request_failed)).take(140))
             }

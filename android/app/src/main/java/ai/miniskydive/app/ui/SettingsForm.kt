@@ -24,6 +24,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -75,6 +76,10 @@ class SettingsForm(
     fun addTo(root: LinearLayout) {
         listOf(defaultAgentCard(), tasksCard(), agentCard(), helperCard(), profileCard(), speechCard(), lookCard(), captureCard(), behaviorCard(), memoryCard(), fileCard()).forEach { root.addView(it, ui.cardParams()) }
         show()
+        prefs.connecting?.takeIf { (id) -> draft.profiles.any { it.id == id && isClaudeCode(it.url) } }?.let { (id, use) ->
+            editedId = id
+            scope.launch { connectTermux(use, again = true) }
+        }
     }
 
     /** What is on the screen, saved. False when something is missing; the user has then been told. */
@@ -164,7 +169,8 @@ class SettingsForm(
         addView(key(R.string.lbl_llm_key, R.string.ph_key, { draft.keyOf(edited) }, { edited.url }, { edited.id }) { draft = draft.withKey(edited, it) }.also {
             showers += { it.visibility = if (isClaudeCode(edited.url)) View.GONE else View.VISIBLE }
         })
-        addView(labeled(R.string.lbl_termux, ui.actionChip(ui.getString(R.string.btn_connect)) { connectTermux(use = true) }, ui.getString(R.string.desc_termux)).also {
+        addView(labeled(R.string.lbl_termux, ui.actionChip(ui.getString(R.string.btn_connect)) { connectTermux(use = true) },
+            ui.getString(R.string.desc_termux) + if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) ui.getString(R.string.desc_termux_32_bit) else "").also {
             showers += { it.visibility = if (isClaudeCode(edited.url)) View.VISIBLE else View.GONE }
         })
         status = note { "" }
@@ -404,7 +410,7 @@ class SettingsForm(
     }
 
     /** Sets up all that Claude Code needs. `use`: the edited profile becomes the acting model. After an import the agents have their models already. */
-    private fun connectTermux(use: Boolean) {
+    private fun connectTermux(use: Boolean, again: Boolean = false) {
         read()
         val profile = edited
         val saved = draft.keyOf(profile)
@@ -412,7 +418,12 @@ class SettingsForm(
         draft = draft.withKey(profile, key)
         if (!save()) return // Termux would have a key that this app forgets
         probe(R.string.connecting_termux) {
-            if (!TermuxConnection(ui).connect(key, first = saved != key)) return@probe ""
+            prefs.connecting = if (again) null else profile.id to use // once is enough, should this be what ends the app
+            try {
+                if (!TermuxConnection(ui).connect(key, first = saved != key)) return@probe ""
+            } finally {
+                prefs.connecting = null
+            }
             val tested = test()
             if (use) change { actWith(profile) } // only now, so that a model that works is not given up for one that does not
             if (save() && !FloatingCompanionService.isRunningService) onStart()
@@ -427,8 +438,8 @@ class SettingsForm(
         scope.launch {
             val result = try {
                 ask()
-            } catch (_: ClaudeCodeClosed) {
-                ui.getString(R.string.claude_code_closed)
+            } catch (e: ClaudeCodeClosed) {
+                ui.getString(e.shown)
             } catch (e: IOException) {
                 e.message.orEmpty()
             } catch (e: JSONException) { // not an AI server, but some web page

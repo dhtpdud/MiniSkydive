@@ -96,12 +96,24 @@ class SettingsTest {
         assertEquals("a second copy must not lock the app out", key, TermuxSetup.key(key))
 
         val files = mapOf("claude_code.py" to File("../../src/skydive_agent/llm/claude_code.py")).withDefault { File("../termux/$it") }
-        val command = TermuxSetup.command(key, 4711) { files.getValue(it).readText() }
+        val command = TermuxSetup.command(key, 4711, byPhone = true) { files.getValue(it).readText() }
         assertFalse(command.contains('\n'))
         val packed = Base64.getDecoder().decode(command.substringAfter("echo ").substringBefore(" |"))
         val script = GZIPInputStream(packed.inputStream()).reader().readText()
-        for (part in listOf("echo '$key' >", "async def serve(", "class ClaudeCodeTransport(", "/dev/tcp/127.0.0.1/4711")) assertTrue(part, part in script)
+        for (part in listOf("echo '$key' >", "async def serve(", "class ClaudeCodeTransport(", "class SetupToken:", "/dev/tcp/127.0.0.1/4711")) assertTrue(part, part in script)
         assertFalse(script.contains(Regex("@[A-Z]+@|\r")))
+    }
+
+    @Test
+    fun connectingTermuxGoesOnAfterTheAppWasEndedButNotMuchLater() {
+        val values = mutableMapOf<String, Any?>()
+        AppPreferences(fakePrefs(values), FakeCipher()).connecting = "a profile" to true
+        val again = AppPreferences(fakePrefs(values), FakeCipher())
+        assertEquals("a profile" to true, again.connecting)
+        values["connecting"] = "1000 true a profile"
+        assertNull(again.connecting)
+        again.connecting = null
+        assertNull(again.connecting)
     }
 
     @Test

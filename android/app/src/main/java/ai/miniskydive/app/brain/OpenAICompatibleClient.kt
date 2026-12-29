@@ -1,5 +1,6 @@
 package ai.miniskydive.app.brain
 
+import ai.miniskydive.app.R
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ConnectException
@@ -33,8 +34,8 @@ data class ReflectionDecision(
 /** What the connection test found. `vision` false = the model answers but cannot see pictures. */
 data class ConnectionCheck(val vision: Boolean, val ms: Long)
 
-/** Termux is closed, or was never set up. */
-class ClaudeCodeClosed : IOException("Claude Code in Termux does not answer")
+/** Termux is closed or was never set up, or Claude wants a new sign-in. `shown` tells the user what to do. */
+class ClaudeCodeClosed(val shown: Int = R.string.claude_code_closed) : IOException("Claude Code in Termux does not answer")
 
 interface LlmTransport {
     /**
@@ -239,6 +240,7 @@ class OpenAICompatibleClient(
             try {
                 execute(call, llm).use { resp ->
                     if (resp.isSuccessful) return read(resp)
+                    if (llm.isClaudeCode && resp.code == 401) throw ClaudeCodeClosed(R.string.claude_code_refused)
                     val error = resp.body?.string().orEmpty()
                     if (resp.code !in REFUSED_CODES || !learnRefusal(sent, error, known, llm)) {
                         throw IOException(describeError(llm, resp.code, error))

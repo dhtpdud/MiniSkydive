@@ -77,13 +77,13 @@
     <string name="lbl_termux">Termux connection</string>
     <string name="btn_connect">Connect</string>
     <string name="connecting_termux">Connecting to Termux…</string>
-    <string name="desc_termux">Works with Claude Code in Termux on this device. It needs no API key and counts against the limits of your Claude plan.\n\n“Connect” installs what is missing (Termux from F-Droid, and Claude Code), checks the connection and then works with this profile. All that is left to you is to confirm the installation and to sign in to Claude. The first time it downloads about 290 MB, so use Wi-Fi.\n\nIf it often disconnects, set the battery usage of Termux to “Unrestricted”.</string>
+    <string name="desc_termux">Works with Claude Code in Termux on this device. It needs no API key and counts against the limits of your Claude plan.\n\n“Connect” installs what is missing (Termux from F-Droid, and Claude Code), checks the connection and then works with this profile. All that is left to you is to confirm the installation and to sign in to Claude. The first time it downloads up to 290 MB, so use Wi-Fi.\n\nIf it often disconnects, set the battery usage of Termux to “Unrestricted”.</string>
     <string name="setup_copied">Could not type it automatically, so the command was copied. Paste it into Termux and press Enter.</string>
     <string name="termux_failed">Could not set up Termux: %1$s</string>
     <string name="termux_title">Connect Claude Code</string>
-    <string name="termux_metered">You are not on Wi-Fi. The first time, this downloads about 290 MB.</string>
-    <string name="need_64_bit">Claude Code needs a 64-bit device, and this one runs a 32-bit Android.</string>
-    <string name="need_space">This needs about 1.5 GB of free space. Make some room and try again.</string>
+    <string name="termux_metered">You are not on Wi-Fi. The first time, this downloads up to 290 MB.</string>
+    <string name="desc_termux_32_bit">\n\nThis device runs a 32-bit Android. It gets the last Claude Code that works there, from April 2026, which knows models up to Opus 4.7, Sonnet 4.6 and Haiku 4.5. In place of any other Claude model it uses the one of the same kind.</string>
+    <string name="need_space">This needs about %1$s of free space. Make some room and try again.</string>
     <string name="termux_allow">Turn on the switch that lets MiniSkydive install apps. You come back here by yourself after that.</string>
     <string name="termux_downloading">Downloading Termux…</string>
     <string name="termux_install">Tap “Install” when Android asks. If it warns that the app was built for an older Android, choose “More details”, then “Install anyway”.</string>
@@ -96,6 +96,7 @@
     <string name="termux_stopped">Termux has stopped. Try again.</string>
     <string name="claude_code_downloading">Downloading Claude Code…</string>
     <string name="claude_code_sign_in">Sign in to Claude on the page that has opened. You come back here by yourself after that.</string>
+    <string name="claude_code_scan">Scan this with your phone, on the same Wi-Fi. Or open there:\n%1$s</string>
     <string name="claude_code_signed_out">You are not signed in to Claude yet.</string>
     <string name="btn_continue">Continue</string>
     <string name="btn_retry">Try again</string>
@@ -105,6 +106,7 @@
     <string name="claude_code_cannot_start">Claude Code was downloaded, but this device cannot run it.</string>
     <string name="btn_ask_again">Ask again</string>
     <string name="claude_code_closed">Cannot reach Claude Code in Termux. Open Termux once and try again</string>
+    <string name="claude_code_refused">Claude Code has to be connected again. Tap “Connect” at its profile in the settings</string>
     <string name="lbl_effort">Effort</string>
     <string name="effort_none">Off</string>
     <string name="effort_least">Min</string>
