@@ -1070,7 +1070,7 @@ def test_a_shell_command_is_known_while_it_is_at_work_and_ends_with_its_programs
     async def run():
         session, llm, ask = await _moving(tmp_path, 100)
         await ask("되돌려")
-        assert "files.py" in _told(llm) and "(it was cut off, and may have been done all the same)" in _told(llm)
+        assert "files.py" in _told(llm) and "(it was cut off or still goes on, and may have been done all the same)" in _told(llm)
         assert await _at_the_end(tmp_path / "files") < 100
         await session.runtime.aclose()
 

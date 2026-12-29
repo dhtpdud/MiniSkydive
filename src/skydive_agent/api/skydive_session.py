@@ -116,10 +116,10 @@ _YES_ALSO_FOR = {  # what the app itself asks about, but never the model
 }
 _NO_RE = re.compile(
     "(?:아니|아니야|아니요|아니오|아뇨|취소|취소해|취소해줘|취소해주세요|하지마|하지마요|하지마세요|안보내|보내지마|보내지마세요|결제하지마|사지마|지우지마|삭제하지마"
-    "|안돼|안돼요|싫어|됐어|됐어요|나중에|no|nope|nothanks|notnow|cancel|cancelit|dont|donot|dontdoit|dontsend|dontsendit|不|不是|否|不要|不用|不行|取消|别|别发|算了)+"
+    "|안돼|안돼요|싫어|됐어|됐어요|나중에|no|nope|uhuh|nothanks|notnow|cancel|cancelit|dont|donot|dontdoit|dontsend|dontsendit|不|不是|否|不要|不用|不行|取消|别|别发|算了)+"
 )
-# What people say before an answer. "아" only in "아, 네": "아뇨" is a no, and "아예 사지 마" may break off after its first word
-_MUMBLED_RE = re.compile(r"^[\W_]*(?:(?:어|음|아(?=[\W_]+[네예응])|嗯|u[hm]+)[\W_]*)+")
+# What people say before an answer. "아" only in "아, 네": "아뇨" is a no, and "아예 사지 마" may break off after its first word. "Uh-uh" is a no as well
+_MUMBLED_RE = re.compile(r"^[\W_]*(?:(?:어|음|아(?=[\W_]+[네예응])|嗯|(?!uh[\W_]*uh)u[hm]+)[\W_]*)+")
 _ANSWER_S = 60.0
 _REACTION_S = 0.3  # What began sooner than this after the question came up was not said about it
 _REFUSED_S = 600.0  # For so long the same is not asked again after a no, unless the user says something new
@@ -146,7 +146,8 @@ def _answer_in(text: str, question: str) -> bool | None:
     if _NO_RE.fullmatch(said):
         return False
     more = {**_YES_FOR, **_YES_ALSO_FOR}.get(question) or "|".join(_YES_FOR.values())
-    more = f"(?:그대로|이대로|지금|바로)?(?:{more})(?:요|줘|줘요|주세요|도돼|도돼요|도됩니다)?"
+    # "지금 결제하세요" is what an advertisement says
+    more = f"(?:(?:그대로|이대로|지금|바로)(?!.*하세요))?(?:{more})(?:요|줘|줘요|주세요|도돼|도돼요|도됩니다)?"
     return True if said and re.fullmatch(f"(?:{_YES})*(?:{more})?", said) else None
 
 

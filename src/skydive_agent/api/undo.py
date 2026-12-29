@@ -128,7 +128,7 @@ class _Did:
     raw: str
     cmd: ActionCommand | None = None
     how: str = ""
-    done: bool | None = None  # None = it was cut off, or is under way
+    done: bool | None = None  # None = it was cut off, or is under way, as a shell command that has outlived its request
     final: str = ""  # "send", "pay" or "delete"
     parts: int = 1  # of so many in the list this is made up
     window: int = 0  # what it opened or scrolled, 0 = not known
@@ -145,7 +145,7 @@ class _Did:
     def __str__(self) -> str:
         notes = []
         if self.done is not True:
-            notes.append("it failed, or was done only in part" if self.done is False else "it was cut off, and may have been done all the same")
+            notes.append("it failed, or was done only in part" if self.done is False else "it was cut off or still goes on, and may have been done all the same")
         if self.final:
             notes.append(f"this did {self.final} something")
         if self.how == "open":
