@@ -132,6 +132,11 @@ _CARD_RE = re.compile(r"\b(?:card number|cvc|cvv|csc|expir(?:y|ation))\b|^(?:car
 _COUNT_RE = re.compile(r"\([\d:+]+\)|\b\d+ new items?\b")
 
 
+def looks_up(name: str) -> bool:
+    """Whether Enter in a field of this name only searches or opens an address."""
+    return _LOOKS_UP_RE.match(name) is not None
+
+
 def _field(focus: uia.Control | None) -> str:
     """The name of what is typed into."""
     return focus.name if focus is not None and focus.kind in ("field", "combobox") else ""

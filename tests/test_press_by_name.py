@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.executor import CallbackExecutor
@@ -45,9 +46,10 @@ class _Windows:
 
     def __init__(self, *found, slow=()):
         self.found, self.slow, self.asked, self.over = list(found), slow, [], []
+        self.focus, self.front = None, 1
 
     def front_window(self):
-        return 1
+        return self.front
 
     def visible_windows(self):
         return [SimpleNamespace(handle=1, bounds=PLACE)]
@@ -63,6 +65,9 @@ class _Windows:
         here = next((c for c in self.found if c.id == control.id), None)
         return here if here and self.at(*here.center) is here else None
 
+    def focused(self, *, budget_s=0.2):
+        return self.focus
+
 
 @pytest.fixture
 def windows(monkeypatch):
@@ -73,6 +78,7 @@ def windows(monkeypatch):
         return shown
 
     monkeypatch.setattr(controls, "_LOOK_S", 0)
+    monkeypatch.setattr(runtime, "_REST_S", 0.1)
     return show
 
 
@@ -366,6 +372,97 @@ def test_when_the_named_control_is_gone_the_rest_of_the_reply_is_left_out(tmp_pa
     done, llm = _run(tmp_path, reply())
     assert not [d for d in done if d[0].split()[0] in ("click", "type", "press")]
     assert "nothing was clicked: it is gone" in llm.prompts[1] and "None are known in the active window" in llm.prompts[1]
+
+
+_CHAIN = ['click #1 "이름"', 'type "Kim"', 'click #2 "주소 찾기"', 'type "서울\\n"', 'click #3 "빨강"', "click 10 10"]
+
+
+def _shop():
+    return [_c("이름", 100, 100, kind="field"), _c("주소 찾기", 100, 200, kind="field"), _c("빨강", 100, 300, kind="checkbox"),
+            _c("삭제", 100, 400), _c("다음", 100, 500)]
+
+
+def _chain(tmp_path, monkeypatch, windows, reply, spoil=lambda screen, cmd: None, *, looks_the_same=False):
+    """What of one reply is carried out if each click changes the whole screen, and what the model is told of the rest."""
+    screen, shade = windows(*_shop()), [250]
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+
+    def during(cmd):
+        if cmd.verb == "click":
+            shade[0] -= 0 if looks_the_same else 30
+            screen.focus = next((c for c in screen.found if f'"{c.name}"' in cmd.raw), None)
+        spoil(screen, cmd)
+
+    done, llm = _run(tmp_path, ["\n".join(reply) + "\n", "noop\n"], during=during, post_action_settle_ms=1)
+    replies = [m["content"] for m in llm.rt.memory.messages() if m["role"] == "assistant"]
+    return [d[0] for d in done if d[0].split()[0] in ("click", "type", "press")], "\n".join([*replies, llm.prompts[1]])
+
+
+def test_named_controls_are_pressed_one_after_the_other_although_the_screen_changes(tmp_path, monkeypatch, windows):
+    def push_down(screen, cmd):
+        screen.found = [replace(c, bounds=(c.bounds[0], c.bounds[1] + 10, *c.bounds[2:])) for c in screen.found]
+
+    done, told = _chain(tmp_path, monkeypatch, windows, _CHAIN, lambda screen, cmd: (push_down(screen, cmd), _sliding(screen, cmd, 5)))
+    assert done == _CHAIN[:-1]  # a place on the picture is not looked for again
+    assert "`click 10 10` and the lines after it were NOT carried out: the screen has changed" in told
+
+
+def _new_window(screen, cmd):
+    screen.front = 2
+
+
+def _new_window_late(screen, cmd):
+    def now(control, **more):
+        screen.front = 2
+        return _Windows.now(screen, control)
+
+    screen.now = now
+
+
+def _ticked_already(screen, cmd):
+    screen.found = [replace(c, state="checked" if c.kind == "checkbox" else "") for c in screen.found]
+
+
+def _elsewhere(screen, cmd):
+    screen.focus = screen.found[-1]
+
+
+def _sliding(screen, cmd, steps=10**6):
+    """What Windows tells is a little old: the control has just moved on."""
+    left = iter(range(steps))
+
+    def now(control, **more):
+        here = _Windows.now(screen, control)
+        if next(left, None) is not None:
+            screen.found = [replace(c, bounds=(c.bounds[0], c.bounds[1] + 8, *c.bounds[2:])) for c in screen.found]
+        return here
+
+    screen.now = now
+
+
+@pytest.mark.parametrize("reply, spoil", [
+    (["click #1", "click #3"], _new_window),
+    (["click #1", "click #3"], _new_window_late),
+    (["click #1", "click #3"], _ticked_already),
+    (["click #1", "click #3"], _sliding),
+    (["click #1", 'type "a"'], _elsewhere),
+    (["click #1", 'type "a\\n"'], None),  # sends it, for all that is known
+    (["click #3", 'type "a"'], None),  # no field
+    (["click #1", "press enter"], None),
+    (["click #1", "click #4"], None),  # deletes
+    (["click #5", "click #5"], None),  # the page after the next one
+    (["click #1 right", 'type "a"'], None),  # into a menu
+])
+def test_what_has_to_be_seen_first_does_not_follow_a_change_of_the_screen(tmp_path, monkeypatch, windows, reply, spoil):
+    done, told = _chain(tmp_path, monkeypatch, windows, [*reply, "press tab"], spoil or (lambda screen, cmd: None))
+    assert len(done) == 1 and ("NOT carried out" in told or "nothing was clicked" in told)
+
+
+def test_what_the_command_before_has_ticked_is_not_unticked(tmp_path, monkeypatch, windows):
+    done, told = _chain(tmp_path, monkeypatch, windows, ["click #1", "click #3"], _ticked_already, looks_the_same=True)
+    assert len(done) == 1 and "nothing was clicked: it is checked now" in told
+    done, _told = _chain(tmp_path / "b", monkeypatch, windows, ["click #1", "click #3", "click #4"], looks_the_same=True)
+    assert len(done) == 3  # as before
 
 
 @pytest.mark.parametrize("click", ["click #1 button Save as", "click #1 and wait", "click 1"])
