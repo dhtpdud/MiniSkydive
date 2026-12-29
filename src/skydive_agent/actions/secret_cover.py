@@ -44,6 +44,7 @@ class _Seen:
     since: float  # when a place changed last
     looks_so: float  # since when the window has looked like this
     sure: bool  # whether Windows was asked long enough after that, so that nothing it tells late is missing
+    whole: bool  # whether the window has told everything
 
 
 _seen: dict[tuple[int, int, int, int], dict[int, _Seen]] = {}  # by display and window
@@ -100,7 +101,7 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
         silent: set[int] = set()
         cut: set[int] = set()  # They have told only a part
         lost = False
-        for w in sorted(windows, key=lambda w: (w.handle in _slow, w.handle in known)):  # The pixels follow what is known, so that can wait
+        for w in sorted(windows, key=lambda w: (w.handle in _slow, w.handle in known and known[w.handle].whole)):  # The pixels follow what is known, so that can wait
             old = known.get(w.handle)
             # What is out of sight may have come in without Windows telling it yet
             if old and old.sure and all(c.shown for c in old.fields) and as_before(w, w.bounds):
@@ -251,7 +252,7 @@ def _covered(take: Callable[[], tuple[Image.Image, Image.Image]], display: tuple
             since = taken if changed else old.since if old else 0.0
             looks_so = old.looks_so if old and as_before(w, w.bounds) else taken
             known = {**known, w.handle: _Seen(w.bounds, small, full, fields, _bounds(late.get(w.handle) or found[w.handle]), proven, covered, since,
-                                              looks_so, w.handle not in cut and taken - looks_so > _SURE_S)}
+                                              looks_so, w.handle not in cut and taken - looks_so > _SURE_S, w.handle not in cut)}
     for gone in set(_seen) - {m.bounds for m in win.get_windows_monitors()}:
         _seen.pop(gone, None)
     # Those of windows that are hidden just now are kept, or a place would count as new when they come up
@@ -373,14 +374,14 @@ def _read(window: Window, budget_s: float) -> list[Control] | None:
     if budget_s <= 0 or time.monotonic() < again or ctypes.windll.user32.IsHungAppWindow(wintypes.HWND(window.handle)):  # type: ignore[attr-defined]
         return None
     while True:
-        others = uia.busy()  # with a question about another window, which is not the fault of this one
+        others, began = uia.busy(), time.monotonic()  # with a question about another window, which is not the fault of this one
         found = uia.typed(window.handle, budget_s=until - time.monotonic())
         if found is not None and not isinstance(found, uia.Late):
             _slow.pop(window.handle, None)
-        elif time.monotonic() < until - 0.02:  # Such as a page that was replaced meanwhile
+        elif 2 * time.monotonic() - began < until - 0.04:  # Such as a page that was replaced meanwhile. Is there time for as long a try?
             time.sleep(0.02)
             continue
-        elif not others:
+        elif not others and budget_s > _READ_S / 2:  # and not only because the windows before it have used up the time
             _slow[window.handle] = time.monotonic() + pause, min(8.0, 2 * pause)
         return found and type(found)(c for c in found if c.password or c.kind == "text")
 

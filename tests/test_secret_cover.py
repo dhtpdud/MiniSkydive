@@ -455,6 +455,8 @@ def answers(monkeypatch):
 
     def read(windows, typed, until, rows):
         seconds, found = told[windows[0]]
+        if time.monotonic() > until:
+            return uia.Late()
         time.sleep(seconds)
         return found() if callable(found) else found
 
@@ -502,6 +504,14 @@ def test_a_window_that_was_never_asked_comes_first(answers):
 
 
 @on_windows
+def test_a_window_for_which_there_was_no_time_left_comes_first_the_next_time(answers):
+    """And does not count as slow, or the big one would always be asked before it."""
+    answers.update({1: (0.285, []), 6: (0, [_field(260)])})
+    _look_again()
+    assert not _count(_look_again(), PINK) and 6 not in secret_cover._slow
+
+
+@on_windows
 def test_a_question_of_our_own_is_waited_for_but_not_one_that_hangs(answers):
     answers[6] = 0, [_field(260)]
     uia._pool.submit(time.sleep, 0.4)  # such as reading all the controls of a large page
@@ -518,6 +528,12 @@ def test_a_window_that_changed_while_it_was_read_is_read_again_at_once(answers):
     told = iter([None, uia.Late()])
     answers[6] = 0, lambda: next(told, [_field(260)])
     assert not _count(_look_again(), PINK) and 6 not in secret_cover._slow
+
+
+@on_windows
+def test_a_second_try_without_enough_time_does_not_replace_the_first(answers):
+    answers[6] = 0.18, uia.Late([_field(260)])
+    assert not _count(_look_again(), PINK)
 
 
 @on_windows

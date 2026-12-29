@@ -71,6 +71,7 @@ _ITEM, _TEXT, _CUSTOM = 50007, 50020, 50025
 _ROWS = (50002, _ITEM, 50023, 50024, _CUSTOM)  # of a native list. Checkbox, tree and tree item: the nodes of a tree
 _LISTS = (50008, 50023, 50028, 50036)  # list, tree, data grid, table
 _WITHOUT_PARTS = (50000, 50002, 50006, 50013, _TEXT)  # button, checkbox, image, radio
+_LINE = 40  # pixels: what is no higher holds no field, but may be one
 _KINDS = {
     50000: "button", 50002: "checkbox", 50003: "combobox", _FIELD: "field", 50005: "link", 50007: "listitem", 50011: "menuitem",
     50013: "radio", 50015: "slider", 50016: "spinner", 50019: "tab", 50024: "treeitem", 50029: "row", _DOCUMENT: "field",
@@ -295,6 +296,7 @@ class _Reader:
         in_lists: deque[Any] = deque()
         seen: Counter[tuple[int, ...]] = Counter()  # rows in sight
         missing = 0
+        at_once = ["WPF", "XAML", "Chrome", "Gecko", "InternetExplorer"]
         while here := todo or in_lists:
             in_list = here is in_lists
             rows -= in_list
@@ -321,13 +323,15 @@ class _Reader:
                         continue  # All others are further down
                 if after and not (typed and columns):
                     here.append(after)
+                if framework == "WPF" and handle and any(_class(child).startswith(("WindowsForms", "Sys")) for child in _windows_in(handle)):
+                    at_once = at_once[1:]  # It holds a native part, which may be a list
                 if framework == "Qt" and kind in _LISTS and (self._get(element, _LENGTH) or 0) > _MOST:
                     # It goes through all rows to find those in sight.
                     # shortcut: a QListView does not tell how many it has, ask less often if one of 50,000 (0.5 s) matters to anybody
                     missing = max(missing, 1)
                 # WPF goes on working meanwhile, web pages and the lists of Explorer know only the rows in sight or tell them from memory,
                 # and the rows of a WinForms table are small
-                elif framework in ("WPF", "XAML", "Chrome", "Gecko", "InternetExplorer") or (
+                elif framework in at_once or (
                         kind in _LISTS if framework in ("DirectUI", "Qt") else drawn and kind == _CUSTOM and not unseen):
                     found += (((*way, n), control) for n, control in enumerate(self._at_once(element, window, typed)))
                 else:
@@ -337,9 +341,10 @@ class _Reader:
                     if a_row:
                         inside = columns and (typed or not unseen) or self._get(element, _EXPANDED) == 1
                     else:  # A label or a picture can be the background of a login
-                        inside = kind not in _WITHOUT_PARTS or framework == "Qt" and kind != 50000 or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
+                        inside = kind not in _WITHOUT_PARTS + _TYPED[:3] * typed or framework == "Qt" and kind != 50000 and (
+                            not typed or (self._get(element, _BOUNDS) or (0,) * 4)[3] > _LINE) or ctypes.windll.user32.GetWindow(  # type: ignore[attr-defined]
                             wintypes.HWND(handle or 0), 5)
-                    if framework == "Qt" and kind not in _WITHOUT_PARTS:  # tells all of them as quickly as one
+                    if inside and (framework == "Qt" or not handle and not in_list and kind not in _LISTS):  # tells all of them as quickly as one
                         here.extend((None, part, (*way, n), None, False) for n, part in enumerate(
                             self._all(refs, element, 2, self.no_button if typed else self.anything)))
                     elif inside:

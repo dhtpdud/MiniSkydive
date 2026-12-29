@@ -131,7 +131,7 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
         made = [element(*part) for part in parts]
         for one, after in zip(made, made[1:]):
             one["next"] = after
-        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: framework, uia._BOUNDS: (0, 0, 9, 9), uia._EXPANDED: bool(made),
+        return {uia._TYPE: kind, uia._NAME: name, uia._RUNTIME_ID: name, uia._FRAMEWORK: framework, uia._BOUNDS: (0, 0, 9, 99 if name == "high" else 9), uia._EXPANDED: bool(made),
                 uia._OFFSCREEN: name.startswith("far"), "first": made and made[0], "parts": made}
 
     def step(method, _, at, __):
@@ -139,9 +139,10 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
         return at if method is uia._element_from_handle else at.get("first" if method is uia._first_child else "next")
 
     reader = uia._Reader.__new__(uia._Reader)
-    reader.walker = reader.cache = reader.automation = reader.no_button = None
+    reader.walker = reader.cache = reader.automation = reader.no_button = reader.anything = None
     reader._get = lambda element, prop: element.get(prop)
-    reader._all = lambda refs, element, scope, which: element["parts"]
+    reader._all = lambda refs, element, scope, which: asked.append("all of it") or element["parts"]
+    reader._at_once = lambda element, *_: [SimpleNamespace(name="at once")]
     framework, windows = "Win32", []
     monkeypatch.setattr(uia, "_windows_in", lambda window: windows)
 
@@ -168,8 +169,17 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
     assert read(True, (50008, "the list", *((uia._ITEM, name) for name in far)))[0] == ["being typed"]
     framework = ""  # Not one of Windows' own lists: any row can hold a field
     assert read(True, (50008, "", (uia._ITEM, "a"), (uia._ITEM, "b", (uia._FIELD, "password"))))[0] == ["password"]
-    framework = "Qt"  # tells all that is in a part as quickly as one
-    assert read(True, *beside)[0] == ["name", "password"] and not asked
+    group = 50026, "", *((uia._FIELD, f"field {n}") for n in range(50))
+    assert len(read(True, group, group)[0]) == 100 and len(asked) == 3  # A window that draws them itself tells all that is in a part as quickly as one
+    framework = "Qt"
+    assert read(True, *beside)[0] == ["name", "password"] and len(asked) == 2
+    login = uia._FIELD, "password"
+    assert read(True, (uia._TEXT, "", login), (uia._TEXT, "high", login), (uia._TEXT, ""))[0] == ["password"] and len(asked) == 2
+    framework = "WPF"
+    assert read(False, *beside)[0] == ["at once"]
+    reader._get = lambda element, prop: 5 if prop == uia._HANDLE and element.get(uia._NAME) == "window" else real(element, prop)
+    monkeypatch.setattr(uia, "_class", lambda window: "WindowsForms10.SysListView32.app")
+    assert read(False, *beside)[0] == ["name", "password", "OK"]  # What is in it may be a long list
 
 
 def test_an_app_that_hangs_costs_its_budget_once(monkeypatch):
