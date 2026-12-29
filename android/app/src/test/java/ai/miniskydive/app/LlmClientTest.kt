@@ -168,8 +168,10 @@ class LlmClientTest {
         fun failing(why: String) = client { throw ConnectException("Failed to connect to /127.0.0.1:47113").apply { initCause(IOException(why)) } }
         val closed = failing("connect failed: ECONNREFUSED (Connection refused)")
         assertEquals(R.string.claude_code_closed, assertThrows(ClaudeCodeClosed::class.java) { closed.streamAction(llm, messages) {} }.shown)
-        val signedOut = client { Triple(401, "text/plain", "Not logged in") }
-        assertEquals(R.string.claude_code_refused, assertThrows(ClaudeCodeClosed::class.java) { signedOut.streamAction(llm, messages) {} }.shown)
+        for ((code, shown) in mapOf(401 to R.string.claude_code_refused, 426 to R.string.claude_code_too_old)) {
+            val refused = client { Triple(code, "text/plain", "Not logged in") }
+            assertEquals(shown, assertThrows(ClaudeCodeClosed::class.java) { refused.streamAction(llm, messages) {} }.shown)
+        }
         assertThrows(ConnectException::class.java) { closed.streamAction(llm.copy(url = "http://10.0.0.2:8000/v1"), messages) {} }
         val forbidden = assertThrows(IOException::class.java) { failing("connect failed: EPERM").streamAction(llm, messages) {} }
         assertEquals("opening Termux would not help", "connect failed: EPERM", forbidden.message)

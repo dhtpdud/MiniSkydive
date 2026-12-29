@@ -61,6 +61,8 @@ out(type="system", subtype="init")
 if ask == "report":
     env = [k for k in os.environ if k.upper().startswith(("ANTHROPIC", "CLAUDE"))]
     result(json.dumps({"args": args, "env": env, "system": open(args["--system-prompt-file"], encoding="utf-8").read(), "content": content}))
+elif ask == "too old":
+    result("API Error: 400 Claude Code 2.1.112 does not support this model; version 2.1.354 or newer is required.", is_error=True)
 elif ask == "signed out":
     result("Not logged in \u00b7 Please run /login", is_error=True)
 elif ask == "retry unheard":
@@ -389,9 +391,9 @@ def _termux_bridge():
 
 
 @asynccontextmanager
-async def _bridge_running(signed_out=None):
+async def _bridge_running(signed_out=None, bits_32=False):
     transport, bridge = claude_code.ClaudeCodeTransport(), _termux_bridge()
-    bridge._SIGNED_OUT = signed_out
+    bridge._SIGNED_OUT, bridge._32_BIT = signed_out, bits_32
     async with await bridge.serve(transport, "secret", 0) as server:
         yield server
     await transport.aclose()
@@ -538,6 +540,14 @@ def test_a_32_bit_device_uses_models_that_its_old_claude_code_knows(monkeypatch)
     for asked, used in {"claude-opus-5-6": "opus", "claude-sonnet-5-6": "sonnet", "claude-haiku-5-5": "haiku", "claude-fable-5-2": "opus",
                         "sonnet": "sonnet"}.items():
         assert json.loads(bridge._with_known_model((ask % asked).encode())) == json.loads(ask % used)
+
+
+def test_a_version_that_claude_no_longer_accepts_is_final_only_on_32_bit(started):
+    async def scenario(bits_32):
+        async with _bridge_running(bits_32=bits_32) as server:
+            return (await _bridge_request(server, "too old")).status_code
+
+    assert [asyncio.run(scenario(bits_32)) for bits_32 in (False, True)] == [500, 426]
 
 
 def test_several_helpers_can_ask_the_bridge_at_once(started):

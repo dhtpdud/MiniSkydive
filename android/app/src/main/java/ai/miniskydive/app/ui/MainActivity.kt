@@ -194,9 +194,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** TVs leave some of these screens out, or answer with a stub that only says so. */
+    internal fun hasSettings(screen: Intent) = screen.resolveActivity(packageManager)?.packageName?.contains("frameworkpackagestubs") == false
+
     internal fun openSettings(action: String, data: Uri? = null) {
         val screen = Intent(action, data)
-        if (screen.resolveActivity(packageManager)?.packageName?.contains("frameworkpackagestubs") == false) return startActivity(screen)
+        if (hasSettings(screen)) return startActivity(screen)
         if (action == Settings.ACTION_ACCESSIBILITY_SETTINGS) {
             Toast.makeText(this, getString(R.string.toast_find_accessibility), Toast.LENGTH_LONG).show()
         }

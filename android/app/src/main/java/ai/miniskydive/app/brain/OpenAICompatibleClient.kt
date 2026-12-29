@@ -34,7 +34,7 @@ data class ReflectionDecision(
 /** What the connection test found. `vision` false = the model answers but cannot see pictures. */
 data class ConnectionCheck(val vision: Boolean, val ms: Long)
 
-/** Termux is closed or was never set up, or Claude wants a new sign-in. `shown` tells the user what to do. */
+/** Termux is closed or was never set up, or Claude wants a new sign-in or a newer version. `shown` tells the user what to do. */
 class ClaudeCodeClosed(val shown: Int = R.string.claude_code_closed) : IOException("Claude Code in Termux does not answer")
 
 interface LlmTransport {
@@ -241,6 +241,7 @@ class OpenAICompatibleClient(
                 execute(call, llm).use { resp ->
                     if (resp.isSuccessful) return read(resp)
                     if (llm.isClaudeCode && resp.code == 401) throw ClaudeCodeClosed(R.string.claude_code_refused)
+                    if (llm.isClaudeCode && resp.code == 426) throw ClaudeCodeClosed(R.string.claude_code_too_old)
                     val error = resp.body?.string().orEmpty()
                     if (resp.code !in REFUSED_CODES || !learnRefusal(sent, error, known, llm)) {
                         throw IOException(describeError(llm, resp.code, error))

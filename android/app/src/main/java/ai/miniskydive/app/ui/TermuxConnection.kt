@@ -187,7 +187,7 @@ class TermuxConnection(private val ui: MainActivity) {
     }
 
     private suspend fun installTermux(): String? = coroutineScope {
-        val needed = if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) 900_000_000L else 1_500_000_000L // Claude Code for Node is smaller
+        val needed = if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) 700_000_000L else 1_500_000_000L // Claude Code for Node is smaller
         if (ui.cacheDir.usableSpace < needed) return@coroutineScope ui.getString(R.string.need_space, Formatter.formatShortFileSize(ui, needed))
         val downloading = async(Dispatchers.IO) {
             var shown = -1
@@ -198,7 +198,8 @@ class TermuxConnection(private val ui: MainActivity) {
             }
         }
         // Meanwhile, so that nobody has to wait for it.
-        allow(R.string.termux_allow, Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES) {
+        val unknownApps = Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES
+        if (ui.hasSettings(Intent(unknownApps, ownPackage))) allow(R.string.termux_allow, unknownApps) { // else Android asks by itself
             ui.packageManager.canRequestPackageInstalls()
         }
         step(R.string.termux_downloading)
@@ -268,8 +269,10 @@ class TermuxConnection(private val ui: MainActivity) {
         val said = Channel<String>(Channel.UNLIMITED)
         launch(Dispatchers.IO) { while (true) said.send(reports.next() ?: break) }
         try {
-            val noBrowser = Intent(Intent.ACTION_VIEW, Uri.parse("https://claude.ai")).resolveActivity(ui.packageManager) == null
-            val command = TermuxSetup.command(key, reports.port, byPhone = ui.isTelevision() || noBrowser) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
+            val noBrowser = ui.isTelevision() || Intent(Intent.ACTION_VIEW, Uri.parse("https://claude.ai")).resolveActivity(ui.packageManager) == null
+            // shortcut: login.py is only known to read the screen of the old Claude Code, so 64-bit devices sign in themselves until it was tried with a new one
+            val byPhone = noBrowser && Build.SUPPORTED_64_BIT_ABIS.isEmpty()
+            val command = TermuxSetup.command(key, reports.port, byPhone) { name -> ui.assets.open("termux/$name").reader().use { it.readText() } }
             var report = MiniSkydiveAccessibilityService.activeInstance?.runInTermux(command, TERMUX_START_MS) { said.tryReceive().getOrNull() }
             if (report == null) {
                 paste(command)

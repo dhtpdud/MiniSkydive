@@ -107,6 +107,7 @@
     <string name="btn_ask_again">Ask again</string>
     <string name="claude_code_closed">Cannot reach Claude Code in Termux. Open Termux once and try again</string>
     <string name="claude_code_refused">Claude Code has to be connected again. Tap “Connect” at its profile in the settings</string>
+    <string name="claude_code_too_old">Claude no longer accepts the last Claude Code that runs on this 32-bit device. Please choose a profile with an API key</string>
     <string name="lbl_effort">Effort</string>
     <string name="effort_none">Off</string>
     <string name="effort_least">Min</string>

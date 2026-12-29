@@ -46,6 +46,8 @@ async def _answer(writer: asyncio.StreamWriter, transport: ClaudeCodeTransport, 
         if reply.status_code == 500 and re.search(r"API Error: 401|claude auth login|OAuth token", reply.text):
             _SIGNED_OUT.touch()
             reply = httpx.Response(401, text=reply.text)
+        elif reply.status_code == 500 and _32_BIT and "newer is required" in reply.text:  # `claude update`, as it says, would not help there
+            reply = httpx.Response(426, text=reply.text)
     else:
         reply = httpx.Response(401, text="Wrong key: set up Termux again from the app's settings")
     kind = reply.headers.get("content-type", "text/event-stream")

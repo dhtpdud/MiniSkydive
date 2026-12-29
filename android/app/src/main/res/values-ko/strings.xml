@@ -106,6 +106,7 @@
     <string name="btn_ask_again">설치 창 열기</string>
     <string name="claude_code_closed">Termux의 Claude Code에 연결할 수 없습니다. Termux를 한 번 연 뒤 다시 시도해 주세요</string>
     <string name="claude_code_refused">Claude Code를 다시 연결해야 합니다. 설정의 모델 프로필에서 ‘자동 연결’을 눌러 주세요</string>
+    <string name="claude_code_too_old">이 32비트 기기에서 실행되는 마지막 Claude Code를 Claude가 더 이상 받지 않습니다. API 키를 쓰는 프로필로 바꿔 주세요</string>
     <string name="lbl_effort">추론 강도</string>
     <string name="effort_none">끔</string>
     <string name="effort_least">최소</string>
