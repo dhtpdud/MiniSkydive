@@ -1,6 +1,7 @@
 """The task manager: hears what the user asks while tasks are running, and decides whose job it is.
 
-The default agent leads a request itself. If another one comes meanwhile, it puts this agent in charge, which opens and
+The default agent leads a request itself. If another one comes meanwhile, or one asks for several things at once, it puts
+this agent in charge, which opens and
 arranges windows, starts new tasks with a lead of their own, and passes on what concerns a running one. It does no work
 itself, so it always has time to listen. Its model only decides; what it decided is carried out here.
 """
@@ -32,7 +33,7 @@ _PATIENCE_S = 20.0  # ... and so long it starts anew with whatever it hears. A v
 _REST_S, _REST_MAX_S = 5.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _NOT_JSON = "Your last answer was not the JSON, so nothing has been done."
 
-_PROMPT = """You are the task manager of MiniSkydive, an AI assistant on the user's Windows PC. While tasks are running, everything the user says comes to you. You do none of the work: each task has a lead, an agent of its own that works on the user's screen or in the background, calls helpers itself, and tells the user the result itself. You decide which task a request is about, arrange the windows, start tasks, and pass on what concerns a running one.
+_PROMPT = """You are the task manager of MiniSkydive, an AI assistant on the user's Windows PC. While tasks are running, everything the user says comes to you, and while none is, a request for several things at once. You do none of the work: each task has a lead, an agent of its own that works on the user's screen or in the background, calls helpers itself, and tells the user the result itself. You decide which task a request is about, arrange the windows, start tasks, and pass on what concerns a running one.
 
 Answer with strict JSON only: {"do": [ACTION, ...]}. The actions are carried out in this order:
 - {"op": "open", "what": "https://..." or an app name, "as": "NAME"}: opens a window, a web page always in a new one. NAME is what later actions call it.
@@ -67,7 +68,7 @@ _AGENTS = """
 Agents that can lead a task, each with its own AI. Choose by what the task needs; a heavy AI is wasted on a simple one and too slow for a game that does not wait:{agents}
 If none of them fits, you can make one for the task, in `agent`: "+ NAME | AI that acts | AI that plans, or - if one does it alone | what the agent is for | extra instructions, or -". The AIs there are: {ais}."""
 
-_CHOOSE = """The user has asked for something else while a task is running, so a task manager is needed. It hears everything the user says from now on, decides which task it is about, arranges the windows and starts other agents. It has to understand misheard and unfinished sentences, to read from a screenshot and a list which window is where, and to keep to many rules at once. Whatever it gets wrong spoils all tasks, so an AI that is less capable than that of `(you)` is never better suited, however quick it is. An agent for one special field is not either.
+_CHOOSE = """The user wants more than one thing done at the same time, so a task manager is needed. It hears everything the user says from now on, decides which task it is about, arranges the windows and starts other agents. It has to understand misheard and unfinished sentences, to read from a screenshot and a list which window is where, and to keep to many rules at once. Whatever it gets wrong spoils all tasks, so an AI that is less capable than that of `(you)` is never better suited, however quick it is. An agent for one special field is not either.
 The user's agents:{agents}
 Is one of them clearly better suited for that than the one marked `(you)`? Go by what each is for and by its AI. Answer with strict JSON only: {{"agent": "NAME"}}, or {{"agent": ""}} if not."""
 
@@ -264,7 +265,7 @@ class TaskManager:
                 x["was used by task"] = was
         picture = await self._crew.picture()
         prompt = (
-            f"[{format_ts()}]\n{news}\n\nTasks, the newest last:\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tasks)
+            f"[{format_ts()}]\n{news}\n\nTasks, the newest last:\n" + ("\n".join(json.dumps(t, ensure_ascii=False) for t in tasks) or "none")
             + self._monitors(picture) + "\nWindows, front to back:\n" + "\n".join(json.dumps(x, ensure_ascii=False) for x in windows)
             + "\nAnswer with the JSON only."
         )

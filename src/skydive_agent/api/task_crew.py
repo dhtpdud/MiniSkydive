@@ -1,7 +1,7 @@
 """The tasks of one app session and who leads each of them.
 
 The first request is a task of the default agent, as ever. What the user asks for while a task runs goes to the task
-manager (`agent/manager.py`), which starts further tasks: each has a lead of its own, a whole agent with memory, notes and
+manager (`agent/manager.py`), and so does a request in which the default agent finds several tasks. It starts them: each has a lead of its own, a whole agent with memory, notes and
 helpers. All of them tell the user their results themselves.
 """
 from __future__ import annotations
@@ -394,6 +394,15 @@ class TaskCrew:
     def hear(self, text: str, *, sure: bool = True, whole: bool = False) -> None:
         if sure or whole:  # they went on speaking, so it was more than a noise
             self.heard(text)
+        self._pass_on(text, sure, whole)
+
+    def take_over(self, request: str) -> None:
+        """The default agent has found several tasks in its request, and leaves all of it to the task manager."""
+        self._tasks.remove(self.task_of(self.default))  # type: ignore[arg-type]  # or it would look as if somebody were at it
+        self.room.release(self.default.name)
+        self._pass_on(request, True, False)
+
+    def _pass_on(self, text: str, sure: bool, whole: bool) -> None:
         self._replace_manager()
         if self.manager is not None:
             self.manager.hear(text, sure=sure, whole=whole)

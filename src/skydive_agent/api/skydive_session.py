@@ -41,7 +41,7 @@ from ..actions.executor import (
 from ..actions.parser import INK_STYLE_KEYS, TEXT_STYLE_KEYS, hold_ms, is_resting, match_instant_clear, match_instant_partial_prep
 from ..actions.rhythm import MAX_PLAY_S
 from ..agent.manager import TaskManager
-from ..agent.prompts import TASKS_PROMPT
+from ..agent.prompts import HAND_OVER_PROMPT, TASKS_PROMPT
 from ..agent.runtime import _NON_GUI_VERBS, _NOTE_VERBS, _OVERLAY_VERBS, SkyDiveRuntime
 from ..agent.team import AgentTeam
 from ..agent_screen import AgentScreen
@@ -791,7 +791,8 @@ class SkydiveAppSession:
         self.runtime.on_event(self._on_runtime_event)
         if agent_screen is not None and hidden_browser is not None:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)
-            self.runtime.rules, self.runtime.shares_screen = TASKS_PROMPT, self.crew.shares
+            self.runtime.rules, self.runtime.shares_screen = TASKS_PROMPT + HAND_OVER_PROMPT, self.crew.shares
+            self.runtime.may_hand_over = lambda: self.crew.task_of(self.crew.default) is not None
             self.runtime.sync_target_prompt()
         self.runtime.hears_user = lambda: self.hears_user
         # Ongoing requests that outlive a restart (`keep_requests`)
@@ -1364,6 +1365,14 @@ class SkydiveAppSession:
                 if status in ("early_acted", "early_noop"):
                     if self.runtime._state != "running" and self._asr_in_flight == 0:
                         await self._settle_label()
+                    return
+                if status == "handed_over":
+                    if self._voice_task_id == self._active_task_id:  # and what the user still says of it goes there too
+                        self._voice_task_id = None
+                        self._voice_to_manager = self._voice_sure = True
+                    self.crew.take_over(str(ev.data["goal"]))
+                    await self._close_active_tasks("stopped", outcome="superseded", reason="handed_over")
+                    await self.set_label("Working", detail="Planning")
                     return
                 outcome_map = {
                     "completed": "completed",
