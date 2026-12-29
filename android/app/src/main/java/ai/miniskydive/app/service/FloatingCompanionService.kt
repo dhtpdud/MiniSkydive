@@ -85,6 +85,9 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
     /** Actions follow at once, so a thought keeps its place long enough to be read. */
     private var progressStaysUntil = 0L
 
+    /** So long nothing but an answer replaces the caption: the user is still speaking, or has to read an answer. */
+    private var captionHeldUntil = 0L
+
     /** What the capsule shows only while it is unfolded. */
     private val foldedAway = mutableListOf<View>()
     private var unfolded = false
@@ -795,7 +798,7 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
             val ink = inkView
             if (ink != null && settings.captions && text.length <= CAPTION_CHARS && '\n' !in text) {
                 bubbleCard?.visibility = View.GONE
-                progressStaysUntil = SystemClock.uptimeMillis() + 4000L
+                captionHeldUntil = SystemClock.uptimeMillis() + 4000L
                 ink.showProgress(text)
             } else {
                 showFloatingBubble(text, autoHideMs = 10_000L)
@@ -807,10 +810,18 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
         mainHandler.post {
             val now = SystemClock.uptimeMillis()
             val thought = text.startsWith("💭")
+            if (now < captionHeldUntil) return@post
             if (bubbleCard?.visibility == View.VISIBLE || (!thought && now < progressStaysUntil)) return@post
             if (thought) progressStaysUntil = now + 4000L
             inkView?.showProgress(text)
         }
+    }
+
+    override fun onHearing(text: String) {
+        if (!settings.captions) return
+        captionHeldUntil = SystemClock.uptimeMillis() + HEARING_MS
+        // The newest words count: a caption that is too long loses its end.
+        inkView?.showProgress("🎙 " + if (text.length > HEARING_CHARS) "…" + text.takeLast(HEARING_CHARS) else text, HEARING_MS)
     }
 
     override suspend fun findApp(name: String): String =
@@ -837,6 +848,13 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
         onStateChanged(state)
     }
 
+    private var waiting = 0
+
+    override fun onWaiting(requests: Int) {
+        waiting = requests
+        onStateChanged(state)
+    }
+
     override fun onStateChanged(state: BrainState) {
         this.state = state
         mainHandler.post {
@@ -854,13 +872,14 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
                 BrainState.PAUSED -> Triple(getString(R.string.state_paused), "#F59E0B", "#F59E0B")
                 BrainState.IDLE -> Triple(getString(R.string.state_idle), "#94A3B8", "#64748B")
             }
-            badge.text = title + (if (watching) "  👁" else "") + (if (helpers > 0) "  ⚙ $helpers" else "")
+            badge.text = title + (if (watching) "  👁" else "") + (if (helpers > 0) "  ⚙ $helpers" else "") + (if (waiting > 0) "  ⏭ $waiting" else "")
             badge.contentDescription = listOfNotNull(
                 title, if (watching) getString(R.string.state_watching) else null, if (helpers > 0) getString(R.string.state_helpers, helpers) else null,
+                if (waiting > 0) getString(R.string.state_waiting, waiting) else null,
             ).joinToString()
             badge.setTextColor(Look.color(fg))
             badge.background = roundedBg("#240F172A", border, radiusDp = 18f, strokeDp = 1f)
-            stopButton?.visibility = if (busy || watching || helpers > 0) View.VISIBLE else View.GONE
+            stopButton?.visibility = if (busy || watching || helpers > 0 || waiting > 0) View.VISIBLE else View.GONE
             // Holding BACK opens the input field, and ends a running task, but not the helpers: the user may only want to ask for more.
             stopButton?.text = getString(if (isTv && brain.isRunning()) R.string.capsule_stop_tv else R.string.capsule_stop)
         }
@@ -887,6 +906,12 @@ class FloatingCompanionService : Service(), ExecutorBridge, AppControl {
     companion object {
         /** Fits on the two lines of a caption. */
         private const val CAPTION_CHARS = 60
+
+        /** ... also in Korean on a narrow phone. */
+        private const val HEARING_CHARS = 40
+
+        /** Longer than it takes to understand the next words, so that they only change. If it was nothing after all, they are soon gone. */
+        private const val HEARING_MS = 2000L
 
         private const val CHANNEL_ID = "miniskydive_companion"
         private const val NOTIF_ID = 8790

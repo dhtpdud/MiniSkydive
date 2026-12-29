@@ -55,6 +55,9 @@
     <string name="brain_model_not_configured">请先在 MiniSkydive 设置中填写接口地址与模型</string>
     <string name="brain_capture_failed">无法截取当前屏幕，请先开启 MiniSkydive 无障碍控屏服务</string>
     <string name="brain_watch_over">已停止留意屏幕：%1$s</string>
+    <string name="brain_does_next">⏭ 做完后接着做：%1$s</string>
+    <string name="brain_looks_up">⚙ 这个我同时去查，查到就告诉您</string>
+    <string name="brain_task_dropped">已取消该任务</string>
     <string name="brain_screen_was_off">屏幕关闭太久，无法确认任务是否已完成。如还有未完成的事，请再说一遍</string>
     <string name="brain_locked">锁屏时不会开始新任务，请解锁后再说一遍</string>
     <string name="brain_done">已完成：%1$s</string>
@@ -121,6 +124,7 @@
     <string name="desc_use_for">默认智能体为任务选择智能体时会参考这句话。</string>
     <string name="state_watching">正在留意屏幕</string>
     <string name="state_helpers">后台有 %1$d 个智能体在工作</string>
+    <string name="state_waiting">%1$d 个任务在等待</string>
     <string name="lbl_edited_agent">正在编辑的智能体</string>
     <string name="mark_default">（默认）</string>
     <string name="btn_add_agent">添加智能体</string>

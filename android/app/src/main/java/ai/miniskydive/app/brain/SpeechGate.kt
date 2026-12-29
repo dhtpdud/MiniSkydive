@@ -39,7 +39,7 @@ sealed interface Heard {
     /** The wake word on its own: the command is still to come. */
     object Called : Heard
 
-    /** Said while a task runs. It goes on and judges for itself whether this was meant for it. */
+    /** Said while a task runs, perhaps not to the assistant: the task manager judges. */
     data class Overheard(val text: String) : Heard
 
     /** `continued`: `text` is the previous command plus what the user said next, not a separate command. */
@@ -64,6 +64,9 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
 
     /** False = only the wake word starts anything. */
     val isAwake get() = called || !settings().wakeEnabled
+
+    /** It would be asleep by now, if helpers were not at work. */
+    val isOverdue get() = settings().wakeEnabled && now() >= awakeUntil
 
     fun wake() {
         called = true
@@ -92,12 +95,12 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         stayAwake()
     }
 
-    /** Call this regularly. True = it has just fallen asleep. */
-    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false): Boolean {
+    /** Call this regularly. True = it has just fallen asleep. `helped`: only helpers are at work. */
+    fun sleepIfIdle(running: Boolean, speaking: Boolean, sounds: Boolean = false, helped: Boolean = false): Boolean {
         if (!called || !settings().wakeEnabled) return false
         if (running) stayAwake()
         val soundCame = awaitsSound && sounds // then `speaking` may be that sound
-        if (running || (!soundCame && (speaking || now() < awakeUntil))) return false
+        if (running || (!soundCame && (helped || speaking || !isOverdue))) return false
         standby()
         return true
     }
@@ -126,10 +129,10 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
             if (continued) commandEndedAt = endedAt // "음..." between two parts of a sentence
             return Heard.Ignored
         }
-        if (called) stayAwake()
-        // A running task judges for itself, unless it is certain that this was meant for us: called by the wake word,
+        // While a task runs an AI judges, unless it is certain that this was meant for us: called by the wake word,
         // a stop phrase, or the rest of the command.
         if (running && !addressed && !continued && startedAt - calledAt > CALL_S && !endsCommand(text)) return Heard.Overheard(text)
+        if (called) stayAwake()
         calledAt = Double.NEGATIVE_INFINITY
         if (!continued) commandBeganAt = startedAt
         command = if (endsCommand(whole)) "" else whole // what follows "stop" is a new command
@@ -137,13 +140,18 @@ class SpeechGate(private val settings: () -> AgentSettings, private val now: () 
         return Heard.Command(whole, continued)
     }
 
-    /** The command that [judge] would find in `said` if it ended here, without keeping anything. Null = there is none, or a running task takes it. */
-    fun peek(said: String, startedAt: Double, running: Boolean): Heard.Command? {
+    /** What of `said` is for the assistant, and whether it was called by the wake word in it. Null = nothing so far. */
+    fun meant(said: String): Pair<String, Boolean>? {
         val cfg = settings()
         val parts = if (cfg.wakeEnabled) splitWakeWord(said.trim(), cfg.wakeWords) else null
         val addressed = parts != null && (!isAwake || isVoiceFiller(parts.first))
         val text = if (addressed) parts!!.second else said.trim()
-        if (!addressed && !isAwake || isVoiceFiller(text)) return null
+        return if (!addressed && !isAwake || isVoiceFiller(text)) null else text to addressed
+    }
+
+    /** The command that [judge] would find in `said` if it ended here, without keeping anything. Null = there is none, or a running task takes it. */
+    fun peek(said: String, startedAt: Double, running: Boolean): Heard.Command? {
+        val (text, addressed) = meant(said) ?: return null
         val whole = if (addressed) text else withPrevious(text, startedAt)
         return if (running && whole == text) null else Heard.Command(whole, continued = whole != text)
     }

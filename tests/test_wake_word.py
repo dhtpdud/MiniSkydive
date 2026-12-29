@@ -671,6 +671,22 @@ def test_the_sound_of_a_video_it_started_is_not_taken_for_the_user(tmp_path):
     asyncio.run(run())
 
 
+def test_after_a_typed_request_it_listens_like_after_the_wake_word(tmp_path):
+    async def run():
+        session, llm = _scripted_session(tmp_path, '<gate>\nopen_url "https://a.b"', 'done "played"')
+        session._awake = False  # nobody has called it yet
+        await session.handle_json(json.dumps({"type": "input.text.append", "data": {"text": "테트리스 해줘"}}))
+        await _until(lambda: llm.prompts)
+        await _say(session, "오른쪽에 next 보이지? 그걸 보고 플레이해")
+        assert [t["text"] for t in session.ws.of("live.transcript") if t["final"]] == ["오른쪽에 next 보이지? 그걸 보고 플레이해"]
+        llm.gate.set()
+        await _until(lambda: session._active_task_id is None)
+        assert "오른쪽에 next 보이지?" in str(llm.prompts[1])
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
 def test_told_to_rest_it_is_on_standby_at_once(tmp_path):
     async def run():
         session, llm = _scripted_session(tmp_path, 'standby\ndone "resting"')

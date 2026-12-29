@@ -89,6 +89,12 @@ interface ExecutorBridge {
 
     /** While the screen is watched for something the user waits for, it has to stay on. */
     fun onWatching(on: Boolean) {}
+
+    /** So many requests wait for the running task to end. */
+    fun onWaiting(requests: Int) {}
+
+    /** What the user has said to the assistant so far, while they are still speaking. */
+    fun onHearing(text: String) {}
 }
 
 /**
@@ -120,6 +126,8 @@ class SkydiveMobileBrain(
 
     /** The running task, as the user sees it in the settings. */
     private var item: TaskItem? = null
+
+    private val outlet = bridge
 
     private val bridge: ExecutorBridge = object : ExecutorBridge by bridge {
         override fun onAssistantSay(text: String) {
@@ -169,7 +177,7 @@ class SkydiveMobileBrain(
     private var lookedAt = Double.NEGATIVE_INFINITY
     private var lookJob: Job? = null
 
-    /** What the user has typed for the running task since it last looked. Null = it does not take anything in. */
+    /** What the user has added to the running task since it last looked. Null = it does not take anything in. */
     private var added: MutableList<String>? = null
 
     private var activeJob: Job? = null
@@ -177,7 +185,27 @@ class SkydiveMobileBrain(
     private var liveListening = false
     private val isShutdown = AtomicBoolean(false)
 
-    /** What was said since the running task last looked. Null = no task that could still take it in. */
+    /** A request that is done once nothing else runs. `at`: when the user gave it. */
+    private class Waiting(val text: String, val from: String, val at: Double, val voice: Boolean = false)
+
+    private val waiting = mutableListOf<Waiting>()
+
+    /** What the task manager has not decided about yet. */
+    private val said = mutableListOf<Said>()
+    private var managing: Job? = null
+    private val managerTransport by lazy(newTransport) // stopping the running task ends all calls of `transport`
+    private val managerLog = ArrayDeque<String>()
+
+    /** The last command went to the task manager, so what continues it goes there as well. */
+    private var handedOver = false
+
+    /** The requests that the task manager gave to helpers: their results are told at once, also while a task runs. */
+    private val aside = mutableSetOf<String>()
+
+    /** (request, answer) that the conversation does not have yet, because a task was running. */
+    private val toldAside = mutableListOf<Pair<String, String>>()
+
+    /** The same for what was said and that the task manager has not judged, so the task has to. Null = no task that could still take it in. */
     private var overheard: MutableList<String>? = null
     private val speechSignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -191,6 +219,7 @@ class SkydiveMobileBrain(
     fun shutdown() {
         isShutdown.set(true)
         liveListening = false
+        stopManaging()
         cancelTask()
         team?.stop()
         scope.cancel(CancellationException("SkydiveMobileBrain shutdown"))
@@ -212,9 +241,12 @@ class SkydiveMobileBrain(
 
     /** Call this regularly. What the helpers have found out waits until nobody is speaking: that may be a request, and it comes first. */
     fun sleepIfIdle(speaking: Boolean) {
-        if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays)) refreshState()
-        if (!speaking) tellReports()
-        if (!speaking) lookAgain()
+        if (gate.sleepIfIdle(isRunning(), speaking, bridge.soundPlays, helped = team?.busy == true)) refreshState()
+        if (!speaking) {
+            tellReports()
+            startWaiting()
+            lookAgain()
+        }
         if (clock() - tidiedAt > 3600) tidyHistory()
     }
 
@@ -292,10 +324,163 @@ class SkydiveMobileBrain(
         }
     }
 
+    // MARK: - What the user says while a task runs
+
+    /** Has the task manager decide whose job `text` is. */
+    private fun handOver(text: String, sure: Boolean, whole: Boolean = false) {
+        if (whole) {
+            fun isPart(before: String) = text.startsWith(before.trimEnd('.', '。', ' '))
+            stopManaging()
+            if (said.lastOrNull()?.let { isPart(it.text) } == true) said.removeAt(said.lastIndex)
+            queue { removeAll { isPart(it.from) } }
+            team?.takeBack(text)
+        }
+        said += Said(text, sure, whole, clock())
+        speechSignal.trySend(Unit)
+        manage {}
+    }
+
+    private fun manage(first: suspend () -> Unit) {
+        if (managing?.isActive == true) return
+        managing = scope.launch {
+            first()
+            while (said.isNotEmpty()) decide()
+        }
+    }
+
+    private fun stopManaging() {
+        if (managing?.isActive != true) return
+        managing?.cancel()
+        managerTransport.cancelActiveCall()
+    }
+
+    private suspend fun decide() {
+        val news = said.toList()
+        val running = activeJob?.takeIf { added != null }
+        // The numbers are those of now, whatever has ended once the answer is there.
+        val tasks = listOfNotNull(running?.let { job -> "running: ${item?.request.orEmpty()}" to { if (activeJob === job && isRunning()) endTask("voice_stop") } }) +
+            waiting.map { "waiting: ${it.text}" to { queue { remove(it) } } } +
+            team?.underway().orEmpty().map { (request, end) -> "in the background: $request" to end }
+        val actions = askManager(TaskManager.heard(news), tasks.map { it.first })
+        said.removeAll(news)
+        managerLog += news.joinToString("\n") { "- ${JSONObject.quote(it.text)}" } + " -> " + (actions?.joinToString() ?: "passed on to the running task")
+        while (managerLog.size > MANAGER_LOG) managerLog.removeFirst()
+        if (actions.isNullOrEmpty()) { // nobody else can make anything of it
+            for (it in news) if (it.sure || actions == null) passOn(it.text, it.text, it.at, it.sure)
+        } else {
+            carryOut(actions, news.last(), tasks.map { it.second })
+        }
+    }
+
+    private fun carryOut(actions: List<JSONObject>, last: Said, ends: List<() -> Unit>) {
+        val shown = mutableListOf<String>()
+        val jobs = mutableListOf<String>()
+        for (action in actions) {
+            val text = action.optString("text").trim()
+            val op = action.optString("op")
+            when {
+                op == "stop" -> ends.getOrNull(action.optInt("task") - 1)?.let {
+                    it()
+                    shown += bridge.getString(R.string.brain_task_dropped)
+                }
+                op == "say" -> shown += text
+                op == "tell" -> passOn(text, last.text, last.at, sure = true)
+                op == "now" -> {
+                    bridge.clearTemporaryOverlay()
+                    launchTask(text, voice = false, continued = false)
+                }
+                op == "background" && team?.ready == true -> jobs += text
+                else -> { // `next`, also for a `background` that there is no helper for
+                    queue { add(Waiting(text, last.text, last.at)) }
+                    if (isRunning()) shown += bridge.getString(R.string.brain_does_next, text) // else it starts right away
+                }
+            }
+        }
+        if (jobs.isNotEmpty()) {
+            shown += bridge.getString(R.string.brain_looks_up)
+            history?.add("USER", last.text)
+            aside += last.text
+            team?.order(last.text, jobs)
+            remember(TaskItem(last.text).also { it.state = TaskItem.State.DONE }) // its answer comes with the reports
+        }
+        if (shown.isNotEmpty()) sayAside(shown.joinToString("\n"))
+    }
+
+    /** To the running task, or if it has ended meanwhile, as the next one. */
+    private fun passOn(text: String, from: String, at: Double, sure: Boolean) {
+        val task = if (sure) added else overheard
+        if (task == null) return queue { add(0, Waiting(text, from, at, voice = !sure)) }
+        if (sure) history?.add("USER", text)
+        task += text
+        speechSignal.trySend(Unit)
+    }
+
+    private fun queue(change: MutableList<Waiting>.() -> Unit) {
+        val before = waiting.size
+        waiting.change()
+        if (waiting.size != before) bridge.onWaiting(waiting.size)
+    }
+
+    private fun startWaiting() {
+        if (isShutdown.get() || isRunning() || managing?.isActive == true) return
+        val next = waiting.firstOrNull()?.takeIf { clock() - it.at >= SETTLED_S } ?: return
+        queue { removeAt(0) }
+        bridge.clearTemporaryOverlay()
+        launchTask(next.text, next.voice, continued = false)
+    }
+
+    /** Null = it gave no answer that can be used. */
+    private suspend fun askManager(news: String, tasks: List<String>): List<JSONObject>? {
+        val settings = settingsProvider()
+        val llm = settings.planning.let { it.copy(effort = if (it.effort == "none") "none" else "low", webSearch = false) }
+        val messages = TaskManager.messages(
+            news, tasks, managerLog, team?.takeIf { it.ready }?.agents().orEmpty(), OpenAICompatibleClient.userInstructions(settings.commonInstructions),
+        )
+        val patience = scope.launch {
+            delay(MANAGER_MS)
+            managerTransport.cancelActiveCall()
+        }
+        return try {
+            TaskManager.actions(withContext(ioDispatcher) { managerTransport.reflect(llm, messages) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        } finally {
+            patience.cancel()
+        }
+    }
+
+    /** Not the answer of the running task. */
+    private fun sayAside(text: String) {
+        history?.add("SAY", text)
+        outlet.onAssistantSay(text)
+    }
+
+    /** Tells the user what helpers have found out while a task runs. If that fails, [tellReports] does it afterwards. */
+    private fun tellAside() {
+        val report = reported.firstOrNull { it.first in aside } ?: return
+        manage {
+            val answer = askManager(TaskManager.found(report.first, report.second), emptyList())
+                ?.filter { it.optString("op") == "say" }?.joinToString("\n") { it.optString("text").trim() }?.trim()
+            aside -= report.first
+            if (answer.isNullOrEmpty() || !reported.remove(report)) return@manage
+            history?.add("HELPERS", report.second)
+            sayAside(answer)
+            recent.firstOrNull { it.request == report.first }?.answer = answer
+            toldAside += report.first to answer
+            managerLog += "The user was told: $answer"
+        }
+    }
+
     /** Has the AI tell the user what the helpers have found out, once it does nothing else. */
     private fun tellReports() {
-        if (isShutdown.get() || isRunning()) return
+        if (isShutdown.get()) return
+        if (isRunning()) return tellAside()
+        if (managing?.isActive == true) return
         val (request, reports) = reported.firstOrNull() ?: return
+        aside -= request
         launchTask(AgentTeam.reported(request, reports, team?.takeTried().orEmpty(), canBeKept = app != null), voice = false, continued = false, reports = true)
     }
 
@@ -304,34 +489,41 @@ class SkydiveMobileBrain(
      * never auto-resume, and ends their ongoing requests.
      */
     fun interrupt(reason: String = "user_stop") {
-        val wasActive = isRunning() || team?.busy == true || watch != null
-        val failed = routeInUse
-        cancelTask()
+        stopManaging()
+        if (isRunning() || team?.busy == true || watch != null || waiting.isNotEmpty() || said.isNotEmpty()) endTask(reason) else cancelTask()
+        said.clear()
+        queue { clear() }
         team?.stop()
         watch = null
         reported.clear()
+        aside.clear()
         requestsJob?.cancel() // or its late answer would bring back what is cleared here
         gate.forgetCommand()
         dictating?.cancel()
         calculator.forget()
         early = null
-        if (wasActive) {
-            memory.recordUserCancellation(reason)
-            history?.add("STOPPED", "by the user")
-            gate.taskEnded(bridge.soundPlays)
-        }
         if (isShutdown.get()) return
-        scope.launch(ioDispatcher) {
-            if (failed != null) routes?.drop(failed.id)
-            requestsFile?.delete()
-        }
+        scope.launch(ioDispatcher) { requestsFile?.delete() }
         refreshState()
     }
+
+    /** Ends only the running task, and keeps the AI from going on with it. */
+    private fun endTask(reason: String) {
+        routeInUse?.let { scope.launch(ioDispatcher) { routes?.drop(it.id) } }
+        cancelTask()
+        memory.recordUserCancellation(reason)
+        history?.add("STOPPED", "by the user")
+        gate.taskEnded(bridge.soundPlays)
+        refreshState()
+    }
+
+    /** It still listens only because helpers are at work, which can take long: not everything said meanwhile is a command. */
+    private val listensForHelpers get() = team?.busy == true && gate.isOverdue
 
     /** Something heard by the open microphone. Times are in seconds, by the clock of this class. */
     fun onSpeech(text: String, startedAt: Double, endedAt: Double): Heard {
         if (isShutdown.get()) return Heard.Ignored
-        val heard = gate.judge(text, startedAt, endedAt, running = overheard != null)
+        val heard = gate.judge(text, startedAt, endedAt, running = overheard != null || listensForHelpers)
         if (heard !is Heard.Command || abs(startedAt - earlyAt) > SAME_SPEECH_S) early = null
         when (heard) {
             is Heard.Command -> if (calculator.concerns(heard.text, ended = true) && (!isRunning() || heard.continued) && !bridge.isLocked) {
@@ -346,7 +538,7 @@ class SkydiveMobileBrain(
             } else {
                 start(heard.text, voice = true, continued = heard.continued)
             }
-            is Heard.Overheard -> {
+            is Heard.Overheard -> if ((added != null || team?.busy == true) && !bridge.isLocked) handOver(heard.text, sure = false) else {
                 overheard?.add(heard.text)
                 speechSignal.trySend(Unit)
             }
@@ -357,12 +549,13 @@ class SkydiveMobileBrain(
     }
 
     /**
-     * What is being said right now, as far as it has been understood: opens the app that is named, and types into the calculator.
+     * What is being said right now, as far as it has been understood: shows it, opens the app that is named, and types into the calculator.
      * [onSpeech] gets all of it once it has been said. False = hearing more of it before that is of no use.
      */
     suspend fun onPartialSpeech(text: String, startedAt: Double): Boolean {
         if (isShutdown.get() || !liveListening || bridge.isLocked) return false
-        val heard = gate.peek(text, startedAt, isRunning()) ?: return text.count { it.isLetterOrDigit() } < CALL_LETTERS
+        bridge.onHearing(gate.meant(text)?.first ?: return text.count { it.isLetterOrDigit() } < CALL_LETTERS)
+        val heard = gate.peek(text, startedAt, isRunning() || listensForHelpers) ?: return true
         if (calculator.follow(heard.text, startedAt, heard.continued, ended = false) || isRunning()) return true
         val cmd = opening(heard.text, ActionParser::matchOpening) ?: return true
         if (early?.target == cmd.target) return true
@@ -422,9 +615,10 @@ class SkydiveMobileBrain(
             return null
         }
 
-        if (!voice) added?.let {
-            it += text
-            speechSignal.trySend(Unit)
+        // With a task running it may be about that one or something else.
+        handedOver = if (continued) handedOver else added != null
+        if (handedOver) {
+            handOver(text, sure = true, whole = continued)
             return activeJob
         }
 
@@ -442,9 +636,13 @@ class SkydiveMobileBrain(
         val before = watched?.request ?: if (reports) reported.first().first else null
         val task = if (before != null) recent.firstOrNull { it.request == before } else TaskItem(text).also {
             if (continued && recent.firstOrNull()?.let { text.startsWith(it.request.trimEnd('.', '。', ' ')) } == true) recent.removeAt(0) // the first part of it
-            recent.add(0, it)
-            if (recent.size > MOST_RECENT) recent.removeAt(MOST_RECENT)
+            remember(it)
         }
+        for ((asked, answer) in toldAside) {
+            memory.appendUser("[MODE: FAST_ACTION]\nUser request, done in the background while you were at another task: $asked")
+            memory.appendAssistant("say ${JSONObject.quote(answer)}")
+        }
+        toldAside.clear()
         item = task
         val job = scope.launch {
             var outcome: Outcome? = Outcome.COMPLETED
@@ -455,6 +653,7 @@ class SkydiveMobileBrain(
                 throw e
             } catch (_: ScreenWasOff) {
                 if (reports) return@launch // the screen is on again now, so they are told next
+                queue { clear() } // after so long the user has something else in mind
                 bridge.getString(R.string.brain_screen_was_off)
             } catch (_: ClaudeCodeClosed) {
                 bridge.getString(R.string.claude_code_closed)
@@ -480,6 +679,11 @@ class SkydiveMobileBrain(
             }
         }
         return job
+    }
+
+    private fun remember(task: TaskItem) {
+        recent.add(0, task)
+        if (recent.size > MOST_RECENT) recent.removeAt(MOST_RECENT)
     }
 
     /** A helper's whole life. True = the job is done. What it has to tell goes to `onAssistantSay`. */
@@ -567,7 +771,6 @@ class SkydiveMobileBrain(
             bridge.onStateChanged(BrainState.WORKING)
             step++
             burst++
-
             val screen = capture()
             if (screen == null) {
                 bridge.onAssistantSay(bridge.getString(R.string.brain_capture_failed))
@@ -584,7 +787,9 @@ class SkydiveMobileBrain(
             }
             goal = request +
                 (if (typed.isEmpty()) "" else "\n$ADDED_NOTE\n" + typed.joinToString("\n") { "- $it" }) +
-                (if (heard.isEmpty()) "" else "\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" })
+                (if (heard.isEmpty()) "" else "\n$HEARD_NOTE\n" + heard.takeLast(8).joinToString("\n") { "- \"$it\"" }) +
+                // "No, do not send it" cannot wait for the task manager
+                (if (said.isEmpty()) "" else "\n$JUST_SAID_NOTE\n" + said.joinToString("\n") { "- \"${it.text}\"" })
             val unseen = bridge.takeNotes().let { if (it.isEmpty()) "" else "Not on the screenshot: $it\n" }
             val prompt = StringBuilder("$modeTag\n")
             if (step == 1) {
@@ -1090,6 +1295,13 @@ class SkydiveMobileBrain(
         /** What the user has asked for since the app was started, the newest first. */
         val recent = mutableListOf<TaskItem>()
         const val MOST_RECENT = 20
+
+        /** The user waits for the task manager, and the running task can take in what they said as well. */
+        const val MANAGER_MS = 30_000L
+        const val MANAGER_LOG = 8
+
+        /** Somebody who pauses for less than this may go on with the same sentence. */
+        const val SETTLED_S = 2.0
         const val MAX_FAST_BURST = 12
         const val MAX_WAITS = 8
 
@@ -1140,6 +1352,8 @@ class SkydiveMobileBrain(
         const val HEARD_NOTE = "Heard near the microphone while you work, oldest first. It may be meant for you, or be people talking to each other, " +
             "a call, or a video. Follow it, even over the request above, ONLY if it clearly adds to, corrects, or stops this " +
             "request or gives you a new one. Otherwise ignore it: do not reply to it or mention it, and carry on with the request."
+        const val JUST_SAID_NOTE = "Said this very moment, and the task manager is still deciding whose job it is. If it corrects, forbids or stops something in " +
+            "THIS request, obey it now. Do nothing else for it and do not reply to it: that is taken care of."
         const val ROUTES_NOTE = "Ways that worked for this user's earlier tasks, as `#number task: steps`. If one fits the request, follow it instead of " +
             "exploring, and write `# route NUMBER` on the line before your first command. A route is a hint, never an order: the request " +
             "and the current screen always win, so act on what you see when they differ, and do nothing the user did not ask for."

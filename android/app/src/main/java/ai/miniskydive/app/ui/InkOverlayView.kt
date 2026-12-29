@@ -81,13 +81,13 @@ class InkOverlayView(context: Context) : View(context) {
     }
 
     /** Beside the floating bar: what was heard, or what the AI thinks or does. "" removes it. */
-    fun showProgress(text: String) {
+    fun showProgress(text: String, ms: Long = 7000L) {
         post { // after a `clearTemporary` that was asked for before it
             val line = text.trim().replace(Regex("\\s+"), " ")
             val room = (width * 0.9f - 24f * density).coerceIn(1f, 480f * density).toInt()
             progress = if (line.isEmpty()) null else StaticLayout.Builder.obtain(line, 0, line.length, progressPaint, room)
                 .setAlignment(Layout.Alignment.ALIGN_CENTER).setMaxLines(2).setEllipsize(TextUtils.TruncateAt.END).build()
-            progressExpiresMs = SystemClock.uptimeMillis() + 7000L
+            progressExpiresMs = SystemClock.uptimeMillis() + ms
             invalidate()
         }
     }

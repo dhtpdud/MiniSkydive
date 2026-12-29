@@ -451,7 +451,7 @@ def test_the_app_session_tells_the_user_and_stop_stops_the_helpers(tmp_path, mon
     screen = _Screen()
     app.state.agent_screen.__class__ = _Screen
     app.state.agent_screen.__dict__.update(screen.__dict__)
-    rt.cfg.voice.wake_enabled = True  # and asleep: the result must be told all the same
+    rt.cfg.voice.wake_enabled = True
     with TestClient(app) as client, client.websocket_connect("/v1/session") as ws:
         ws.send_json({"type": "session.create", "data": {"mode": "drive"}})
         ws.send_json({"type": "input.text.append", "data": {"text": "두 곳 비교해줘"}})
@@ -461,9 +461,10 @@ def test_the_app_session_tells_the_user_and_stop_stops_the_helpers(tmp_path, mon
             data = msg.get("data") or {}
             if msg["type"] == "say":
                 said.append(data["text"])
+                session = next(iter(app.state.sessions._app_sessions.values()))
+                session._awake = False  # the result must be told all the same
             if msg["type"] == "task.updated":
                 titles.append(data["title"])
-        session = next(iter(app.state.sessions._app_sessions.values()))
         assert "맡겼어요" in said and set(titles) == {"두 곳 비교해줘"} and not session._awake
         assert app.state.agent_screen.on  # it is the user who closes it, so that the next job needs no password
         stopped = []
