@@ -112,6 +112,9 @@ def test_a_shell_command_cannot_turn_the_protection_off_unasked():
     ("chrome", "Discord | #general | Server - Google Chrome", "chat"), ("chrome", "Home / X - Google Chrome", "chat"),
     ("chrome", "How to use Discord - YouTube - Google Chrome", ""), ("notepad", "Slack - Notepad", ""), ("explorer", "Downloads", "files"),
     ("chrome", "새 대화 - Claude - Google Chrome", "claude"), ("chrome", "Google Gemini - Google Chrome", "gemini"), ("outlook", "Inbox", "mail"),
+    ("chrome", "Google 메시지 웹 버전 - Chrome", "chat"), ("chrome", "(2) Google 訊息網頁版 - Google Chrome", "chat"),
+    ("chrome", "Google Messages for web - Google Chrome", "chat"), ("chrome", "Google 信息网页版 - Google Chrome", "chat"),
+    ("chrome", "How to use Google Messages for web - YouTube - Google Chrome", ""),
 ])
 def test_what_a_window_is_for(program, title, app):
     assert risky._app(program, title) == app
@@ -212,6 +215,13 @@ def test_what_the_field_holds_counts_also_if_the_user_typed_it(pc):
     for name in ("Search", "Search messages", "검색", "대화 검색", "Find or start a conversation"):
         pc.focus = control("field", name, "mom")
         assert look("press enter") is None and look('type "mom\\n"') is None
+    pc.windows[SHOP], pc.front = ("chrome", "WhatsApp - Google Chrome"), SHOP
+    for name in ("주소창 및 검색창", "地址和搜索栏", "網址與搜尋列", "Address and search bar", "이메일 주소 입력"):
+        pc.focus = control("field", name)
+        assert look('type "naver.com\\n"') is None, name
+    for name in ("#주소록에 메시지 보내기", "Message #주소록", "Message #address", "在 #地址 发消息", "메시지 입력"):
+        pc.focus = control("field", name)
+        assert look('type "hi\\n"') == ("send", "hi"), name
     pc.front, pc.focus = CHAT, control("field", "Password", "", password=True)
     pc.at = control("button", "Send")
     assert look("click 5 5", {CHAT: "geheim"}) == ("send", "")  # never shown on the card
@@ -331,6 +341,15 @@ def test_a_terminal_is_no_way_around(pc):
     assert look('type "dir\\n"') is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="its window is a Windows one")
+def test_a_classic_console_belongs_to_what_runs_in_it(monkeypatch):
+    monkeypatch.setattr(risky.win, "_program_of", lambda pid: ("C:/Git/bin/bash.exe", ""))
+    monkeypatch.setattr(risky, "_class", lambda window: "")
+    assert risky.of_window(0)[0] == "bash"
+    monkeypatch.setattr(risky, "_class", lambda window: "ConsoleWindowClass")
+    assert risky._app(*risky.of_window(0)) == "terminal"
+
+
 # The question
 
 SEND = 'click 5 5'
@@ -339,18 +358,32 @@ Image.new("RGB", (100, 100), "white").save(_jpeg, "JPEG")
 PICTURE = ScreenFrame(_jpeg.getvalue(), 100, 100, bounds=(0, 0, 100, 100))
 
 
-def test_only_a_whole_yes_or_no_is_an_answer():
-    for text in ("응", "네.", "예", "그래", "응응", "네, 보내 주세요.", "보내 줘", "해 줘", "확인", "Yes.", "ok", "Send!", "go ahead", "yes, send it", "好的", "发送"):
-        assert _answer_in(text, "send") is True, text
-    for text in ("아니", "아니요.", "취소", "하지 마", "보내지 마", "아니, 하지 마", "No.", "cancel", "don't", "No, don't send it", "不要", "안 보내", "不是", "否"):
-        assert _answer_in(text, "send") is False, text
-    for text in ("", "음", "응 근데 7시로 바꿔", "보내기 전에 보여 줘", "아니 내일 보내", "ok delete", "yesterday", "멈춰", "응?", "네？", "Yes?!", "확인해 줘", "계속해", "바꿔"):
-        assert _answer_in(text, "send") is None, text
-    for about, texts in {"send": ("보내세요", "보내도 돼", "전송"), "pay": ("결제하세요", "결제해도 돼", "Yes, send it."), "delete": ("삭제", "삭제하세요", "지워도 돼"),
-                         "settings": ("바꿔 줘", "변경해", "Change it", "응"), "limit": ("계속해 줘", "더 써도 돼", "허용", "continue", "yes")}.items():
-        assert [text for text in texts if _answer_in(text, about) is not True] == []
-    assert _answer_in("계속해", "Is that fine?") is _answer_in("보내", "limit") is _answer_in("지워", "settings") is None
-    assert _answer_in("보내 줘", "delete") is None and _answer_in("지워 줘", "delete") is _answer_in("지워 줘", "Is that fine?") is True
+ANSWERS = {  # what the user says, by the questions that it is a yes to. "own": one in the model's own words
+    "send pay delete settings limit own":
+        "응|네.|예|넵|그래|응응|좋아요|맞아요|확인|오케이|해 줘|해 주세요|진행해 주세요|네, 진행해 주세요|네, 그렇게 해 주세요|ㅇㅇ|ㅇㅋ"
+        "|어, 그래.|음, 네.|아, 네.|아 예|어, 응|Yes.|ok|go ahead|Sure, please|Uh, yes.|Umm, ok|好的|是的|嗯，好的|可以|确认",
+    "send pay own": "보내|보내 줘|네, 보내 주세요.|어, 보내 줘.|아 네 보내 주세요|지금 보내 줘|그대로 보내 줘|네, 이대로 보내 주세요|보내도 돼요|보내도 됩니다|yes, send it",
+    "send own": "보내세요|전송|전송해 주세요|네, 전송해 주세요|Send!|发送|好的，发送|嗯，发送",
+    "pay own": "결제하세요|결제해 주세요|결제해도 돼|구매해 주세요|주문해 주세요|송금해 주세요|이체해 주세요|입금해 주세요|네, 사 주세요|Yes, buy it.|支付|付款",
+    "delete own": "지워 줘|어 지워 줘|네, 지워 주세요|바로 삭제해 주세요|삭제|삭제하세요|지워도 됩니다|ok delete|yes, delete it|删除|好的，删掉",
+    "settings": "바꿔 줘|바꿔 주세요|네, 변경해 주세요|Change it|更改",
+    "limit": "계속해 줘|계속해 주세요|계속 진행해 줘|더 써|더 써도 됩니다|네 더 써도 돼요|네 써도 됩니다|허용|keep going|continue|继续|允许",
+    "no": "아니|아니요.|아뇨|어, 아뇨|어 아니|음 하지 마|음, 사지 마|취소|취소해 주세요|아니, 하지 마|보내지 마|지우지 마|안 보내|안 돼요"
+          "|No.|cancel|don't|Uh, no|No, don't send it|not now|不要|嗯，不要|不是|否|取消|别发",
+    "": "|음|어...|음, 음|嗯|嗯嗯|uh|Um...|uh-huh|응?|네？|Yes?!|더 써도 돼?"
+        "|지금|바로|그대로|네, 지금|계속|먼저 보여 줘|어 지금 보내지 마|안 보내도 돼|안 사도 돼|주문 취소해 줘|지우면 안 돼|바꾸지 마"
+        "|아예|아예 보내지 마|아네|아 그래|아니면 삭제해|어서 보내|어제 보내|어떻게 해|음식 보내|음식 사 줘|어묵 사 줘"
+        "|내일 보내 줘|보내기 전에 보여 줘|아니 내일 보내|응 근데 7시로 바꿔|어 근데 7시로 바꿔|엄마한테 보내 줘|고쳐 써 줘|더 써 줘|확인해 줘|그래서"
+        "|지금 주문하세요|지금 바로 결제하세요|결제 내역|전송 완료|멈춰|yesterday|no problem|send it tomorrow|buy now|please don't|pay attention|umbrella"
+        "|好的，等一下|是不是|先不要发送|发送给妈妈|对不起",
+}
+
+
+@pytest.mark.parametrize("about", ["send", "pay", "delete", "settings", "limit", "own"])
+def test_only_a_whole_yes_to_this_question_or_a_no_is_an_answer(about):
+    wrong = {text: got for to, texts in ANSWERS.items() for text in texts.split("|")
+             if (got := _answer_in(text, about)) is not (False if to == "no" else True if about in to.split() else None)}
+    assert wrong == {}
 
 
 @pytest.fixture

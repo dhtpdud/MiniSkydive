@@ -14,12 +14,11 @@ from typing import Any
 
 from ..context.saved_notes import is_action, quick_opens
 from ..types import ActionCommand, ActionResult, ScreenFrame
-from . import uia
+from . import risky, uia
 from . import windows_executor as win
 from .parser import _resolve_instant_target
 
 _BROWSERS = {"chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe"}
-_TERMINALS = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wsl.exe", "mintty.exe", "putty.exe"}
 _LITTLE, _USUAL, _LOT = 0, 1, 2
 _SCROLLS = (180, 480, 1200)  # 3, 8 and 20 notches of the wheel, which is the most that one `scroll` turns
 _VOLUMES = (2, 5, 12)  # presses, of 2 % each
@@ -261,9 +260,14 @@ def users_window() -> Any:
     return next((x for x in _desk().windows() if x.handle == front), None) if front else None
 
 
-def _suits(where: str, program: str) -> bool:
+def is_terminal(window: Any) -> bool:
+    return _desk().program(window.pid).removesuffix(".exe") in risky._TERMINALS or risky.is_console(window.handle)
+
+
+def _suits(where: str, window: Any) -> bool:
     if where == "no terminal":
-        return program not in _TERMINALS
+        return not is_terminal(window)
+    program = _desk().program(window.pid)
     return not where or program in _BROWSERS or where == "tabs" and program == "explorer.exe"
 
 
@@ -275,7 +279,7 @@ def aim(wish: Wish, coord_space: str) -> Quick | None:
     window = users_window()
     if window is None and _WIN in wish.vks:
         return Quick(press)
-    if window is None or not _suits(wish.where, _desk().program(window.pid)):
+    if window is None or not _suits(wish.where, window):
         return None
     if wish.do in ("minimize", "maximize"):
         keys = ["win", "down" if wish.do == "minimize" else "up"]  # what the AI would press, but these also snap and restore

@@ -260,6 +260,15 @@ def test_what_the_app_is_sent_names_the_monitor(two, tmp_path, monkeypatch):
         assert session._provide_latest_frame(1, WIDE.bounds).bounds == WIDE.bounds and not taken
         assert (await session.look(1, TALL.bounds)).bounds == TALL.bounds and taken == [TALL.bounds]
 
+        async def read():
+            await asyncio.sleep(0.05)
+            taken.append("controls")
+
+        # After the list of controls: it would leave no time to find the passwords, as both ask Windows through one thread
+        session.runtime._reading = asyncio.create_task(read())
+        await session.look(1, TALL.bounds)
+        assert taken[1:] == ["controls", TALL.bounds]
+
     asyncio.run(run())
 
 

@@ -206,6 +206,15 @@ def check_bash_safety(command: str, *, platform: str | None = None) -> str | Non
     return None
 
 
+_unheard: set[asyncio.Task[None]] = set()
+
+
+async def _empty(pipe: asyncio.StreamReader) -> None:
+    """Read what nobody wants to know, or the command would stand still after a few hundred KB of it."""
+    while await pipe.read(65536):
+        pass
+
+
 async def run_safe_bash(
     command: str,
     *,
@@ -249,8 +258,12 @@ async def run_safe_bash(
             stderr=err,
             elapsed_ms=elapsed,
         )
-    except asyncio.CancelledError:  # the user has stopped it
-        if proc.returncode is None:
+    except asyncio.CancelledError as why:
+        if why.args[:1] == ("superseded_by_new_input",):  # it goes on by itself, as half a `git rebase` or installation is worse
+            for pipe in (proc.stdout, proc.stderr):
+                _unheard.add(reading := asyncio.create_task(_empty(pipe)))
+                reading.add_done_callback(_unheard.discard)
+        elif proc.returncode is None:  # the user has stopped it
             if _is_windows() and {window.handle for window in uia.visible_windows(hidden=True)} <= open_before:
                 # With the programs it has started. It takes a second, and finds them only while the shell is there
                 subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

@@ -14,7 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from ..actions import quick_actions, risky, secret_cover, uia
+from ..actions import quick_actions, risky, uia
 from ..actions import windows_executor as win
 from ..actions.parser import _resolve_instant_target
 from ..agent.runtime import _LOOKUP_VERBS, _OVERLAY_VERBS
@@ -415,7 +415,7 @@ class Undo:
 
     async def _stop(self) -> None:
         """As a new request does it, so what is opening right now still comes up, and can be closed then."""
-        s, why = self._session, "superseded_by_new_input"
+        s, why = self._session, "superseded_by_undo"  # but a shell command ends
         await s.crew.stop(why)
         if s.runtime.agents is not None:
             await s.runtime.agents.stop()
@@ -534,7 +534,7 @@ class Undo:
     def _holds_work(did: _Did, typed: set[str]) -> bool:
         """Whether text or other pages would be lost with its window. Also if it does not tell."""
         there = next((x for x in did.desk.windows() if x.handle == did.window), None)
-        if there is None or did.desk.program(there.pid) in quick_actions._TERMINALS or secret_cover._class(there) == "ConsoleWindowClass":
+        if there is None or quick_actions.is_terminal(there):
             return True  # it does not tell what runs in it
         found, written = uia.read(did.window, budget_s=1.0), uia.typed(did.window, budget_s=1.0)  # the second: also what is scrolled away
         if found is None or written is None:
@@ -550,7 +550,7 @@ class Undo:
                 return True
             top = min((c for c in fields if c.shown), key=lambda c: c.bounds[1], default=None)
             fields = [c for c in fields if c is not top or not _ADDRESS_RE.search(c.name)]
-        return any(c.password or c.value.strip() and c.id not in typed and ("address" in c.name.lower() or not risky._LOOKS_UP_RE.match(c.name))
+        return any(c.password or c.value.strip() and c.id not in typed and (re.search("address|주소|地址|網址", c.name.lower()) or not risky._LOOKS_UP_RE.match(c.name))
                    for c in fields)
 
     async def _do(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -620,11 +620,10 @@ class Undo:
 
     async def _press_undo(self, text: str) -> None:
         """Nothing of MiniSkydive's own is known, so it is about what the user has done."""
-        s = self._session
         window = None if time.monotonic() - self._ended < _JUST_NOW_S else await asyncio.to_thread(quick_actions.users_window)
         if window is None:
             return await self._tell(text, ["none"], "nothing is known")
-        if quick_actions._desk().program(window.pid) in quick_actions._TERMINALS | {"explorer.exe"}:
+        if quick_actions.is_terminal(window) or quick_actions._desk().program(window.pid) == "explorer.exe":
             await self._give(text, _NOTHING_KNOWN.format(said=text))
             return
         press = ActionCommand("press", {"keys": ["ctrl", "z"]}, "press ctrl+z")
