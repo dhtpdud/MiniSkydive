@@ -155,7 +155,8 @@ def test_only_the_rows_in_sight_of_a_list_are_read_and_everything_beside_it_firs
     assert read(False, rows("a", "b", *far), *beside) == (["a", "b", "name", "password", "OK"], 0) and len(asked) < 20
     assert read(True, rows("a", "b", *far), *beside) == (["name", "password"], 0) and len(asked) < 20
     assert read(False, rows(*far, "a"), *beside) == (["name", "password", "OK"], 1) and len(asked) < 50
-    assert read(True, (50023, "", *((50024, name) for name in far)), *beside) == (["name", "password"], 0)
+    for node in (50024, 50023):  # some trees call their nodes trees
+        assert read(True, (50023, "", *((node, name) for name in far)), *beside) == (["name", "password"], 0)
     assert read(True, rows("a"), *beside, until=0.0) == ([], 2)
     assert read(True, (50008, "", (uia._ITEM, "", (uia._FIELD, "to be renamed")), (uia._ITEM, "", (uia._FIELD, "this too"))))[0] == ["to be renamed", "this too"]
     assert read(False, (50023, "", (50002, "open", (50002, "in it"))))[0] == ["open", "in it"]  # a tree with checkboxes

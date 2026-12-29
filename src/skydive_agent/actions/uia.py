@@ -68,7 +68,7 @@ class Window:
 _FIELD, _DOCUMENT = 50004, 50030
 _TYPED = (50003, _FIELD, 50016, _DOCUMENT)
 _ITEM, _TEXT, _CUSTOM = 50007, 50020, 50025
-_ROWS = (50002, _ITEM, 50024, _CUSTOM)  # checkbox, as in some trees, and tree item
+_ROWS = (50002, _ITEM, 50023, 50024, _CUSTOM)  # of a native list. Checkbox, tree and tree item: the nodes of a tree
 _LISTS = (50008, 50023, 50028, 50036)  # list, tree, data grid, table
 _WITHOUT_PARTS = (50000, 50002, 50006, 50013, _TEXT)  # button, checkbox, image, radio
 _KINDS = {
