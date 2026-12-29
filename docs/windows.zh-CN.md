@@ -121,6 +121,8 @@ MiniSkydive 运行时，可以在安装目录的终端或脚本中用 `skydive-a
 
 也可以用 `app settings set daily_limit_usd 10`，或直接让 AI 修改。但任何 `app` 命令都不能关闭 `confirm_actions` 或 `hide_secrets`，否则网页可能诱使 AI 这样做：只有您能在设置窗口中关闭。如果导入的设置文件会关闭其中一项，导入前会提示您。这并不能阻止本机上的其他程序，因为本地 API 没有登录。
 
+前两项只是安全网，不能保证万无一失：没有名称或名称特殊的按钮、由脚本执行的删除等不会询问；图片、PDF 和正文中的号码不会被遮盖。如果旁边有其他人说话，请在设置中录入您的声音，否则任何人说的“是”都算数。详见英文说明：[Asking you first](windows.md#asking-you-first)、[Passwords and card numbers in screenshots](windows.md#passwords-and-card-numbers-in-screenshots)。
+
 ### 历史记录保留多久
 
 `runs/` 保存对话、操作和截图，并用您的 Windows 帐户加密。默认一直保留；可以在 **设置 → 通用 → 历史记录** 中选择期限（也可以用 `app settings set history_days 30`，或 `config.toml` 中的 `history_days`；0 = 一直保留）。之后，超过期限的内容会在选择约一分钟后以及每天一次被永久删除。智能体保存在其文件夹中的文件、持续性要求和任务记忆会保留。
