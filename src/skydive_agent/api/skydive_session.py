@@ -104,20 +104,22 @@ _STOP_PHRASE_RE = re.compile(
 )
 _AGAIN_RE = re.compile(r"더|다시|again|more|再")  # said after a quick action, this wants it once more
 # What answers a question of `ask`, said or typed on its own: without spaces and punctuation, in small letters
-_YES = "응|네|넵|예|그래|그래요|좋아|좋아요|맞아|맞아요|확인(?!해)|오케이|해|해요|해줘|해줘요|해주세요|진행해|진행해줘|yes|yeah|yep|sure|ok|okay|goahead|doit|please|confirm|好|好的|是|是的|可以|行|对|确认"
+_YES = "응|네|넵|예|그래|그래요|좋아|좋아요|맞아|맞아요|확인(?!해)|오케이|해|해요|해줘|해줘요|해주세요|해도돼|해도돼요|해도됩니다|진행해|진행해줘|진행해주세요|그렇게해|그렇게해줘|그렇게해주세요|ㅇㅇ|ㅇㅋ|yes|yeah|yep|sure|ok|okay|goahead|doit|please|confirm|好|好的|是|是的|可以|行|对|确认"
 _YES_FOR = {
     "send": "보내|보내요|보내줘|보내줘요|보내주세요|보내세요|보내도돼|전송|전송해|전송해줘|send|sendit|发送|发吧|发",
-    "pay": "결제해|결제해줘|결제해주세요|결제하세요|결제해도돼|구매해|구매해줘|주문해|주문해줘|사|사줘|송금해|송금해줘|보내|보내줘|pay|payit|sendit|buy|buyit|order|orderit|支付|付款|购买",
+    "pay": "결제해|결제해줘|결제해주세요|결제하세요|결제해도돼|구매해|구매해줘|주문해|주문해줘|사|사줘|송금해|송금해줘|이체해|입금해|보내|보내줘|pay|payit|sendit|buy|buyit|order|orderit|支付|付款|购买",
     "delete": "지워|지워줘|지워주세요|지워도돼|삭제|삭제해|삭제해줘|삭제해주세요|삭제하세요|delete|deleteit|删除|删吧|删掉",
 }
 _YES_ALSO_FOR = {  # what the app itself asks about, but never the model
     "settings": "바꿔|바꿔줘|변경해|변경해줘|change|changeit|更改|改吧",
-    "limit": "계속해|계속해줘|더써|써도돼|더써도돼|허용|허용해|허용해줘|allow|allowit|continue|goon|允许|继续",
+    "limit": "계속해|계속해줘|계속진행해|더써(?!줘|주)|써도돼|써도됩니다|허용|허용해|허용해줘|allow|allowit|continue|goon|keepgoing|允许|继续",
 }
 _NO_RE = re.compile(
     "(?:아니|아니야|아니요|아니오|아뇨|취소|취소해|취소해줘|취소해주세요|하지마|하지마요|하지마세요|안보내|보내지마|보내지마세요|결제하지마|사지마|지우지마|삭제하지마"
-    "|안돼|안돼요|싫어|됐어|됐어요|나중에|no|nope|nothanks|notnow|cancel|cancelit|dont|donot|dontdoit|dontsend|dontsendit|不|不是|否|不要|不用|不行|取消|别|别发|算了)+"
+    "|안돼|안돼요|싫어|됐어|됐어요|나중에|no|nope|uhuh|nothanks|notnow|cancel|cancelit|dont|donot|dontdoit|dontsend|dontsendit|不|不是|否|不要|不用|不行|取消|别|别发|算了)+"
 )
+# What people say before an answer. "아" only in "아, 네": "아뇨" is a no, and "아예 사지 마" may break off after its first word. "Uh-uh" is a no as well
+_MUMBLED_RE = re.compile(r"^[\W_]*(?:(?:어|음|아(?=[\W_]+[네예응])|嗯|(?!uh[\W_]*uh)u[hm]+)[\W_]*)+")
 _ANSWER_S = 60.0
 _REACTION_S = 0.3  # What began sooner than this after the question came up was not said about it
 _REFUSED_S = 600.0  # For so long the same is not asked again after a no, unless the user says something new
@@ -140,10 +142,12 @@ def _answer_in(text: str, question: str) -> bool | None:
     """True = yes, False = no, None = it is something else, or more than that. `question`: what it is about, as `_Question.about`."""
     if text.rstrip(" \"'”’)）」!！").endswith(("?", "？")):  # "응?" is no yes
         return None
-    said = re.sub(r"[\W_]+", "", text.casefold())
+    said = re.sub(r"[\W_]+", "", _MUMBLED_RE.sub("", text.casefold()))
     if _NO_RE.fullmatch(said):
         return False
     more = {**_YES_FOR, **_YES_ALSO_FOR}.get(question) or "|".join(_YES_FOR.values())
+    # "지금 결제하세요" is what an advertisement says
+    more = f"(?:(?:그대로|이대로|지금|바로)(?!.*하세요))?(?:{more})(?:요|줘|줘요|주세요|도돼|도돼요|도됩니다)?"
     return True if said and re.fullmatch(f"(?:{_YES})*(?:{more})?", said) else None
 
 
@@ -1008,6 +1012,9 @@ class SkydiveAppSession:
             fresh = await self._capture_fresh_frame(seq)
             if fresh is None or bounds is None or fresh.bounds == bounds:
                 return fresh  # otherwise the bar has just been moved
+        reading = [rt._reading for rt in self.crew.runtimes if rt._reading is not None]
+        if reading and self.runtime.cfg.agent.hide_secrets:  # both ask Windows through one thread, and what is secret must not come second
+            await asyncio.wait(reading, timeout=0.5)
         return await asyncio.to_thread(self._provide_latest_frame, seq, bounds)
 
     def next_task_id(self) -> str:
@@ -1661,13 +1668,9 @@ class SkydiveAppSession:
                 if not stop_reason.startswith(("superseded", "live_stop")):
                     self._cancel_requests_update()  # or its late answer would bring back what Esc has just cleared
                 self._save_requests()
-                stop_outcome = (
-                    "superseded"
-                    if stop_reason in ("superseded_by_new_input", "superseded_by_partial_speech", "superseded_by_instant_partial")
-                    else "cancelled"
-                )
-                await self._close_active_tasks("stopped", outcome=stop_outcome, reason=stop_reason)
-                if stop_reason not in ("superseded_by_new_input", "superseded_by_partial_speech"):
+                superseded = stop_reason.startswith("superseded")
+                await self._close_active_tasks("stopped", outcome="superseded" if superseded else "cancelled", reason=stop_reason)
+                if not superseded or stop_reason == "superseded_by_instant_partial":
                     await self._settle_label("Paused")
             elif ev.type == "error":
                 stage = str(ev.data.get("stage", "runtime"))
@@ -1784,7 +1787,9 @@ class SkydiveAppSession:
         goal = text.strip()
         if not goal:
             return None
+        why = "superseded_by_new_input"
         if _STOP_PHRASE_RE.fullmatch(goal):
+            why = "superseded_by_stop"  # which a shell command does not outlive
             self._wire_executor.give_up()
             await self.crew.stop("user_stop")
             if self.runtime.agents is not None:
@@ -1816,8 +1821,8 @@ class SkydiveAppSession:
         notes = self._tasks.pop(card, {}).get("notes", []) if card else []
         # Stop any previous active task/watch FIRST so its `task.stopped` closes the OLD task_id, not the new one!
         if not self.runtime.is_idle:
-            await self.runtime.stop_current(reason="superseded_by_new_input")
-        await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
+            await self.runtime.stop_current(reason=why)
+        await self._close_active_tasks("stopped", outcome="superseded", reason=why)
         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):

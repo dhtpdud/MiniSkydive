@@ -115,7 +115,7 @@ _BROWSERS = {"chrome", "msedge", "firefox", "whale", "brave", "opera", "vivaldi"
 _CHATS = {"kakaotalk", "slack", "discord", "discordptb", "discordcanary", "telegram", "whatsapp", "whatsapp.root", "teams", "ms-teams",
           "line", "wechat", "weixin", "qq", "signal", "messenger", "skype", "lark", "feishu", "dingtalk"}
 _CHAT_PAGES = {"whatsapp", "messenger", "discord", "slack", "instagram", "x", "telegram", "telegram web", "microsoft teams",
-               "google chat", "google messages"}
+               "google chat", "google messages", "google messages for web", "google 메시지 웹 버전", "google 信息网页版", "google 訊息網頁版"}
 _MAILERS = {"outlook", "olk", "thunderbird", "hxoutlook"}
 _MAIL_PAGES = {"gmail", "outlook", "naver mail", "네이버 메일", "daum 메일", "proton mail"}
 _AIS = {"chatgpt": ("chatgpt", "챗gpt", "챗지피티", "지피티"), "claude": ("claude", "클로드"), "gemini": ("gemini", "제미나이", "제미니")}
@@ -124,8 +124,8 @@ _KAKAO_MAIN = {"카카오톡", "kakaotalk"}  # its list of friends and chats: ev
 _SIDE_RE = re.compile(r"\s+[-–—|•·:/]\s+")
 _MORE_RE = re.compile(r"\s+(?:외 \d+\s*페이지|and \d+ more pages?|和另外 \d+ 个页面)$")  # Edge
 # "Message #search" is no search field
-_LOOKS_UP_RE = re.compile(r"(?:search|find|jump to|검색|찾기|搜索|搜尋|查找)(?![a-z])(?!.*보내)|.*(?:검색|검색하기|搜索|주소창|地址栏)$|.*\baddress\b.*",
-                          re.IGNORECASE)
+_LOOKS_UP_RE = re.compile(r"(?:search|find|jump to|검색|찾기|搜索|搜尋|查找)(?![a-z])(?!.*보내)|.*(?:검색|검색하기|搜索)$"
+                          r"|(?!.*(?:message|메시지|보내|消息|訊息)).*(?:\baddress\b|주소|地址|网址|網址)", re.IGNORECASE)
 # Enter in these pays. "Enter the security code" is for signing in
 _CARD_RE = re.compile(r"\b(?:card number|cvc|cvv|csc|expir(?:y|ation))\b|^(?:card )?security code\b|카드 ?번호|유효 ?기간|결제 ?비밀번호"
                       r"|卡号|卡號|有效期|安全码|支付密码", re.IGNORECASE)
@@ -174,7 +174,18 @@ def of_window(window: int) -> tuple[str, str]:
     """Its program, in small letters and without ".exe", and its title."""
     title = ctypes.create_unicode_buffer(300)
     ctypes.windll.user32.GetWindowTextW(wintypes.HWND(window), title, 300)  # type: ignore[attr-defined]
-    return PureWindowsPath(win._program_of(uia._pid(window))[0]).stem.lower(), title.value
+    return "conhost" if is_console(window) else PureWindowsPath(win._program_of(uia._pid(window))[0]).stem.lower(), title.value
+
+
+def _class(window: int) -> str:
+    name = ctypes.create_unicode_buffer(40)
+    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 40)  # type: ignore[attr-defined]
+    return name.value
+
+
+def is_console(window: int) -> bool:
+    """Whether it is a classic console, which belongs to whatever runs in it, such as python.exe or bash.exe."""
+    return _class(window) == "ConsoleWindowClass"
 
 
 # Commands
@@ -184,9 +195,7 @@ _PATIENCE_S = 1.5  # for an earlier question to Windows that hangs, before a cli
 
 
 def _tells_later(window: int) -> bool:
-    name = ctypes.create_unicode_buffer(40)
-    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 40)  # type: ignore[attr-defined]
-    return name.value.startswith(("Chrome_WidgetWin_", "MozillaWindowClass"))
+    return _class(window).startswith(("Chrome_WidgetWin_", "MozillaWindowClass"))
 
 
 def _at(point: tuple[int, int], window: int) -> uia.Control | None:

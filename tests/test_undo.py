@@ -8,10 +8,10 @@ import sys
 import pytest
 from test_keep_requests import _frame
 from test_quick_actions import LOUDER, SOFTER, _connected
-from test_task_crew import OMOK, SNAKE, TRAVEL, _browser_is, _games, _playing, _Users, _World
+from test_task_crew import _LLM, OMOK, SNAKE, TRAVEL, _browser_is, _games, _playing, _Users, _World
 from test_wake_word import _say, _scripted_session, _until
 
-from skydive_agent.actions import bash_tool, quick_actions, risky, secret_cover, uia
+from skydive_agent.actions import bash_tool, quick_actions, risky, uia
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.agent_screen.shared import Alone
 from skydive_agent.api import undo
@@ -127,7 +127,7 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(quick_actions, "users_window", lambda: next(iter(desk.open), None))
     monkeypatch.setattr("skydive_agent.api.skydive_session.Alone", Alone)
     monkeypatch.setattr(undo, "uia", uia)
-    monkeypatch.setattr(secret_cover, "_class", lambda _: "")
+    monkeypatch.setattr(risky, "_class", lambda _: "")
     monkeypatch.setattr(uia, "front_window", desk.foreground)
     monkeypatch.setattr(uia, "focused", lambda **_: desk.field(desk.foreground()))
     monkeypatch.setattr(uia, "read", desk.read)
@@ -230,7 +230,7 @@ def test_what_the_user_has_done_since_stays(tmp_path, desk, since, keys):
 @only_windows
 def test_only_the_window_that_it_has_opened_itself_is_closed(tmp_path, monkeypatch, desk):
     async def run():
-        session, llm, ask = _app(tmp_path, *['open_app "notepad"\ndone "ok"', 'done "undo"'] * 11)
+        session, llm, ask = _app(tmp_path, *['open_app "notepad"\ndone "ok"', 'done "undo"'] * 12)
         await ask("메모장 열어서 준비해 줘")
         notepad = desk.titled("notepad")
         await ask("되돌려")
@@ -263,14 +263,14 @@ def test_only_the_window_that_it_has_opened_itself_is_closed(tmp_path, monkeypat
         await stays(another)
         await stays(untold)
         desk.silent = False
-        for desk.away in ([("", "a poem")], [("Password", "")], [("Street address", "Main St 1")]):
+        for desk.away in ([("", "a poem")], [("Password", "")], [("Street address", "Main St 1")], [("배송지 주소", "세종대로 1")]):
             await stays("in a new window")
         desk.away = [("Search", "poems")]
         with monkeypatch.context() as m:
             m.setitem(PROGRAMS, 5, "cmd.exe")  # it does not tell what runs in it
             await stays("in a new window")
         with monkeypatch.context() as m:
-            m.setattr(secret_cover, "_class", lambda _: "ConsoleWindowClass")  # of the program that runs in it
+            m.setattr(risky, "_class", lambda _: "ConsoleWindowClass")  # of the program that runs in it
             await stays("in a new window")
         desk.new("notepad", pid=5, front=False)
         await stays("open before")
@@ -416,17 +416,18 @@ def test_said_again_it_is_about_the_request_before_and_never_about_an_undo(tmp_p
 
 
 @only_windows
-def test_with_nothing_of_its_own_it_presses_ctrl_z_where_that_loses_nothing(tmp_path, desk):
+def test_with_nothing_of_its_own_it_presses_ctrl_z_where_that_loses_nothing(tmp_path, desk, monkeypatch):
     async def run():
-        session, llm, ask = _app(tmp_path, 'done "ok"', 'done "ok"')
+        session, llm, ask = _app(tmp_path, 'done "ok"', 'done "ok"', 'done "ok"')
         desk.types("mine")
         await ask("撤销")
         assert desk.done == ["press ctrl+z"] and desk.text[desk.users] == "" and _said(session) == ["已按下 Ctrl+Z。"] and not llm.prompts
-        for n, pid in enumerate((20, 21), 1):  # files would move, and a terminal stops its program
+        for n, pid in enumerate((20, 21, 5), 1):  # files would move, and a terminal stops its program
             desk.new("x", pid=pid)
+            monkeypatch.setattr(risky, "_class", lambda _: "ConsoleWindowClass" if desk.open[0].pid == 5 else "")
             await ask("undo that")
             assert len(llm.prompts) == n and "Nothing that was done for them is known" in str(llm.prompts[-1])
-        assert len(desk.done) == 3 and desk.done[0] == "press ctrl+z" and "press" not in str(desk.done[1:])
+        assert len(desk.done) == 4 and desk.done[0] == "press ctrl+z" and "press" not in str(desk.done[1:])
         await session.runtime.aclose()
 
     asyncio.run(run())
@@ -1039,30 +1040,113 @@ def test_esc_stops_an_undo(tmp_path, desk, monkeypatch):
     asyncio.run(run())
 
 
+def _moves(folder, files):
+    """A plan with a shell command that makes that many files there, ten a second, and prints a lot."""
+    folder.mkdir()
+    script = folder.with_suffix(".py")
+    script.write_text(f"import time\nfor n in range({files}):\n    open(r'{folder}\\%d' % n, 'w').close(); print('x' * 40000, flush=True); time.sleep(0.1)\n",
+                      encoding="utf-8")
+    return LLMCallResult(json.dumps({"task_completed": False, "should_continue": True, "next_action_plan": f'run_bash "{sys.executable}" "{script}"'}))
+
+
+async def _at_the_end(folder):
+    """How many files there are once there come no more."""
+    made = -1
+    while made != (made := len([*folder.iterdir()])):  # Windows takes a second to end a program
+        await asyncio.sleep(0.7)
+    return made
+
+
+async def _moving(tmp_path, files):
+    """An app whose AI runs such a command."""
+    session, llm, ask = _app(tmp_path, 'escalate "move them"', 'done "ok"')
+    real, moves = llm.reflect_low_thinking, _moves(tmp_path / "files", files)
+
+    async def plan(messages, **_):
+        llm.reflect_low_thinking = real
+        return moves
+
+    llm.reflect_low_thinking = plan
+    session.runtime.cfg.agent.allow_slow_bash = True
+    await ask("사진 정리해 줘", wait=False)
+    await _until(lambda: any((tmp_path / "files").iterdir()))
+    return session, llm, ask
+
+
 @only_windows
 def test_a_shell_command_is_known_while_it_is_at_work_and_ends_with_its_programs(tmp_path, desk):
     async def run():
-        session, llm, ask = _app(tmp_path, 'escalate "move them"', 'done "ok"')
-        script, files = tmp_path / "moves.py", tmp_path / "files"
-        files.mkdir()
-        script.write_text(f"import time\nfor n in range(100):\n    open(r'{files}\\%d' % n, 'w').close(); time.sleep(0.1)\n", encoding="utf-8")
-        real = llm.reflect_low_thinking
-
-        async def plan(messages, **_):
-            llm.reflect_low_thinking = real
-            return LLMCallResult(json.dumps({"task_completed": False, "should_continue": True, "next_action_plan": f'run_bash "{sys.executable}" "{script}"'}))
-
-        llm.reflect_low_thinking = plan
-        session.runtime.cfg.agent.allow_slow_bash = True
-        await ask("사진 정리해 줘", wait=False)
-        await _until(lambda: any(files.iterdir()))
+        session, llm, ask = await _moving(tmp_path, 100)
         await ask("되돌려")
-        assert "moves.py" in _told(llm) and "(it was cut off, and may have been done all the same)" in _told(llm)
-        moved = -1
-        while moved != (moved := len([*files.iterdir()])):  # Windows takes a second to end them
-            await asyncio.sleep(0.7)
-        assert moved < 100
+        assert "files.py" in _told(llm) and "(it was cut off or still goes on, and may have been done all the same)" in _told(llm)
+        assert await _at_the_end(tmp_path / "files") < 100
         await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_a_shell_command_outlives_a_new_request(tmp_path, desk):  # or a `git rebase` would stop half way
+    async def run():
+        session, llm, ask = await _moving(tmp_path, 25)
+        await ask("내일 날씨 알려 줘")
+        assert await _at_the_end(tmp_path / "files") == 25 and not bash_tool._unheard
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
+@pytest.mark.parametrize("stop", ["멈춰", "computer.input.nack", "task.dismiss", "esc", "closed"])
+def test_but_no_stop(tmp_path, desk, stop):
+    async def run():
+        session, llm, ask = await _moving(tmp_path, 100)
+        if stop == "멈춰":
+            await ask(stop)
+        elif stop == "esc":
+            await session._handle_global_esc(False)
+        elif stop != "closed":
+            await session.handle_json(json.dumps({"type": stop, "data": {"task_id": session._active_task_id}}))
+        await session.runtime.aclose()
+        assert await _at_the_end(tmp_path / "files") < 100
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_the_shell_command_of_another_tasks_agent_ends_with_its_own_task_or_an_undo(tmp_path, monkeypatch):
+    async def run():
+        world, folders = _World(tmp_path, monkeypatch), {title: tmp_path / title for title in ("사진", "음악")}
+        plans, act, reflect = {title: _moves(folder, 200) for title, folder in folders.items()}, world.act, _LLM.reflect_low_thinking
+
+        async def acts(llm, text, messages):
+            if llm.name.startswith("task-"):
+                yield 'escalate "run it"'
+                return
+            async for line in act(llm, text, messages):
+                yield line
+
+        async def plan(llm, messages):
+            title = next((t for t in plans if llm.name.startswith("task-") and f"{t} 정리" in str(messages)), "")
+            return plans.pop(title) if title else await reflect(llm, messages)
+
+        world.act, world.runtime.cfg.agent.allow_slow_bash = acts, True
+        monkeypatch.setattr(_LLM, "reflect_low_thinking", plan)
+        world.answers = {"파일": [[{"op": "start", "title": title, "job": f"{title} 정리"} for title in folders]]}
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None)
+        await world.say("파일도 정리해 줘")
+        await world.until(lambda: all(any(folder.iterdir()) for folder in folders.values()))
+        task = next(t.id for t in world.crew._tasks if t.title == "사진")
+        await world.handle_json(json.dumps({"type": "task.dismiss", "data": {"task_id": task}}))
+        stopped, going_on = await _at_the_end(folders["사진"]), len([*folders["음악"].iterdir()])
+        world.researched.set()
+        await world.until(lambda: world.cards()[TRAVEL] == "done" and not world.crew.deciding)
+        await world.until(lambda: len([*folders["음악"].iterdir()]) > going_on)
+        assert len(world.undo._running) == 1 and len([*folders["사진"].iterdir()]) == stopped < 200
+        await world.say("되돌려")
+        assert await _at_the_end(folders["음악"]) < 200
+        await world.close()
 
     asyncio.run(run())
 

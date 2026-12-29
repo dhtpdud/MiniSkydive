@@ -15,7 +15,7 @@ from test_saved_notes import _runtime
 from test_task_crew import MINE, OMOK, TRAVEL, _playing, _World
 from test_wake_word import _say, _scripted_session, _until
 
-from skydive_agent.actions import quick_actions
+from skydive_agent.actions import quick_actions, risky
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.parser import known_app, match_instant_partial_prep, match_quick_open, parse_action_line
 from skydive_agent.actions.quick_actions import Wish, act, aim, match_quick_action, taught_action
@@ -63,6 +63,7 @@ def desk(monkeypatch):
     monkeypatch.setattr(quick_actions, "_desk", lambda: desk)
     monkeypatch.setattr(quick_actions, "users_window", lambda: desk.open[0] if desk.open else None)
     monkeypatch.setattr(win, "windows_monitor_at", lambda *_: SimpleNamespace(bounds=(0, 0, 1920, 1080)))
+    monkeypatch.setattr(risky, "_class", lambda _: "ConsoleWindowClass" if desk.program_name == "bash.exe" else "")
     return desk
 
 
@@ -237,6 +238,7 @@ def test_it_goes_to_the_window_the_user_works_in(desk):
 @pytest.mark.parametrize("program, for_the_ai", [
     ("chrome.exe", set()), ("explorer.exe", {"확대", "닫은 탭 열어 줘"}), ("winword.exe", {"확대", "새 탭", "새로고침", "닫은 탭 열어 줘"}),
     ("windowsterminal.exe", {"확대", "새 탭", "새로고침", "닫은 탭 열어 줘", "복사해 줘"}),  # Ctrl+C would stop what runs there
+    ("bash.exe", {"확대", "새 탭", "새로고침", "닫은 탭 열어 줘", "복사해 줘"}),  # in a classic console of its own
 ])
 def test_a_key_that_may_mean_something_else_there_is_left_to_the_ai(desk, program, for_the_ai):
     desk.program_name = program

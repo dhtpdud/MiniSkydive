@@ -1072,7 +1072,7 @@ class SkyDiveRuntime:
         task = self._active_task
         if task is not None and not task.done():
             self._state = "stopping"
-            task.cancel()
+            task.cancel(reason)
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
