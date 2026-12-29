@@ -7,6 +7,7 @@ import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.AgentTeam
 import ai.miniskydive.app.brain.AppControl
 import ai.miniskydive.app.brain.BrainState
+import ai.miniskydive.app.brain.CUT_OFF
 import ai.miniskydive.app.brain.ExecutorBridge
 import ai.miniskydive.app.brain.Heard
 import ai.miniskydive.app.brain.HelperBridge
@@ -134,6 +135,7 @@ class TaskLoopTest {
         }
     }
 
+    private var replyBefore = "" // as the model is shown it
     private val transport = object : LlmTransport {
         private fun last(messages: JSONArray): String {
             val content = messages.getJSONObject(messages.length() - 1).get("content")
@@ -143,13 +145,15 @@ class TaskLoopTest {
         override fun streamAction(llm: LlmConfig, messages: JSONArray, onThought: ((String) -> Unit)?, onTokenChunk: (String) -> Unit): String {
             thoughts.forEach { onThought?.invoke(it) }
             actionCalls += llm to last(messages)
+            replyBefore = messages.optJSONObject(messages.length() - 2)?.optString("content").orEmpty()
             systemPrompts += messages.getJSONObject(0).getString("content")
             if (AgentTeam.HELPER_RULES in systemPrompts.last()) {
                 actionCalls.removeLast()
                 helperCalls += llm to last(messages)
                 return helps(helperCalls.last().second).also(onTokenChunk)
             }
-            return acts(actionCalls.size).also(onTokenChunk)
+            val reply = acts(actionCalls.size)
+            return reply.removeSuffix(CUT_OFF).also(onTokenChunk).also { if (it != reply) onTokenChunk(CUT_OFF) }
         }
 
         override fun reflect(llm: LlmConfig, messages: JSONArray): String {
@@ -388,8 +392,18 @@ class TaskLoopTest {
         acts = { n -> if (n == 1) (1..9).joinToString("\n") { "click $it 5" } else "done \"끝\"" }
         brain().onUserUtterance("계산기에 1부터 9까지 눌러 줘")
         advanceUntilIdle()
-        assertEquals("no more than six without a look", (1..6).map { "click $it 5" }, executed)
-        assertTrue(actionCalls[1].second, "`click 6 5` were NOT carried out, because they were more than 6" in actionCalls[1].second)
+        assertEquals("however many", (1..9).map { "click $it 5" }, executed)
+        assertFalse(actionCalls[1].second, "NOT carried out" in actionCalls[1].second)
+    }
+
+    @Test
+    fun halfACommandIsNotCarriedOut() = runTest {
+        look = ByteArray(1000)
+        acts = { n -> if (n == 1) "click 1 5\nclick 2 5\nclick 3 5$CUT_OFF" else "done \"끝\"" }
+        brain().onUserUtterance("모두 눌러 줘")
+        advanceUntilIdle()
+        assertEquals(listOf("click 1 5", "click 2 5"), executed)
+        assertTrue(replyBefore, replyBefore.endsWith(SkydiveMobileBrain.CUT_NOTE))
     }
 
     @Test

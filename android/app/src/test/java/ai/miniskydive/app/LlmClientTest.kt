@@ -2,6 +2,7 @@ package ai.miniskydive.app
 
 import ai.miniskydive.app.brain.AgentSettings
 import ai.miniskydive.app.brain.CLAUDE_CODE
+import ai.miniskydive.app.brain.CUT_OFF
 import ai.miniskydive.app.brain.ClaudeCodeClosed
 import ai.miniskydive.app.brain.EFFORTS
 import ai.miniskydive.app.brain.LlmConfig
@@ -355,6 +356,20 @@ class LlmClientTest {
         val refusal = """data: {"type": "message_delta", "delta": {"stop_reason": "refusal"}}"""
         val client = client { Triple(200, "text/event-stream", "$refusal\n\n") }
         assertThrows(IOException::class.java) { client.streamAction(LlmConfig("https://api.anthropic.com/v1", "claude-opus-5-6"), messages) {} }
+    }
+
+    @Test
+    fun aReplyThatRanOutOfRoomSaysSoAtItsEnd() {
+        for ((url, events) in listOf(
+            "https://api.anthropic.com/v1" to listOf(
+                """{"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 5"}}""", """{"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}"""),
+            "https://api.openai.com/v1" to listOf("""{"choices": [{"delta": {"content": "click 5"}}]}""", """{"choices": [{"delta": {}, "finish_reason": "length"}]}"""),
+        )) for (effort in listOf("none", "low")) {
+            val pieces = mutableListOf<String>()
+            val client = client { Triple(200, "text/event-stream", events.joinToString("") { "data: $it\n\n" }) }
+            assertEquals("click 5", client.streamAction(LlmConfig(url, "m", effort = effort), messages) { pieces += it })
+            assertEquals("$url $effort", listOf("click 5", CUT_OFF), pieces)
+        }
     }
 
     @Test
