@@ -1134,7 +1134,8 @@ def test_the_shell_command_of_another_tasks_agent_ends_with_its_own_task_or_an_u
         stopped, going_on = await _at_the_end(folders["사진"]), len([*folders["음악"].iterdir()])
         world.researched.set()
         await world.until(lambda: world.cards()[TRAVEL] == "done" and not world.crew.deciding)
-        assert len(world.undo._running) == 1 and stopped < going_on < len([*folders["음악"].iterdir()])
+        await world.until(lambda: len([*folders["음악"].iterdir()]) > going_on)
+        assert len(world.undo._running) == 1 and len([*folders["사진"].iterdir()]) == stopped < 200
         await world.say("되돌려")
         assert await _at_the_end(folders["음악"]) < 200
         await world.close()
