@@ -533,7 +533,7 @@ class RichWindowsUIMixin:
         self._bar_xy = ((right + left - self._bar_w) // 2, bottom - self._bar_h - sp(24))
         # Folded, only the status pill shows. The window stays _bar_w wide and is clear past _shown_w.
         self._dock_x, self._shown_w, self._unfold = self._bar_xy[0], 0, _Spring()
-        self._hovered_at = self._in_use = 0.
+        self._hovered_at = self._in_use = self._task_ended = 0.
         root.configure(bg=KEY_COLOR)
         root.geometry(f"{self._bar_w}x{self._bar_h}+{self._bar_xy[0]}+{self._bar_xy[1]}")
         if sys.platform == "win32":
@@ -601,11 +601,22 @@ class RichWindowsUIMixin:
             widget.bind("<Map>", lambda e: e.widget.event_generate("<Expose>"))
         self._redraw_rich_bar()
 
-    def _press_pill(self):
+    def _pill_action(self):
+        """What a click on the pill does, as the text and the icon it shows under the pointer."""
         if self.task_active:
-            self._on_stop_clicked()
-        else:
+            return "btn_stop", "stop"
+        if self._silent or self.status_label.lower() in ("connecting", "reconnecting", "offline"):
+            return None  # the pill goes on saying so
+        return ("btn_mute", "mic_off") if self.live_on else ("btn_unmute", "mic")
+
+    def _press_pill(self):
+        action = self._pill_action()
+        if not action:
             self._open_to_type()
+        elif self.task_active:
+            self._on_stop_clicked()
+        elif time.monotonic() - self._task_ended > .6:  # else it was meant for Stop
+            self._toggle_mic()
 
     def _press_mic(self):
         self._show_tip(None)  # its text describes the state before the click
@@ -767,9 +778,11 @@ class RichWindowsUIMixin:
         focus = self._focused()
         focused = focus == self.entry
         filled = bool(self._draft.get().strip())
+        if self.task_active and not busy:
+            self._task_ended = time.monotonic()
         self.task_active = busy
         lit = {widget for widget in (self._pill, self._mic) if widget in (focus, self._hovered)}
-        stopping = busy and self._pill in lit
+        action = self._pill_action()
         key = (text, accent, busy, wave, focused, filled, bool(self._draft.get()), self._lang(),
                self.live_on, self._active_drawer, focus == self._pill, lit, p["bar_bg"],
                self._unfold.target, self._unfold.value)
@@ -777,9 +790,12 @@ class RichWindowsUIMixin:
             return
         self._last_bar = key
         title = self._type(text, 12 if text.isascii() else 13, accent, bold=True)
-        stop = self._type(self._t("btn_stop"), 12, "#FFFFFF", bold=True)
-        # Fit both words, so the pill keeps its size under the pointer when it turns into Stop.
-        mw, mh = max(title.width, stop.width if busy else 0) + sp(52), sp(36)
+        mw, mh = title.width, sp(36)
+        if action:
+            word, icon = self._t(action[0]), action[1]
+            offer = self._type(word, 12 if word.isascii() or busy else 13, "#FFFFFF" if busy else p["fg"], bold=True)
+            mw = max(mw, offer.width)  # so the pill keeps its size under the pointer when it turns into a button
+        mw += sp(52)
         before, shown = self._shown_w, self._fit_bar(mw + 2 * sp(9))
 
         def reveal(widget, right, **place):  # once the moving edge has passed it
@@ -821,13 +837,16 @@ class RichWindowsUIMixin:
         canvas.place(x=sp(9), y=row - mh // 2)
         opacity = .135 if self._appearance == "dark" else .09
         fill = theme.blend_hex(accent, p["bar_bg"], .25 if focus == self._pill else opacity)
-        if stopping:
-            fill, title, wave = "#FF375F", stop, False
+        offered = action and self._pill in lit
+        if offered:
+            fill = "#FF375F" if busy else theme.blend_hex(p["fg"], p["bar_bg"], .2)
+            title, wave = offer, False
         pill = bar.crop((sp(9), row - mh // 2, sp(9) + mw, row - mh // 2 + mh))
         pill.alpha_composite(theme.rounded(mw, mh, mh // 2, fill))
         if not wave:
-            icon = "stop" if stopping else "mic_off" if not self.live_on else "rerun"
-            glyph = theme.render_icon(icon, sp(17), "#FFFFFF" if stopping else accent)
+            if not offered:
+                icon = "mic_off" if not self.live_on else "rerun"
+            glyph = theme.render_icon(icon, sp(17), accent if not offered else "#FFFFFF" if busy else p["fg"])
             pill.alpha_composite(glyph, (sp(10), (mh - glyph.height) // 2))
         pill.alpha_composite(title, (sp(40), (mh - title.height) // 2))
         canvas.photo = _photo(pill)

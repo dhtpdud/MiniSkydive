@@ -146,7 +146,7 @@ def test_rich_status_and_offline_draft():
     assert client._status_visual("Listening")[2:] == (False, True)
     assert client._status_visual("Working")[2:] == (True, True)
     client.live_on = False
-    assert client._status_visual("Idle")[0] == "PAUSED"
+    assert client._status_visual("Idle")[0] == "MUTED"
     client._record_task("Review", task_id="a")
     assert client._status_visual("Idle")[2]
     assert not client._status_visual("Reconnecting")[2]
@@ -1206,6 +1206,7 @@ def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_lea
     client._dock_x, client._bar_xy = 850, (850, 700)  # parked at the right edge
     client._shown_w, client._unfold, client._in_use, client._tools = 0, _Spring(), 0., {}
     client._active_drawer, client.task_active, client.live_on = None, False, True
+    client.status_label = "Offline"
     client._motion, client._dragging, client._drag_origin = False, False, (60, 50)
     assert client._fit_bar(120) == 120 and client._bar_xy == (850, 700)
 
@@ -1271,6 +1272,43 @@ def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_lea
     assert client._bar_xy == (440, 400) and client._dock_x == 880  # an open bar can still be parked right
     client._set_unfolded(False)
     assert widths()[-1] == 120 and client._bar_xy == (880, 400)
+
+
+def test_the_pill_stops_a_task_and_mutes_the_microphone_while_waiting():
+    import time
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._on_stop_clicked, client._open_to_type, client._post_net = Mock(), Mock(), Mock()
+    client._redraw_rich_bar, client._wake_live_event = Mock(), Mock()
+    client._rich_ui = client.live_on = client.task_active = True
+    client.status_label, client._task_ended = "Working", 0.
+    assert client._pill_action()[0] == "btn_stop"
+    client._press_pill()
+    client._on_stop_clicked.assert_called_once()
+
+    client.task_active, client.status_label, client._task_ended = False, "Listening", time.monotonic()
+    client._press_pill()
+    assert client.live_on  # the second click on Stop came after the task had ended
+    client._task_ended -= 1
+    assert client._pill_action()[0] == "btn_mute"
+    client._press_pill()
+    assert not client.live_on and client.status_label == "Paused"
+    client._post_net.assert_called_with("json", {"type": "live.stop", "data": {}})
+    assert client._pill_action()[0] == "btn_unmute"
+    client._press_pill()
+    assert client.live_on
+    client._post_net.assert_called_with("json", {"type": "live.start", "data": {}})
+
+    client._open_to_type.assert_not_called()
+    client._silent = True
+    assert client._pill_action() is None
+    client._silent, client.status_label = False, "Reconnecting"
+    assert client._pill_action() is None
+    client._press_pill()
+    client._open_to_type.assert_called_once()
+    assert client.live_on
+    client._on_stop_clicked.assert_called_once()
 
 
 def test_glass_corner_matches_native_clip_and_center_stays_flat():
