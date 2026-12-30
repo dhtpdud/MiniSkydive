@@ -467,8 +467,8 @@ class RichWindowsUIMixin:
 
     def _status_visual(self, raw_status: str) -> tuple[str, str, bool, bool]:
         p = self.p
-        low = raw_status.lower().strip()
-        if low in ("connecting", "reconnecting", "offline"):
+        low = "silent" if self._silent else raw_status.lower().strip()
+        if low in ("silent", "connecting", "reconnecting", "offline"):
             return self._t("st_" + low), p["amber" if low == "connecting" else "rose"], False, False
         busy = getattr(self, "_backend_working", False) or any(t["state"] == "active" for t in self.tasks_history)
         if low in ("idle", "listening", "paused", "live") and busy:
@@ -1527,7 +1527,7 @@ class RichWindowsUIMixin:
         initial = {k: var.get() for k, var in f.items()}
         # What an older version saved still acts with as little thinking as possible, whatever effort is shown.
         notice = self._notice = "unsaved" if saved.get("url") and not saved.get("profiles") else ""
-        self._reachable = self.out_queue is not None
+        self._reachable = self.out_queue is not None and not self._silent
         self._saving = False
         base = self._http_base()
 
