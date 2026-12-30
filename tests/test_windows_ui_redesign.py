@@ -146,7 +146,7 @@ def test_rich_status_and_offline_draft():
     assert client._status_visual("Listening")[2:] == (False, True)
     assert client._status_visual("Working")[2:] == (True, True)
     client.live_on = False
-    assert client._status_visual("Idle")[0] == "PAUSED"
+    assert client._status_visual("Idle")[0] == "MUTED"
     client._record_task("Review", task_id="a")
     assert client._status_visual("Idle")[2]
     assert not client._status_visual("Reconnecting")[2]
