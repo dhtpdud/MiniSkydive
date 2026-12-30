@@ -18,6 +18,7 @@ from skydive_agent.api import undo
 from skydive_agent.api.skydive_session import SkydiveAppSession, _SkydiveWireExecutor
 from skydive_agent.api.undo import match_undo
 from skydive_agent.context import saved_notes, schedules
+from skydive_agent.context.history_store import read_lines
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionResult
 
@@ -468,6 +469,8 @@ def test_what_is_drawn_is_cleared_and_what_was_sent_or_run_is_named(tmp_path, de
         did = session.undo
         did.heard(event("bash.started", command="move a b"))
         did.heard(event("bash.result", command="move a b", exit_code=0, blocked=False, timed_out=False))
+        did.heard(event("bash.started", command="move x y"))
+        did.heard(event("bash.result", command="move x y", exit_code=-1, blocked=False, timed_out=True))
         did.heard(event("bash.started", command="move c d"))  # and then they press Stop
         did.heard(event("bash.result", command="del e", exit_code=-1, blocked=False, timed_out=False))  # refused by the user
         did.heard(event("bash.started", command="format c:"))
@@ -479,7 +482,7 @@ def test_what_is_drawn_is_cleared_and_what_was_sent_or_run_is_named(tmp_path, de
         session._active_task_id = None
         await ask("되돌려")
         asked = str(llm.prompts[-1])
-        assert "- run_bash move a b\\n- run_bash move c d (it was cut off" in asked and "del e" not in asked and "format" not in asked and "press enter (this did send something)" in asked
+        assert "- run_bash move a b\\n- run_bash move x y (it was cut off" in asked and "- run_bash move c d (it was cut off" in asked and "del e" not in asked and "format" not in asked and "press enter (this did send something)" in asked
         assert "If the page itself offers to cancel what was paid, tell them, and do it only if they say so." in asked
         await session.runtime.aclose()
 
@@ -1057,7 +1060,7 @@ async def _at_the_end(folder):
     return made
 
 
-async def _moving(tmp_path, files):
+async def _moving(tmp_path, files, limit_s=30.0):
     """An app whose AI runs such a command."""
     session, llm, ask = _app(tmp_path, 'escalate "move them"', 'done "ok"')
     real, moves = llm.reflect_low_thinking, _moves(tmp_path / "files", files)
@@ -1067,7 +1070,7 @@ async def _moving(tmp_path, files):
         return moves
 
     llm.reflect_low_thinking = plan
-    session.runtime.cfg.agent.allow_slow_bash = True
+    session.runtime.cfg.agent.allow_slow_bash, session.runtime.cfg.agent.slow_bash_timeout_s = True, limit_s
     await ask("사진 정리해 줘", wait=False)
     await _until(lambda: any((tmp_path / "files").iterdir()))
     return session, llm, ask
@@ -1109,6 +1112,20 @@ def test_but_no_stop(tmp_path, desk, stop):
             await session.handle_json(json.dumps({"type": stop, "data": {"task_id": session._active_task_id}}))
         await session.runtime.aclose()
         assert await _at_the_end(tmp_path / "files") < 100
+
+    asyncio.run(run())
+
+
+@only_windows
+def test_a_task_goes_on_after_a_shell_command_that_hangs_and_hears_what_was_added_meanwhile(tmp_path, desk):
+    async def run():
+        session, llm, ask = await _moving(tmp_path, 200, limit_s=1.5)
+        assert session.runtime.add("어떻게 됐어?")
+        await _until(lambda: session._active_task_id is None)
+        history = "\n".join(read_lines(session.runtime.history.session_dir / "history.txt"))
+        assert "Command timed out after 1.5s" in history and "어떻게 됐어?" in str(llm.prompts[-1])
+        assert await _at_the_end(tmp_path / "files") < 200
+        await session.runtime.aclose()
 
     asyncio.run(run())
 

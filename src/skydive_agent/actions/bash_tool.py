@@ -215,6 +215,24 @@ async def _empty(pipe: asyncio.StreamReader) -> None:
         pass
 
 
+def _leave(proc: asyncio.subprocess.Process) -> None:
+    """Nobody waits any more for the command, or for what it has started and is still there."""
+    for pipe in (proc.stdout, proc.stderr):
+        _unheard.add(reading := asyncio.create_task(_empty(pipe)))
+        reading.add_done_callback(_unheard.discard)
+
+
+def _end(proc: asyncio.subprocess.Process, open_before: set[int]) -> None:
+    if proc.returncode is not None:
+        return
+    if _is_windows() and {window.handle for window in uia.visible_windows(hidden=True)} <= open_before:
+        # With the programs it has started. It takes a second, and finds them only while the shell is there
+        subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    else:  # the user may have written something in a program with a window
+        proc.kill()
+
+
 async def run_safe_bash(
     command: str,
     *,
@@ -261,23 +279,13 @@ async def run_safe_bash(
     except asyncio.CancelledError as why:
         if why.args[:1] == ("superseded_by_new_input",):  # it goes on by itself, as half a `git rebase` or installation is worse
             # shortcut: no Stop, undo or time limit reaches it any more, until the session keeps a list of such commands
-            for pipe in (proc.stdout, proc.stderr):
-                _unheard.add(reading := asyncio.create_task(_empty(pipe)))
-                reading.add_done_callback(_unheard.discard)
-        elif proc.returncode is None:  # the user has stopped it
-            if _is_windows() and {window.handle for window in uia.visible_windows(hidden=True)} <= open_before:
-                # With the programs it has started. It takes a second, and finds them only while the shell is there
-                subprocess.Popen(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=subprocess.CREATE_NO_WINDOW)
-            else:  # the user may have written something in a program with a window
-                proc.kill()
+            _leave(proc)
+        else:  # the user has stopped it
+            _end(proc, open_before)
         raise
     except TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
+        _end(proc, open_before)
+        _leave(proc)  # and no `proc.wait()`: it waits for all who have the pipes of the shell, and a program that hangs keeps them for ever
         return BashExecResult(
             command=command,
             exit_code=-1,

@@ -1935,7 +1935,9 @@ def test_sync_runtime_config_applies_virtual_cursor(monkeypatch: Any) -> None:
 # === test_windows_bash_tool.py ===
 """Windows-only run_safe_bash helpers: cmd /c wrapper, output decoding, destructive-command filter."""
 import asyncio
+import os
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -2043,6 +2045,30 @@ def test_run_safe_bash_strips_cmd_c_prefix_on_windows(tmp_path):
     res = asyncio.run(run_safe_bash("cmd /c dir /b", cwd=tmp_path))
     assert res.blocked is False and res.exit_code == 0
     assert res.command == "dir /b"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe specific")
+@pytest.mark.parametrize("window_opened", [False, True])
+def test_a_command_whose_program_hangs_ends_at_its_time_limit(tmp_path, monkeypatch, window_opened):
+    """As PowerShell did on 2026-12-30: it kept the pipes of its shell open, and two tasks stood still for hours."""
+    script, ticks = tmp_path / "hangs.py", tmp_path / "ticks"
+    script.write_text(f"import os, time\nprint(os.getpid(), file=open(r'{tmp_path / 'pid'}', 'w'), flush=True)\n"
+                      f"for _ in range(200):\n    open(r'{ticks}', 'a').write('x'); time.sleep(0.1)\n", encoding="utf-8")
+    windows = [[], [bash_tool_mod.uia.Window(7, 1, (0, 0, 9, 9))] if window_opened else []]
+    monkeypatch.setattr(bash_tool_mod.uia, "visible_windows", lambda hidden=False: windows.pop(0))
+
+    async def run():
+        async with asyncio.timeout(12):
+            return await run_safe_bash(f'"{sys.executable}" "{script}"', cwd=tmp_path, timeout_s=1.5)
+
+    res = asyncio.run(run())
+    assert res.timed_out and res.exit_code == -1
+    time.sleep(1.5)  # Windows takes a second to end a program
+    made = ticks.stat().st_size
+    time.sleep(0.5)
+    assert (ticks.stat().st_size > made) is window_opened  # the user may have written something in that window
+    if window_opened:
+        os.kill(int((tmp_path / "pid").read_text()), 9)
 
 
 def test_windows_pixel_mapping_preserves_identity_and_corners():

@@ -284,7 +284,7 @@ class Undo:
             did = self._shells[lead] = _Did(f"run_bash {d['command']}")
             self._add(did, lead, "", "")
         elif ev.type == "bash.result" and (did := self._shells.pop(lead, None)) is not None:
-            if d["exit_code"] == -1 and not d["blocked"] and not d["timed_out"]:  # the user did not want it, so `did` is one that was cut off
+            if d["exit_code"] == -1 and not d["blocked"]:  # its time was up, or the user did not want it and `did` is one that was cut off
                 return
             did.done = True
             if d["blocked"]:
