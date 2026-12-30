@@ -1,6 +1,7 @@
 """The model is told the controls of the window it works in, and presses them by number or name instead of by coordinates."""
 import asyncio
 import io
+import json
 import re
 import time
 from dataclasses import replace
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+from skydive_agent.actions import risky
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.executor import CallbackExecutor
 from skydive_agent.actions.parser import LineActionParser, command_lines, names_control, parse_action_line
@@ -25,7 +27,7 @@ from skydive_agent.api.skydive_session import translate_command_to_skydive
 from skydive_agent.api.task_crew import Lead, TaskCrew
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, VADConfig
-from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.history_store import HistoryStore, read_lines
 from skydive_agent.context.memory import SharedKVCacheMemory32K
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
@@ -732,3 +734,167 @@ def test_each_of_several_tasks_presses_only_what_is_in_its_own_window(windows):
     assert asyncio.run(room.use("default", ActionCommand("click", {"x": x, "y": y}, ""), shown, do)).ok and clicked == [first]
     room.leads = {"default"}
     assert crew.window_of(default) == 1 and crew.owns(default, second)  # alone, it is the window in front, whosever it is
+
+
+_LIBRARY = {  # what comes up after a click, page by page
+    "Shelves": [_c("Shelves", 0, 0), _c("Got it", 300, 400)],
+    "Got it": [_c("Shelves", 0, 0), _c("Older books", 100, 600), _c("Delete list", 300, 600), _c("Close", 500, 600)],
+    "Older books": [_c("Shelves", 0, 0), _c("Lend", 200, 300), _c("Lend", 200, 400), _c("Front desk", 500, 300, kind="link")],
+    "Front desk": [_c("Card number", 100, 100, 200, kind="field"), _c("Reader", 100, 200, 200, kind="field"),
+                   _c("Title", 100, 300, 200, kind="field"), _c("Reserve", 100, 400)],
+}
+
+
+def _go_ahead(tmp_path, monkeypatch, windows, reply, *, pages=_LIBRARY, takes=0.02, looks_the_same=False, also=lambda screen, cmd: None, **agent):
+    """What of one reply is carried out if every page `takes` a while to come up, and what the model is told of the rest."""
+    screen, shade, due = windows(_c("Shelves", 0, 0)), [250], []
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "_LOOKS_AGAIN_S", 0.005)
+    monkeypatch.setattr(runtime, "_COMES_UP_S", 0.3)
+    tell = screen.read
+
+    def read(window=None, **more):
+        while due and time.monotonic() >= due[0][0]:
+            screen.found = due.pop(0)[1]
+        return tell(window, **more)
+
+    screen.read = read
+    fields = ["Card number", "Reader", "Title"]
+
+    def during(cmd):
+        name = next((n for n in [*pages, *fields] if f'"{n}"' in cmd.raw), None)
+        if name in pages:
+            shade[0] -= 0 if looks_the_same else 30
+            due.append((time.monotonic() + takes, pages[name]))
+        at = fields.index(screen.focus.name) if screen.focus else None
+        to = fields.index(name) if name in fields else at + (-1 if "shift" in cmd.raw else 1) if at is not None and "tab" in cmd.raw else at
+        screen.focus = None if to is None or name in pages else next((c for c in screen.found if c.name == [*fields, "Reserve"][to]), None)
+        also(screen, cmd)
+
+    done, llm = _run(tmp_path, ["\n".join(reply) + "\n", "noop\n"], during=during, **{"post_action_settle_ms": 1, **agent})
+    replies = [m["content"] for m in llm.rt.memory.messages() if m["role"] == "assistant"]
+    return [d for d in done if d[0] != "noop"], "\n".join([*replies, llm.prompts[1]])
+
+
+_AHEAD = ["click #1", 'click "Got it"', "wait 50", 'click "older books"', 'click "Front desk"']
+_FORM_AHEAD = [*_AHEAD, 'click "Reader"', "hotkey shift+tab", 'type "77"', "press tab", 'type "Kim"', "press tab", 'type "Atlas"']
+
+
+@pytest.mark.parametrize("mode", ["fast", "deep"])
+@pytest.mark.parametrize("looks_the_same", [False, True])
+def test_a_reply_goes_ahead_to_what_it_knows_by_name(tmp_path, monkeypatch, windows, mode, looks_the_same):
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, _FORM_AHEAD, mode=mode, looks_the_same=looks_the_same)
+    assert [d[0] for d in done] == ['click #1 "Shelves"', 'click "Got it"', 'click "Older books"', 'click "Front desk"', 'click "Reader"', *_FORM_AHEAD[6:]]
+    assert "NOT carried out" not in told and done[1][1] == {"x": 170, "y": 208}  # where it is, on a picture of half the size
+
+
+@pytest.mark.parametrize("line, why", [
+    ('click "Newest books"', "no control of that name has come up within 0.3 s"),
+    ('click "Lend"', "2 controls have that name now"),
+    ('click "Older books"', "what the click before it did has not been seen yet"),  # twice "Next"
+    ("click 100 100", "the screen has changed"),
+    ("double_click 100 100", "the screen has changed"),
+    ("drag 100 100 200 200", "the screen has changed"),
+    ("press enter", "the screen has changed"),
+    ("hotkey alt+f4", "the screen has changed"),
+    ('type "Kim"', "the screen has changed"),  # nothing there has the keyboard
+])
+@pytest.mark.parametrize("looks_the_same", [False, True])
+def test_a_reply_that_goes_ahead_stops_where_it_is_not_clear(tmp_path, monkeypatch, windows, line, why, looks_the_same):
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, [*_AHEAD[:4], line, 'click "Front desk"', 'say "Done."'], looks_the_same=looks_the_same)
+    assert len(done) == 3 and f"# `{line}` and the lines after it were NOT carried out: {why}" in told
+
+
+def test_a_page_that_nobody_expected_is_looked_at_soon(tmp_path, monkeypatch, windows):
+    monkeypatch.setattr(runtime, "_SOMETHING_ELSE_S", 0.05)
+    done, told = _go_ahead(tmp_path / "a", monkeypatch, windows, ["click #1", 'click "Older books"'])
+    assert len(done) == 1 and "something else has come up, with no control of that name" in told
+    done, told = _go_ahead(tmp_path / "b", monkeypatch, windows, ["click #1", 'click "Got it"'], takes=0.15)  # nothing at all has come up yet
+    assert len(done) == 2
+
+
+@pytest.mark.parametrize("name", ["Delete list", "Close"])
+def test_what_is_hard_to_undo_is_not_clicked_before_it_was_seen(tmp_path, monkeypatch, windows, name):
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, [*_AHEAD[:2], f'click "{name}"', 'click "Older books"'])
+    assert len(done) == 2 and "it may send, pay, delete, confirm, save or close something" in told
+
+
+@pytest.mark.parametrize("name", ["OK", "Yes, empty it", "Confirm", "Continue", "Save", "I agree", "Checkout", "Book now", "Reserve", "Cancel booking",
+                                  "확인", "예", "예약하기", "변경 사항 저장", "회원 탈퇴", "确定", "保存"])
+def test_a_question_that_was_not_seen_is_not_answered(tmp_path, monkeypatch, windows, name):
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, ["click #1", f'click "{name}"'], pages={"Shelves": [_c(name, 300, 400)]})
+    assert len(done) == 1 and "it may send, pay, delete, confirm, save or close something" in told
+
+
+@pytest.mark.parametrize("name", ["Next", "Dismiss", "Got it", "Booking", "Books", "Settings", "Saved items", "Cancel", "Orders", "다음", "설정", "저장소", "下一步"])
+def test_what_only_leads_on_is_no_answer(name):
+    assert not risky.agrees(name)
+
+
+def test_nothing_is_clicked_ahead_after_what_is_hard_to_undo(tmp_path, monkeypatch, windows):
+    done, told = _go_ahead(tmp_path, monkeypatch, lambda _shelves: windows(_c("Delete list", 0, 0)), ["click #1", 'click "Shelves"'],
+                           pages={"Delete list": [_c("Shelves", 300, 400)]})
+    assert len(done) == 1 and "see first what the click before it did" in told
+
+
+@pytest.mark.parametrize("last", ["press enter", 'type "\\n"', "press space", 'type "Atlas\\n"'])
+def test_a_form_that_was_not_seen_is_not_sent(tmp_path, monkeypatch, windows, last):
+    """Two keys in a row are otherwise a game, and always carried out."""
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, [*_FORM_AHEAD[:-1], last])
+    assert len(done) == len(_FORM_AHEAD) - 2 and f"# `{last}` and the lines after it were NOT carried out" in told
+
+
+def test_a_control_is_not_the_only_one_while_more_of_them_are_on_the_way(tmp_path, monkeypatch, windows):
+    first, both = [_c("Lend", 200, 300)], [_c("Lend", 200, 300), _c("Lend", 200, 400)]
+    screen_reads = []
+
+    def grow(screen, cmd):
+        tell = screen.read
+        screen.read = lambda window=None, **more: (tell(window, **more), screen_reads.append(1), first if len(screen_reads) == 1 else both)[2]
+
+    done, told = _go_ahead(tmp_path, monkeypatch, windows, ["click #1", 'click "Lend"'], also=grow)
+    assert len(done) == 1 and "2 controls have that name now" in told
+
+
+def test_a_reply_does_not_go_ahead_into_another_window_or_after_a_stop(tmp_path, monkeypatch, windows):
+    done, told = _go_ahead(tmp_path / "a", monkeypatch, windows, _AHEAD, also=lambda screen, cmd: setattr(screen, "front", 2))
+    assert len(done) == 1 and "another window has come up" in told
+
+    async def stopped():
+        rt = SkyDiveRuntime(AppConfig(context=ContextConfig(runs_dir=str(tmp_path / "b"))))
+        rt._listed = 1
+        rt._cancel_event.set()
+        began = time.monotonic()
+        assert isinstance(await rt._comes_up("Never", None), str) and time.monotonic() - began < 1
+        await rt.aclose()
+
+    windows(_c("Shelves"))
+    asyncio.run(stopped())
+
+
+def test_only_what_follows_something_is_waited_for(tmp_path, monkeypatch, windows):
+    """A name that was read wrongly from the picture must not cost the user seconds."""
+    monkeypatch.setattr(SkyDiveRuntime, "_comes_up", None)
+    done, told = _go_ahead(tmp_path / "a", monkeypatch, windows, ['say "One moment."', 'click "Got it"', "click #1"])
+    assert [d[0] for d in done] == ['say "One moment."'] and "no control of the active window is known by that name" in told
+    monkeypatch.undo()
+    screen = windows(_c("Shelves"))
+    _done, llm = _run(tmp_path / "b", ["wait 50\nclick \"Shelves\"\n"], read_controls=False)
+    assert not screen.asked and "waits for it" not in llm.prompts[0]
+
+
+def test_going_ahead_is_explained_only_where_it_works():
+    windows_too = build_system_prompt("windows")
+    assert "Going ahead by name" in windows_too and "with those after it that go ahead by name" in windows_too
+    for plain in (build_system_prompt("windows", controls=False), *map(build_system_prompt, ("macos", "linux", "android"))):
+        assert "ahead by" not in plain and "__AHEAD" not in plain
+    assert "__AHEAD" not in windows_too
+
+
+def test_every_step_tells_where_its_time_went(tmp_path, monkeypatch, windows, capsys):
+    windows(_c("Shelves"))
+    _done, llm = _run(tmp_path, ["click #1\n", "click #1\n"])
+    events = [json.loads(line) for line in read_lines(llm.rt.history.events_path)]
+    parts = [e["times_ms"] for e in events if e["kind"] == "fast_action"]
+    assert list(parts[1]) == ["settle", "screenshot", "planner", "controls", "model", "commands"] and all(ms >= 0 for ms in parts[1].values())
+    assert "[STEP 2] ms: settle " in capsys.readouterr().out

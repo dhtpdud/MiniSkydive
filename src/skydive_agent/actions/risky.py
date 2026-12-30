@@ -70,6 +70,13 @@ _ZH_NAMES = {"send": _ZH + r"(?:发送|發送|傳送|送出)(?:消息|訊息|信
              "delete": _ZH + r"(?:删除|刪除)(?:消息|訊息|文件|邮件|郵件)?|移到废纸篓|移至垃圾桶|清空回收站"}
 # On so many pages these only open something that they count once something was typed there
 _POSTS = {"post", "tweet", "publish", "reply", "comment", "게시", "게시하기", "답글", "댓글", "답글 등록", "댓글 등록", "发布", "發佈", "发表", "發表", "回复", "评论"}
+# What these do depends on what is asked or filled in there: "OK" may delete, "Save" may overwrite
+_AGREES_RE = re.compile(
+    r"(?:i )?(?:ok|okay|yes|confirm|accept|agree|allow|approve|continue|proceed|apply|save|finish|complete|check ?out|transfer|sign|subscribe|unsubscribe"
+    r"|install|uninstall|replace|overwrite|discard|reset|clear|erase|leave|register|join|deactivate)(?: .*)?"
+    r"|(?:book|reserve)(?: (?:now|it|this|a|an|the|my|your)(?: .*)?)?|cancel .+"
+    r"|(?:.* )?(?:예|네|(?:확인|동의|수락|승인|허용|계속|진행|적용|저장|완료|예약|예매|확정|신청|등록|가입|탈퇴|해지|초기화|교체|설치|제거)(?:하기|함|합니다)?|바꾸기|덮어쓰기)"
+    r"|.*(?:确定|確定|确认|確認|是|好的?|同意|接受|允许|允許|继续|繼續|保存|儲存|应用|套用|完成|预订|預訂|预约|預約|注销|退订|重置|替换|覆盖|安装|卸载)")
 
 
 def _plain(name: str) -> str:
@@ -106,6 +113,11 @@ def of_name(name: str, kind: str = "button", *, typed: bool = False) -> str:
     if words[0] == "order" and rest - {"now", "again", "and", "pay"} or kind == "link" and rest - _EN_PLAIN:
         return ""
     return what
+
+
+def agrees(name: str) -> bool:
+    """Whether it says yes to something, or keeps, books or gives it up: nothing to press on a page that has not been seen."""
+    return _AGREES_RE.fullmatch(_plain(name)) is not None
 
 
 # Programs

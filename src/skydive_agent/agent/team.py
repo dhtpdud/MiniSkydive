@@ -205,8 +205,11 @@ class _Helper(SkyDiveRuntime):
         return await self.submit_text(order + job, source="planner")
 
     # What the runtime would otherwise do on the user's own screen
-    async def _wait_for_click_result(self) -> None:
+    async def _wait_for_click_result(self, before: Image.Image | None = None) -> None:
         await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+
+    def _at_click(self) -> None:
+        return None
 
     async def _glance(self) -> Image.Image | None:
         with contextlib.suppress(Exception):
