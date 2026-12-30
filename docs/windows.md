@@ -193,7 +193,7 @@ While MiniSkydive runs, `skydive-agent app` controls it from a terminal or a scr
 .venv\Scripts\skydive-agent.exe app open settings
 ```
 
-`profile` and `agent` also know `list`, `set` and `delete`, and `--help` explains each command. Every answer is JSON, and the exit code is 1 if something was refused. Changes are checked and saved the same way as in the settings window, and are refused while that window or the API drawer is open.
+`profile` and `agent` also know `list`, `set` and `delete`, and `--help` explains each command. Every answer is JSON, and the exit code is 1 if something was refused. Changes are checked and saved the same way as in the settings window. If that window or the API drawer is open, it shows them at once. What you changed there and did not save yet stays as you typed it, and is not saved along with them.
 
 **You can also just ask the AI**: "make a profile for OpenRouter", "switch to the dark theme", "use the Research agent from now on". It uses the same commands, and only when you ask. It never sees API keys: a new profile uses the key you saved for the same server, otherwise the AI opens the settings for you to type one in. `--key` asks for the key in the terminal, unseen. Realtime models cannot do this, because they run no commands.
 

@@ -102,7 +102,7 @@ MiniSkydive 运行时，可以在安装目录的终端或脚本中用 `skydive-a
 .venv\Scripts\skydive-agent.exe app open settings
 ```
 
-`profile` 和 `agent` 还支持 `list`、`set` 和 `delete`，`--help` 会说明每个命令。结果都是 JSON；被拒绝时退出码为 1。更改的检查和保存方式与设置窗口相同；设置窗口或 API 抽屉打开时会拒绝更改。
+`profile` 和 `agent` 还支持 `list`、`set` 和 `delete`，`--help` 会说明每个命令。结果都是 JSON；被拒绝时退出码为 1。更改的检查和保存方式与设置窗口相同。如果设置窗口或 API 抽屉已打开，更改会立即显示在其中；您在其中修改但尚未保存的内容会保持原样，也不会被一并保存。
 
 **也可以直接让 AI 来做**：“新建一个 OpenRouter 配置”“换成深色主题”“以后用 Research 智能体”。它使用同样的命令，并且只在你要求时才使用。AI 看不到 API 密钥：新配置会使用你为同一服务器保存的密钥，否则 AI 会打开设置让你自己输入。`--key` 会在终端中询问密钥且不显示。实时模型不能运行命令，因此做不到这一点。
 
