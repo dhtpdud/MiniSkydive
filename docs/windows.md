@@ -22,7 +22,7 @@ It draws on the screen with a full set of art tools: pen, marker, pencil, charco
    - Toggle **`↖ Virtual AI Cursor ON / OFF`** to show or hide the smooth click-through AI pointer indicator.
    - Set **`Capture max edge`** (640–3840) and **`Capture JPEG quality`** (30–95) for screen frames — the same values live in `config.toml`'s `[agent] watch_max_edge` / `jpeg_quality`, and the client re-syncs them from `/v1/config` on every connect/reconnect.
    - Click **`Save & Apply`** — switches protocol/model live without restarting the app.
-4. Speak or type commands — hover the status pill while a task runs and click **Stop**, or press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening.
+4. Speak or type commands — hover the status pill while a task runs and click **Stop**, or press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening. While no task runs, the same pill offers **Mute** (or **Unmute**) for the microphone.
 
 ## Option 2 · Run from Source on Windows
 
