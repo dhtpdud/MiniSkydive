@@ -196,6 +196,19 @@ _BRAIN_NEEDS = ("virtual_cursor", "keep_requests", "show_thoughts", "route_min_a
                 "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _PROTECTIONS = ("confirm_actions", "hide_secrets")  # only the user themselves turns these off, in the settings window
 
+# What `_start_form` and the windows that show the form keep of it. A command of `skydive-agent app` has a set of its own.
+_FORM_STATE = ("_form", "_has_secret", "_key_origin", "_asr_origin", "_keys", "_profiles", "_modes", "_open", "_open_mode", "_show_open",
+               "_models", "_probing", "_probe_result", "_probe_run", "_notice", "_saving", "_export_keys", "_outputs",
+               "_settings_tab", "_settings_win", "_drawer_win", "_active_drawer")
+
+
+def rebased(mine, was, now):
+    """`now`, with everything in it that is different in `mine` from what it `was`. Dicts are compared key by key."""
+    if not all(isinstance(x, dict) for x in (mine, was, now)):
+        return now if mine == was else mine
+    kept = [k for k in {**now, **mine} if k in (now if (k in mine) == (k in was) else mine)]
+    return {k: rebased(mine.get(k), was.get(k), now.get(k)) for k in kept}
+
 
 def read_settings_file(text):
     """The settings, model profiles and modes in an exported file. ValueError when anything in it does not fit."""
@@ -231,6 +244,7 @@ class RichWindowsUIMixin:
     _outputs = None  # what `list_outputs` found, while the list is open
     _made_modes = ()  # by the AI for its sub-agents, until the user keeps them or not
     _commanded = False  # while a command of `skydive-agent app` is at the settings
+    _posting = threading.Lock()  # one after the other, so that the brain ends up with what was saved last
     _export_keys = False  # ticked anew each time
     read_controls = hide_secrets = confirm_actions = True
     daily_limit_usd = 5.0  # 0 = no limit
@@ -1495,8 +1509,11 @@ class RichWindowsUIMixin:
 
 
     # Shared preferences and quick API editor. All Tk calls stay on the UI thread.
-    def _start_form(self, then=None):
-        """`then` is called once the form also shows what only the brain knows, or that could not be asked."""
+    def _start_form(self, then=None, within=lambda step: step()):
+        """`then` is called once the form also shows what only the brain knows, or that could not be asked.
+
+        `within` runs a step while this form is the current one.
+        """
         if self._form is not None:
             return
         saved = self._load_settings_fn()
@@ -1575,7 +1592,7 @@ class RichWindowsUIMixin:
                         f[key].set(value)
                 self._refresh_form()
 
-            self.ui_queue.put(("ui_callback", populate))
+            self.ui_queue.put(("ui_callback", lambda: within(populate)))
 
         def run():
             sync()
@@ -1615,7 +1632,7 @@ class RichWindowsUIMixin:
                         req = urllib.request.Request(self._http_base() + "/v1/" + endpoint,
                                                      data=json.dumps(data).encode("utf-8"),
                                                      headers={"Content-Type": "application/json"})
-                        with self._opener_ref.open(req, timeout=3) as resp:
+                        with self._posting, self._opener_ref.open(req, timeout=3) as resp:
                             resp.read()
                 if "voice" in payload:  # the hints name the wake word
                     self._sync_runtime_config_from_backend()
@@ -2014,50 +2031,63 @@ class RichWindowsUIMixin:
 
     # What `skydive-agent app` asks for, passed on by the brain (`SkydiveAppSession.app_command`)
     def _app_command(self, name, args, reply):
-        shown = lambda: self._settings_win or self._active_drawer == "api"  # noqa: E731
+        own, file, change = dict.fromkeys(_FORM_STATE), None, []
+
+        def within(step):
+            """Work on a form of the command's own, as if no window were open: the user may be typing in theirs."""
+            users = {k: getattr(self, k, None) for k in _FORM_STATE}
+            vars(self).update(own)
+            try:
+                step()
+            finally:
+                own.update({k: getattr(self, k) for k in _FORM_STATE})
+                vars(self).update(users)
 
         def fail(error):
             reply({"ok": False, "error": error})
 
-        def release():
-            self._commanded = False
-            if not shown():
-                self._form = None
-
         def saved(ok):
-            release()
+            self._commanded = False
             reply({"ok": True} if ok else {"ok": False, "error": self._t("saved_local_offline")})
 
         def with_form():
-            if self._form is None or shown():  # opened meanwhile: the form is the user's now
-                raise ValueError("The settings were opened in the app meanwhile. Try again.")
             if name == "settings.get":
                 reply({"ok": True, "document": self._settings_document()})
             elif name == "settings.put":
-                if self._settings_document() != args["was"]:
+                if self._settings_document() != args["was"] or self._load_settings_fn() != file:  # the user may just have saved
                     raise ValueError("The settings have changed in the meantime. Try again.")
                 settings, profiles, modes = read_settings_file(json.dumps(args["document"]))
                 if off := self._turns_off(settings):  # an AI may be asking, talked into it by a web page
                     raise ValueError(f"Only the user can turn off {' and '.join(off)}, by hand in the settings window: {self._t('tab_general')} > "
                                      f"{self._t('grp_safety')}. No command can. Do not try another way, tell the user.")
-                kept = {p["id"] for p in profiles}
+                was, kept = self._form_state(), {p["id"] for p in profiles}
                 for gone in [p for p in self._profiles if p["id"] not in kept]:
                     self._delete_profile(gone)  # with its key
                 self._use_settings_file(settings, profiles, modes, done=saved)
                 if self._saving:
+                    change[:] = was, self._form_state()
                     return  # `saved` goes on
                 raise ValueError(self._t(self._notice))
             elif name == "probe":
                 draft = profile_llm(next(p for p in self._profiles if p["id"] == args["profile"]), self._keys)
                 threading.Thread(target=lambda: reply(self._ask_brain(args["kind"], draft)), daemon=True).start()
-            release()
+            self._commanded = False
 
         def run():
+            look = self.theme_pref, self.ui_language_pref
             try:
-                with_form()
+                within(with_form)
             except Exception as exc:  # whoever asked is waiting for an answer
-                release()
+                self._commanded = False
                 fail(str(exc) if type(exc) is ValueError else repr(exc))
+            if name == "settings.put":  # now the user's form and windows, which were left out until here
+                if change and self._form is not None:
+                    self._has_secret, self._key_origin, self._asr_origin = (own[k] for k in ("_has_secret", "_key_origin", "_asr_origin"))
+                    self._catch_up(*change)
+                if look != (self.theme_pref, self.ui_language_pref) and (self._settings_win or self._drawer_win):
+                    self._change_appearance()
+                else:
+                    self._refresh_form()
 
         if name == "open" and args.get("window") in ("api", "general", "permissions", "shortcuts", "history"):
             reply({"ok": True})
@@ -2070,11 +2100,41 @@ class RichWindowsUIMixin:
             self.root.after(300, self._quit_app)  # the answer has to get out first
         elif name not in ("settings.get", "settings.put", "probe"):
             fail(f"The app does not know this command: {name}")
-        elif shown() or self._commanded:
-            fail("The settings are open in the app. Save or close them there first.")
+        elif self._commanded or self._form is not None and self._saving:  # the brain does not have it all yet
+            fail("The app is just saving its settings. Try again in a moment.")
         else:
-            self._commanded, self._form = True, None  # a form that is not shown may be out of date
-            self._start_form(then=run)
+            self._commanded, file = True, dict(self._load_settings_fn())
+            within(lambda: self._start_form(then=run, within=within))
+
+    def _form_state(self):
+        """All that the form holds, saved or not, in the shape that `rebased` compares."""
+        self._store_profile()
+        self._store_mode()
+        return {"fields": {k: var.get() for k, var in self._form.items() if k not in (*_PROFILE, "token", *_MODE)},
+                "profiles": {p["id"]: dict(p) for p in self._profiles}, "modes": {m["id"]: dict(m) for m in self._modes},
+                "keys": dict(self._keys)}
+
+    def _catch_up(self, was, now):
+        """Bring what a command changed and saved into the user's form. What they changed there themselves stays, unsaved."""
+        mine = self._form_state()
+        new = rebased(mine, was, now)
+        if new == mine:
+            return
+        for key, value in new["fields"].items():
+            if value != mine["fields"][key]:
+                self._form[key].set(value)
+        # Never none at all: the user may have deleted one here, and the command the other
+        self._profiles, self._modes = ([dict(x) for x in (new[k] or now[k]).values()] for k in ("profiles", "modes"))
+        self._keys = new["keys"]
+        opened, self._open_mode = self._open_mode, ""  # settling would tidy up the text that is being typed there
+        self._settle_modes()
+        self._open_mode = opened
+        for kind, ident, keys in (("profiles", self._open, (*_PROFILE, "token")), ("modes", opened, _MODE)):
+            for x in getattr(self, "_" + kind):
+                if x["id"] == ident:
+                    for key in keys:
+                        if x[key] != mine[kind].get(ident, {}).get(key):
+                            self._form[key].set(x[key])
 
     def _settings_document(self):
         document = self._settings_file(with_keys=False)
