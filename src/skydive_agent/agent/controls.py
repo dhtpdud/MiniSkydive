@@ -39,6 +39,12 @@ def _line(number: int, control: Control) -> str:
     return f'#{number} {control.kind} "{label(control.name)}"' if control.name else f"#{number} {control.kind}"
 
 
+def named(found: Iterable[Control], name: str) -> list[Control]:
+    """Those that a command means by a name."""
+    wanted = label(name).casefold()
+    return [c for c in found if wanted and label(c.name).casefold() == wanted]
+
+
 def _is_in(control: Control, area: _Rect) -> bool:
     (x, y), (left, top, w, h) = control.center, area
     return left <= x < left + w and top <= y < top + h
@@ -145,19 +151,22 @@ class Controls:
         self._told = [("\n" + mark, window, lines)]
         return f"{mark} {whole}\n"
 
+    def is_new(self, args: dict[str, Any]) -> bool:
+        """Whether a command names a control that was not there when the model looked."""
+        return "name" in args and not named(self._found, str(args["name"]))
+
     def pick(self, args: dict[str, Any]) -> Control | str:
         """The control that a command means, or why it is not clear."""
         if "control" in args:
             number = str(args["control"]).lstrip("#")
             return self._numbered.get(number) or f"no list has a #{number}"
-        wanted = label(str(args.get("name", ""))).casefold()
-        named = [c for c in self._found if wanted and label(c.name).casefold() == wanted]
-        if len(named) == 1:
-            return named[0]
-        if not named:
+        alike = named(self._found, str(args.get("name", "")))
+        if len(alike) == 1:
+            return alike[0]
+        if not alike:
             return "no control of the active window is known by that name: use `click X Y`"
-        numbers = [n for c in named if (n := self._numbers.get((c.window, c.id, c.kind)))]
-        return f"{len(named)} controls have that name: use `click X Y`" + (f" or {_runs(numbers)}" if numbers else "")
+        numbers = [n for c in alike if (n := self._numbers.get((c.window, c.id, c.kind)))]
+        return f"{len(alike)} controls have that name: use `click X Y`" + (f" or {_runs(numbers)}" if numbers else "")
 
     def called(self, control: Control) -> str:
         """`#12 "Send"`"""

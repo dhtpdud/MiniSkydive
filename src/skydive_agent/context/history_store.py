@@ -570,7 +570,8 @@ class HistoryStore:
         except OSError as exc:  # a full disk must not take down the session
             print(f"[REQUESTS] Could not save: {type(exc).__name__}", flush=True)
 
-    def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
+    def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None,
+                    times: dict[str, int] | None = None) -> None:
         # What a look-up found stays out: `forget` would leave the copy here, and it may be a password.
         results = [
             replace(r, command=replace(r.command, raw=" ".join([r.command.verb, *map(str, r.command.args.values())])))
@@ -589,6 +590,7 @@ class HistoryStore:
             "fast_action",
             step=step,
             ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
+            **({"times_ms": times} if times else {}),
             raw=raw_lines.strip(),
             results=[r.to_dict() for r in results],
         )
