@@ -31,6 +31,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_connecting": "SYNC",
         "st_reconnecting": "RETRY",
         "st_offline": "OFFLINE",
+        "st_silent": "NO REPLY",
         # Floating bar
         "bar_placeholder": "Ask MiniSkydive, or just speak…",
         "bar_placeholder_busy": "Ask MiniSkydive…",
@@ -303,6 +304,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "hk_group_global": "During a connected session",
         # Runtime notices
         "msg_not_sent": "Request not sent. Try again after reconnecting.",
+        "msg_silent": "MiniSkydive has stopped responding: it cannot hear you, and tasks stand still. If Windows is asking you something, answer that first. If this message stays, quit under “Recent runs & quit” and start MiniSkydive again. That ends any running task.",
         "msg_mic_unavailable": "Microphone unavailable — check Windows Privacy → Microphone settings.",
         "msg_request_not_done": "I could not do that last request. Please say it again.",
         "msg_schedule_undone": "Scheduled, but not done: {what}",
@@ -327,6 +329,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_connecting": "同步中",
         "st_reconnecting": "重连中",
         "st_offline": "离线",
+        "st_silent": "无响应",
         # Floating bar
         "bar_placeholder": "向 MiniSkydive 提问，或直接说话…",
         "bar_placeholder_busy": "向 MiniSkydive 提问…",
@@ -598,6 +601,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "hk_group_global": "会话连接期间",
         # Runtime notices
         "msg_not_sent": "连接已断开，指令未发送。请在重连后再试。",
+        "msg_silent": "MiniSkydive 没有响应：听不到您说话，任务也停住了。如果 Windows 正在询问您，请先回答。如果此提示一直不消失，请在「最近任务与退出」中退出，然后重新启动 MiniSkydive。正在进行的任务会因此终止。",
         "msg_mic_unavailable": "麦克风不可用——请检查 Windows 隐私设置中的麦克风权限。",
         "msg_request_not_done": "刚才的请求没有完成，请再说一遍。",
         "msg_schedule_undone": "定时任务未能执行：{what}",
@@ -622,6 +626,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_connecting": "연결 중",
         "st_reconnecting": "재연결 중",
         "st_offline": "오프라인",
+        "st_silent": "응답 없음",
         # Floating bar
         "bar_placeholder": "MiniSkydive에게 말하거나 입력하세요…",
         "bar_placeholder_busy": "MiniSkydive에게 요청하기…",
@@ -894,6 +899,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "hk_group_global": "세션 연결 중",
         # Runtime notices
         "msg_not_sent": "명령을 보내지 못했습니다. 다시 연결된 뒤 시도해 주세요.",
+        "msg_silent": "MiniSkydive가 응답하지 않습니다. 지금은 말을 듣지 못하고 작업도 멈춰 있습니다. Windows가 띄운 질문 창이 있으면 먼저 답해 주세요. 이 알림이 사라지지 않으면 ‘최근 작업 및 종료’에서 종료한 뒤 MiniSkydive를 다시 실행하세요. 그러면 진행 중이던 작업은 중단됩니다.",
         "msg_mic_unavailable": "마이크를 사용할 수 없습니다. Windows 개인 정보 설정에서 마이크 권한을 확인해 주세요.",
         "msg_request_not_done": "방금 하신 요청을 처리하지 못했습니다. 다시 말씀해 주세요.",
         "msg_schedule_undone": "예약한 일을 하지 못했습니다: {what}",

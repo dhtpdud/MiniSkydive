@@ -77,6 +77,8 @@ MEDIA_HEADER = struct.Struct(">BdI")
 _BRAIN_KEEPS = ("route_min_actions", "route_max_mb", "history_days",
                 "read_controls", "hide_secrets", "confirm_actions", "daily_limit_usd")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# The user hears of a backend that hangs within 10 s, and never of one that stands still for less than 8 s
+_ASK_EVERY_S, _ANSWER_WITHIN_S = 2.0, 3.0
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
 
@@ -405,6 +407,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     # top left corner of the overlay is on the desktop.
     screen_x = screen_y = 0
     _area = (0, 0, 0, 0)  # the monitor with the floating bar, without its taskbar: left, top, right, bottom
+    _silent = False  # the backend does not answer
 
     def __init__(
         self,
@@ -733,6 +736,21 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         elif not is_work and self.task_active:
             self.task_active = False
             self.stop_btn.pack_forget()
+
+    def _show_silence(self, silent: bool) -> None:
+        self._silent = silent
+        print(f"[WIN-NET] The backend {'does not answer' if silent else 'answers again'}", flush=True)
+        if not self._rich_ui:  # nobody sees this bar
+            return
+        if silent:
+            self._show_reply_card(self._t("msg_silent"), is_warning=True)
+            self._reply_expiry = math.inf  # the user may only look later
+        elif self._reply_win and self._reply_expiry == math.inf:  # or they might still quit, and lose a task
+            self._clear_reply()
+        self._reachable = not silent and self.out_queue is not None
+        if self._settings_win:
+            self._update_connection()
+        self._redraw_rich_bar()
 
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
@@ -1369,6 +1387,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             elif kind == "status":
                 label, detail = payload if isinstance(payload, tuple) else (str(payload), None)
                 self._apply_status_badge(detail or label, label)
+            elif kind == "silent":
+                self._show_silence(payload)
             elif kind == "live_state":
                 if isinstance(payload, dict):
                     self._apply_live_state(bool(payload.get("on", False)), status_hint=payload.get("status_hint"))
@@ -1561,6 +1581,22 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 self.jpeg_quality = max(30, min(95, int(cap["jpeg_quality"])))
         except (TypeError, ValueError):
             pass
+
+    def _watch_backend(self) -> None:
+        """The websocket of a backend that hangs stays open, so ask for something that is answered at once, however long a task takes."""
+        missed = 0
+        while not self.stop_flag.wait(_ASK_EVERY_S):
+            try:
+                _NO_PROXY_OPENER.open(f"{self._http_base()}/v1/config", timeout=_ANSWER_WITHIN_S).close()
+            except Exception as exc:
+                if isinstance(getattr(exc, "reason", exc), TimeoutError):  # else it has ended, which `_network_main` shows
+                    missed += 1
+                    if missed == 2:  # a single one may only mean that the PC slept meanwhile
+                        self.ui_queue.put(("silent", True))
+            else:
+                if missed >= 2:
+                    self.ui_queue.put(("silent", False))
+                missed = 0
 
     async def _network_main(self) -> None:
         import websockets
@@ -1926,6 +1962,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def run(self) -> None:
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
+        threading.Thread(target=self._watch_backend, daemon=True).start()
         self.root.after(40, self._ui_tick)
         self.root.after(1000, self._watch_monitors)
         self.root.mainloop()
