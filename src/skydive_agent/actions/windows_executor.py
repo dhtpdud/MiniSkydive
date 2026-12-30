@@ -30,6 +30,7 @@ from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
+from urllib.request import url2pathname
 
 from PIL import Image
 
@@ -39,6 +40,8 @@ from .parser import hold_ms
 
 SYNTHETIC_WIN_TAG = 0x534B5944  # "SKYD"
 _LAST_SYNTHETIC_ESC_AT: float = 0.0
+_OPENING_S = 10.0  # So long a command waits for Windows to open something. Mostly it takes well under a second
+_PAGE_FILE = re.compile(r"file://[^?#]*\.html?(?:[?#]|$)|(?:[a-z]:[\\/]|\\\\).*\.html?$", re.IGNORECASE)
 
 # Win32 constants
 INPUT_MOUSE = 0
@@ -1316,28 +1319,69 @@ def _find_windows_shortcut(name: str) -> str | None:
     return best_partial
 
 
-def users_browser() -> str:
-    """The program that shows the user's web pages, or "" if it is not known how this one opens a window."""
+def users_browser(what: str = "https") -> str:
+    """The program that shows the user's web pages, or "" if it is not known how this one opens a window.
+    `what`: ".html" for the one that shows such files."""
     size = wintypes.DWORD(1024)
     exe = ctypes.create_unicode_buffer(size.value)
     # ASSOCSTR_EXECUTABLE
-    if ctypes.windll.shlwapi.AssocQueryStringW(0, 2, "https", "open", exe, ctypes.byref(size)):  # type: ignore[attr-defined]
+    if ctypes.windll.shlwapi.AssocQueryStringW(0, 2, what, "open", exe, ctypes.byref(size)):  # type: ignore[attr-defined]
         return ""
     known = ("chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe")
     return exe.value if os.path.basename(exe.value).lower() in known else ""
 
 
+def is_page_file(target: str) -> bool:
+    """Whether it is an HTML file that the user's browser shows, and not an editor. It need not be there."""
+    return bool(_PAGE_FILE.match(target)) and users_browser(".html") == users_browser()
+
+
+def _is_gone(url: str) -> bool:
+    """Whether it is an HTML file that does not exist. Windows tells that, and a browser only shows it."""
+    path = url2pathname(re.split("[?#]", url)[0][5:]) if url.lower().startswith("file:") else url
+    return bool(_PAGE_FILE.match(url)) and not os.path.isfile(path)
+
+
 def open_in_new_window(url: str) -> bool:
-    """Show a web page in a window of its own, in the user's browser. False = it is not known how this browser does that."""
-    if not (exe := users_browser()):
+    """Show a web page in a window of its own, in the user's browser. False = it is not known how this browser does that, or the page is gone."""
+    if not (exe := users_browser()) or _is_gone(url):
         return False
     subprocess.Popen([exe, "-new-window" if exe.lower().endswith("firefox.exe") else "--new-window", url])
     return True
 
 
-def open_in_front_window(url: str) -> None:
-    """Show a web page in a tab of that window of the user's browser that was in front last."""
-    subprocess.Popen([users_browser(), url])
+def open_in_front_window(url: str) -> bool:
+    """Show a web page in a tab of that window of the user's browser that was in front last. False = the browser is not known, or the page is gone."""
+    if not (exe := users_browser()) or _is_gone(url):
+        return False
+    subprocess.Popen([exe, url])
+    return True
+
+
+async def _start(target: str) -> None:
+    """Have Windows open `target` with the app it is for.
+
+    `os.startfile` may return only once the user has answered a question of Windows, such as which app to use. It gets a
+    thread of its own: on the event loop everything would stand still meanwhile, and the shared threads, which speech
+    recognition needs too, would be used up."""
+    # Windows may ask that about a page on this PC although it has a browser for it
+    if is_page_file(target) and await asyncio.to_thread(open_in_front_window, target):
+        return
+    opened: Future[None] = Future()
+    opened.set_running_or_notify_cancel()  # so that giving up below does not cancel it
+
+    def run() -> None:
+        try:
+            opened.set_result(os.startfile(target))  # type: ignore[attr-defined]
+        except Exception as exc:
+            print(f"[OPEN] {type(exc).__name__}", flush=True)  # it may come too late for the answer
+            opened.set_exception(exc)
+
+    threading.Thread(target=run, name="startfile", daemon=True).start()
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(opened), _OPENING_S)
+    except TimeoutError:  # what it asks comes to the front like any other window that was opened
+        print("[OPEN] Windows is still opening it, or asks the user something", flush=True)
 
 
 class WindowsExecutor:
@@ -1696,7 +1740,7 @@ class WindowsExecutor:
         if (kept := quick_open(cleaned)) and not is_action(kept):  # the user calls something by this name
             if "://" in kept:
                 return await self._open_url(kept)
-            os.startfile(kept)  # type: ignore[attr-defined]
+            await _start(kept)
             if self.app_open_wait_ms > 0:
                 await asyncio.sleep(self.app_open_wait_ms / 1000.0)
             return
@@ -1707,7 +1751,7 @@ class WindowsExecutor:
             raise ValueError(f"Unsafe Windows application target: {mapped!r}")
         # Direct URI scheme (e.g. `ms-settings:` or `ms-settings:privacy-microphone`, excluding `C:\...` drive paths)
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", mapped) and not re.match(r"^[a-zA-Z]:[\\/]", mapped):
-            os.startfile(mapped)  # type: ignore[attr-defined]
+            await _start(mapped)
             if self.app_open_wait_ms > 0:
                 await asyncio.sleep(self.app_open_wait_ms / 1000.0)
             return
@@ -1720,7 +1764,7 @@ class WindowsExecutor:
 
         launch_target = target or mapped
         if hasattr(os, "startfile"):
-            os.startfile(launch_target)  # type: ignore[attr-defined]
+            await _start(launch_target)
         else:
             raise RuntimeError(f"Failed to open Windows application {raw_name!r}: os.startfile unavailable")
         if self.app_open_wait_ms > 0:
@@ -1733,7 +1777,7 @@ class WindowsExecutor:
         if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
             url = "https://" + url
         if hasattr(os, "startfile"):
-            os.startfile(url)  # type: ignore[attr-defined]
+            await _start(url)
         else:
             webbrowser.open(url)
         if self.app_open_wait_ms > 0:

@@ -2173,3 +2173,12 @@ def test_active_backend_phase_keeps_stop_visible(phase):
     client._ui_tick()
     client.stop_btn.pack_forget.assert_called_once()
     assert not client.task_active
+
+
+def test_what_is_said_last_is_kept_while_the_backend_does_not_listen():
+    from windows.miniskydive_win import _keep_newest
+
+    sounds: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
+    for n in range(5):
+        _keep_newest(sounds, bytes([n]))
+    assert [sounds.get_nowait() for _ in range(sounds.qsize())] == [b"\2", b"\3", b"\4"]

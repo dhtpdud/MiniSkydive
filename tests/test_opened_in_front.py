@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
+import threading
 import time
 
 import pytest
@@ -11,7 +13,8 @@ from test_calculator import _Calculator, _dictating
 from test_task_crew import _browser_is, _now, _room, _type, _Users
 from test_wake_word import _session
 
-from skydive_agent.agent_screen.shared import _OPEN_S, Alone
+from skydive_agent.actions import windows_executor as win
+from skydive_agent.agent_screen.shared import _OPEN_S, Alone, open_page
 from skydive_agent.types import ActionResult
 
 only_windows = pytest.mark.skipif(sys.platform != "win32", reason="only what is opened on Windows stays behind")
@@ -73,14 +76,15 @@ def test_what_is_opened_comes_to_the_front(name, title, pid, seconds):
     asyncio.run(run())
 
 
-def test_what_is_open_already_comes_to_the_front(monkeypatch):
+@pytest.mark.parametrize("page", ["example.com", "file:///C:/notes/plan.html"])
+def test_what_is_open_already_comes_to_the_front(monkeypatch, page):
     async def run():
         desk = _Behind()
         _browser_is(monkeypatch, desk)
         desk.show("Vivaldi", 1)
         desk.show("문서1 - Word", 9)
         began = time.monotonic()
-        assert (await Alone(desk).open(_cmd("open_url", text="example.com"), _type)).ok
+        assert (await Alone(desk).open(_cmd("open_url", text=page), _type)).ok
         assert desk.shown == "Vivaldi" and time.monotonic() - began < 0.5  # the page is another tab
         assert (await Alone(desk).open(_cmd("open_app", text="Word"), _type)).ok
         assert desk.shown == "문서1 - Word"
@@ -298,3 +302,90 @@ def test_what_was_opened_while_the_user_spoke_gets_the_keys(tmp_path, monkeypatc
         assert (await hands.execute(_cmd("type", text="안녕"), None)).ok and calc.elsewhere == ["the user's letter"]
 
     asyncio.run(run())
+
+
+@only_windows
+@pytest.mark.parametrize("line", [("open_url", "file:///C:/notes/plan.xyz"), ("open_url", "example.com"), ("open_app", "ms-settings:"), ("open_app", "WeChat")])
+def test_a_question_of_windows_does_not_stop_the_app(monkeypatch, line):
+    """As on 2026-12-30: "choose an app" came up, and until it was answered 9 minutes later the app neither heard nor did anything."""
+    answered, asked = threading.Event(), []
+
+    def startfile(target):
+        asked.append(target)
+        answered.wait(3)
+
+    async def run():
+        monkeypatch.setattr(os, "startfile", startfile)
+        monkeypatch.setattr(win, "_OPENING_S", 0.3)
+        monkeypatch.setattr(win, "_find_windows_shortcut", lambda _: None)
+        longest, last = 0.0, time.monotonic()
+
+        async def listen():
+            nonlocal longest, last
+            while True:
+                await asyncio.sleep(0.01)
+                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+
+        listening = asyncio.create_task(listen())
+        hands = win.WindowsExecutor(app_open_wait_ms=0)
+        began = time.monotonic()
+        for _ in range(2):  # the next one does not wait for the first
+            assert (await hands.execute(_cmd(line[0], text=line[1]), None)).ok
+        assert time.monotonic() - began < 2.5 and longest < 1 and len(asked) == 2
+        listening.cancel()
+
+    try:
+        asyncio.run(run())
+    finally:
+        answered.set()
+
+
+@only_windows
+def test_what_windows_cannot_open_is_told(monkeypatch):
+    def startfile(target):
+        raise FileNotFoundError(2, "not found", target)
+
+    monkeypatch.setattr(os, "startfile", startfile)
+    done = asyncio.run(win.WindowsExecutor(app_open_wait_ms=0).execute(_cmd("open_url", text="file:///C:/gone.txt"), None))
+    assert not done.ok and "not found" in done.error
+
+
+@only_windows
+@pytest.mark.parametrize(("verb", "page", "by_browser"), [
+    ("open_url", "file:///{url}/my%20plan.html", True),
+    ("open_url", "file:///{url}/PLAN.HTM?a=1#part", True),
+    ("open_app", r"{path}\C# notes\plan.html", True),
+    ("open_url", "file:///{url}/gone.html", False),  # Windows tells that it is not there
+    ("open_app", r"{path}\gone.html", False),
+    ("open_url", "file:///{url}/plan.pdf", False),
+    ("open_url", "https://example.com/plan.html", False),
+])
+def test_a_page_on_this_pc_goes_to_the_browser(monkeypatch, tmp_path, verb, page, by_browser):
+    """Windows may ask which app to use for these although it has one."""
+    (tmp_path / "C# notes").mkdir()
+    for name in ("my plan.html", "plan.htm", "C# notes/plan.html", "plan.pdf"):
+        (tmp_path / name).touch()
+    target = page.format(url=tmp_path.as_posix(), path=tmp_path)
+    browser, editor = "C:/browser.exe", "C:/editor.exe"
+    monkeypatch.setattr(win, "_find_windows_shortcut", lambda _: None)
+    for web, html in ((browser, browser), ("", ""), (browser, editor)):  # "" = it is not known which one they use
+        started, spawned = [], []
+        monkeypatch.setattr(os, "startfile", started.append)
+        monkeypatch.setattr(win.subprocess, "Popen", spawned.append)
+        monkeypatch.setattr(win, "users_browser", lambda what="https", web=web, html=html: html if what == ".html" else web)
+        assert asyncio.run(win.WindowsExecutor(app_open_wait_ms=0).execute(_cmd(verb, text=target), None)).ok
+        assert (spawned, started) == (([[browser, target]], []) if by_browser and web == html == browser else ([], [target]))
+
+
+@only_windows
+@pytest.mark.parametrize("in_front", [True, False])
+def test_a_page_that_is_gone_is_told_with_several_tasks_too(monkeypatch, tmp_path, in_front):
+    async def otherwise(cmd, _frame):
+        return ActionResult(cmd, ok=False, error="not found")
+
+    monkeypatch.setattr(win, "users_browser", lambda *_: "C:/browser.exe")
+    monkeypatch.setattr(win.subprocess, "Popen", lambda _: None)
+    (tmp_path / "plan.html").touch()
+    for name, there in (("plan.html", True), ("gone.html", False)):
+        cmd = _cmd("open_url", text=f"file:///{tmp_path.as_posix()}/{name}")
+        assert asyncio.run(open_page(cmd, otherwise, in_front=in_front)).ok == there

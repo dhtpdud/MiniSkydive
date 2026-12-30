@@ -384,6 +384,13 @@ class _FramePublisher:
             await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
 
 
+def _keep_newest(sounds: asyncio.Queue[bytes], sound: bytes) -> None:
+    """Add what was heard, in place of the oldest if nobody has taken any for a while: the backend may be busy."""
+    if sounds.full():
+        sounds.get_nowait()
+    sounds.put_nowait(sound)
+
+
 def _session_task_id(payload: dict[str, Any]) -> str | None:
     """The brain numbers tasks from 1 in every session, so key the local history by session too."""
     tid = payload.get("task_id")
@@ -1706,7 +1713,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 if self.live_on and not self.stop_flag.is_set():
                                     data = bytes(indata)
                                     try:
-                                        loop.call_soon_threadsafe(audio_q.put_nowait, data)
+                                        loop.call_soon_threadsafe(_keep_newest, audio_q, data)
                                     except Exception:
                                         pass
 
