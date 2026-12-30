@@ -893,7 +893,7 @@ def _page(cmd: ActionCommand) -> str:
     if cmd.verb != "open_url":
         return ""
     url = text if "://" in text else "https://" + text
-    return url if url.startswith(("http://", "https://")) else ""
+    return url if url.startswith(("http://", "https://")) or win.is_page_file(url) else ""
 
 
 async def open_page(cmd: ActionCommand, otherwise: Do, *, in_front: bool = False) -> ActionResult:
@@ -901,10 +901,8 @@ async def open_page(cmd: ActionCommand, otherwise: Do, *, in_front: bool = False
     `in_front`: the window there belongs to this task already, so it gets the page."""
     if not (url := _page(cmd)):
         return await otherwise(cmd, None)
-    if in_front:
-        if url != "about:blank":  # else the browser it asks for is what it has
-            await asyncio.to_thread(win.open_in_front_window, url)
+    if in_front and url == "about:blank":  # the browser it asks for is what it has
         return ActionResult(command=cmd)
-    if await asyncio.to_thread(win.open_in_new_window, url):
+    if await asyncio.to_thread(win.open_in_front_window if in_front else win.open_in_new_window, url):
         return ActionResult(command=cmd)
     return await otherwise(cmd, None)

@@ -96,8 +96,9 @@ def _browser_is(monkeypatch, desk):
 
     def in_front_window(url):
         desk.titles[desk.foreground()] = url
+        return True
 
-    monkeypatch.setattr("skydive_agent.agent_screen.shared.win.users_browser", lambda: "C:/browser.exe")
+    monkeypatch.setattr("skydive_agent.agent_screen.shared.win.users_browser", lambda *_: "C:/browser.exe")
     monkeypatch.setattr("skydive_agent.agent_screen.shared.win.open_in_new_window", in_new_window)
     monkeypatch.setattr("skydive_agent.agent_screen.shared.win.open_in_front_window", in_front_window)
 
