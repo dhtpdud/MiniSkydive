@@ -26,6 +26,7 @@ _FRAME_PX = 20  # So far a maximized window reaches over the edges of its monito
 _MEMORY_RE = re.compile(r" - [^-]+ - [\d.,]+\s?[KMG]B$")  # Chrome ends the name of a tab with the memory it uses, which never stays the same
 _LOOK_S = 0.05  # Chrome answers the first question about a place from memory, and only then looks: 20 to 30 ms
 READ_S = 0.5  # An ordinary page takes a quarter of a second, beside the screenshot
+SILENT = "its app does not answer, so its place is not known: use `click X Y`"
 
 
 def label(name: str) -> str:
@@ -172,7 +173,7 @@ def find(control: Control, is_own: Callable[[int], bool]) -> Control | str:
     if here is None:
         everything = uia.read(control.window, budget_s=READ_S)
         if everything is None:
-            return "its app does not answer, so its place is not known: use `click X Y`"
+            return SILENT
         here = next((c for c in everything if c.id == control.id), None)
         if here is None:
             return "it is gone, or far down in a long list: use `click X Y`" if isinstance(everything, Part) else "it is gone"
@@ -188,6 +189,17 @@ def find(control: Control, is_own: Callable[[int], bool]) -> Control | str:
             and label(over.name) != label(here.name) and not (over.kind == "link" and here.kind in _WRAPPERS)):  # that link opens the row
         return f'{over.kind} "{label(over.name)}" lies in the middle of it: use `click X Y` beside that'
     return here
+
+
+def on_desktop(args: dict[str, Any], frame: ScreenFrame | None, coord_space: str) -> tuple[int, int]:
+    """The pixel that an X Y of the model means."""
+    return win.map_windows_coords(args["x"], args["y"], frame=frame, primary_bounds=win.get_windows_primary_bounds(), coord_space=coord_space)
+
+
+def under(point: tuple[int, int], found: Iterable[Control]) -> Control | None:
+    """The innermost control at a pixel, where they were when they were read."""
+    there = [c for c in found if _is_in(Control("", "", "", (*point, 1, 1)), c.bounds)]
+    return min(there, key=lambda c: c.bounds[2] * c.bounds[3], default=None)
 
 
 def in_picture(control: Control, frame: ScreenFrame | None, coord_space: str) -> tuple[int, int] | str:
