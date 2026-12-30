@@ -61,7 +61,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm import spending
 from ..llm.client import CUT_OFF, CUT_OFF_ERROR, DualModeLLM, UnifiedDualModeLLM, user_instructions
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
-from .controls import Controls, find, in_picture, read_controls
+from .controls import SILENT, Controls, _is_in, find, in_picture, on_desktop, read_controls, under
 from .prompts import build_system_prompt, modes_prompt
 from .reflector import PostActionReflector, ReflectionReport, parse_reflection_json
 
@@ -77,6 +77,10 @@ _NON_GUI_VERBS = _OVERLAY_VERBS | _UNSEEN_VERBS | {"say", "done", "noop", "escal
 _KEY_VERBS = frozenset({"press", "hotkey", "rhythm"})
 _REPEATED_VERBS = _KEY_VERBS | {"scroll"}  # Doing one again gets further, as long as the screen changes
 _MOVING_VERBS = frozenset({"click", "double_click", "right_click", "scroll"})  # What else is on the screen may be elsewhere after it
+_TYPED_INTO = ("field", "combobox", "spinner")
+_FORM = (*_TYPED_INTO, "checkbox", "radio")
+_TAB_KEYS = {0x09, 0x10}  # and Shift
+_FORM_KEYS = _TAB_KEYS | {0x25, 0x26, 0x27, 0x28}  # and the arrows
 _REST_S, _REST_MAX_S = 4.0, 20.0  # So long it waits for the rest of a sentence that breaks off: in silence, and with the user speaking
 _ROUTE_USED_RE = re.compile(r"^\s*#\s*route\W*(\d+)", re.IGNORECASE | re.MULTILINE)
 _USERS_WORDS = frozenset({"text", "ws_text", "voice", "task_reactivate"})  # and not what the task manager or a planner writes
@@ -139,6 +143,7 @@ _SCREEN_STILL = 0.005  # Less is a caret, clock or spinner: a real screen never 
 _CLICK_QUIET_S = 0.04  # How long it must hold still
 _CHANGED = "the screen has changed"
 _REST_S = 0.7  # So long a menu may take to unfold. An answer of the model takes over 2 s
+_BUSY_S = 0.7  # So long an app that has not answered in time gets to catch up
 _FOCUS_S = 0.1  # So long a command waits for what the one before it in the same reply does: for the focus, or for what comes up
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
@@ -167,6 +172,11 @@ def _up_to_the_cut(reply: str, open_lines: int) -> str:
     half = " ".join(" ".join(lines[-open_lines:]).split())[:60]
     note = "# Your reply was too long and was cut off here. " + (f"`{half}...` was NOT carried out. " if half else "")
     return "\n".join([*lines[:-open_lines], note + "Go on from here, and divide a long text among several commands."])
+
+
+def _fills_in(cmd: ActionCommand) -> bool:
+    """Whether its keys only fill in a form: they type without Enter, or move on in it."""
+    return cmd.verb == "type" and "\n" not in str(cmd.args.get("text", "")) or cmd.verb == "press" and risky._vks(cmd) <= _FORM_KEYS
 
 
 def _changed_share(a: Image.Image, b: Image.Image) -> float:
@@ -244,6 +254,7 @@ class SkyDiveRuntime:
         self._reading: asyncio.Task[list[uia.Control] | None] | None = None  # of them, since the last screenshot
         self._read: list[uia.Control] | None = None  # by the last one
         self._read_at = -math.inf
+        self._read_seq = -1  # of the picture that is taken at the same time
         self._listed: int | None = None  # the window whose controls these are
         self._unread: Counter[int] = Counter()  # how often in a row a window has not told them in time
         self._initial_frame_recorded: bool = False
@@ -679,25 +690,55 @@ class SkyDiveRuntime:
             return ""
         if last.command.verb in ("open_app", "open_url"):  # typing would go to the window that is still in front
             return f"what `{last.command.raw}` opens has not been seen yet"
-        if last.command.verb == "hotkey" or _MOVING_VERBS & both:  # keys sent at once may still go to the field before
+        if last.command.verb in ("hotkey", "type", "press") or _MOVING_VERBS & both:  # what they bring up shows, and takes the keys, only then
             await asyncio.sleep(min(_FOCUS_S, self.cfg.agent.post_action_settle_ms / 1000.0))
         now = await self._glance() if seen else None
         return _CHANGED if now and _changed_share(seen, now) >= _CLICK_MIN_CHANGE else ""
 
-    async def _goes_on(self, cmd: ActionCommand, pressed: uia.Control | None) -> bool:
-        """Whether `cmd` may follow although the screen has changed: a control that it names is looked for again, and typing can only go
-        to the one `pressed` just before it."""
-        if cmd.verb == "type":
-            if pressed is None or pressed.kind not in ("field", "combobox") or (
-                    "\n" in str(cmd.args.get("text", "")) and not risky.looks_up(pressed.name)):
-                return False
-            focus = await asyncio.to_thread(uia.focused)
-            return focus is not None and focus.id == pressed.id
-        if not names_control(cmd) or isinstance(control := self.controls.pick(cmd.args), str):
+    async def _goes_on(self, cmd: ActionCommand, last: ActionCommand, pressed: uia.Control | None, meant: uia.Control | None) -> bool:
+        """Whether `cmd` may follow `last` although the screen has changed: a control that it names or that was at its X Y (`meant`) is
+        looked for again, and keys can only go to the one `pressed` just before, or on in the form that the model has seen."""
+        if cmd.verb in ("type", "press", "scroll"):
+            return self._reads_controls and await self._keeps_the_keyboard(cmd, last, pressed)
+        control = self.controls.pick(cmd.args) if names_control(cmd) else meant
+        if control is None or isinstance(control, str):
             return False
         if pressed is not None and pressed.id == control.id:  # "Next" twice: the second page has not been seen
             return False
+        return self._is_harmless(control)
+
+    async def _keeps_the_keyboard(self, cmd: ActionCommand, last: ActionCommand, pressed: uia.Control | None) -> bool:
+        """Whether the keys are where the model wants them, and not in a dialog or page that has come up."""
+        focus = await asyncio.to_thread(uia.focused)
+        if focus is None:
+            await asyncio.to_thread(uia.settle, _BUSY_S)
+            focus = await asyncio.to_thread(uia.focused)
+        if focus is None or focus.window != self._listed or not (
+                _fills_in(cmd) or cmd.verb == "scroll" or risky.matters(cmd) and risky.looks_up(focus.name)):
+            return False
+        typed_into = focus.kind in _TYPED_INTO
+        seen = next((c for c in self._read or () if c.id == focus.id), None)
+        if last.verb == "click":  # a date field hands the keys on to the year in it
+            return pressed is not None and (typed_into or cmd.verb != "type") and (
+                focus.id == pressed.id or pressed.kind in _TYPED_INTO and seen is not None and _is_in(seen, pressed.bounds))
+        # Tab opens nothing: it may only have brought up a field from further down. No dialog begins with a part of a date
+        return last.verb in ("type", "press") and typed_into and (
+            seen is not None or 0x09 in risky._vks(last) <= _TAB_KEYS or self._read is None and focus.kind == "spinner")
+
+    @staticmethod
+    def _is_harmless(control: uia.Control) -> bool:
         return not risky.of_name(control.name, control.kind, typed=True) and not _DESTRUCTIVE_PARTIAL_RE.search(control.name)
+
+    def _meant(self, cmd: ActionCommand) -> uia.Control | None:
+        """What was at the X Y of a click on the screenshot that the model saw."""
+        if cmd.verb != "click" or names_control(cmd) or not self._read or not self._read_with_picture:
+            return None
+        return under(on_desktop(cmd.args, self._latest_frame, self.cfg.agent.coord_space), self._read)
+
+    @property
+    def _read_with_picture(self) -> bool:
+        """Whether the places of the controls are those on the last picture, and not on one before a live frame."""
+        return self._latest_frame is not None and self._latest_frame.seq == self._read_seq
 
     @property
     def _reads_controls(self) -> bool:
@@ -717,7 +758,7 @@ class SkyDiveRuntime:
             return found
 
         if self._reads_controls:
-            self._reading = asyncio.create_task(asyncio.to_thread(read))
+            self._reading, self._read_seq = asyncio.create_task(asyncio.to_thread(read)), self._frame_seq + 1
 
     async def _controls_note(self) -> str:
         """What the model has not been told yet of the controls in its window."""
@@ -744,14 +785,33 @@ class SkyDiveRuntime:
             return "another window has come up"
         return here
 
+    async def _is_as_seen(self, control: uia.Control, seen: Image.Image | None) -> bool:
+        """Whether a control can be clicked where it was on the screenshot, although its app does not answer: as good as by X Y."""
+        if (control not in (self._read or ()) or not self._read_with_picture or not self._is_harmless(control)
+                or await asyncio.to_thread(self.own_window) != self._listed):
+            return False
+        now = await self._glance() if seen else None
+        return now is not None and _changed_share(seen, now) < _CLICK_MIN_CHANGE
+
     async def _point_at(self, cmd: ActionCommand, control: uia.Control | str, frame: ScreenFrame | None, *, unseen: bool,
-                        changed: bool) -> tuple[ActionCommand, str]:
-        """`cmd` with the place on `frame` of the control it names, or why it has none. `unseen`: the model does not know yet what the
-        command before it did, `changed`: which was much."""
+                        changed: bool, seen: Image.Image | None) -> tuple[ActionCommand, str]:
+        """`cmd` with the place on `frame` of the control it names or that was at its X Y, or why it has none. `unseen`: the model does
+        not know yet what the command before it did, `changed`: which was much. `seen`: the screen that it answered to."""
+        async def look() -> uia.Control | str:
+            return await (self._find_at_rest(control) if changed else asyncio.to_thread(find, control, self.is_own))
+
         if not isinstance(control, str):
-            here = await (self._find_at_rest(control) if changed else asyncio.to_thread(find, control, self.is_own))
+            here = await look()
+            if here == SILENT:  # while that question is open, all others fail at once
+                await asyncio.to_thread(uia.settle, _BUSY_S)
+                here = await look()
+                if here == SILENT and not changed and await self._is_as_seen(control, seen):
+                    here = control
             if unseen and not isinstance(here, str) and here.state != control.state:  # "Select all" has ticked it already
                 here = f"it is {here.state or 'no longer ' + control.state} now"
+            if not isinstance(here, str) and not names_control(cmd):  # the same spot of it
+                x, y = on_desktop(cmd.args, frame, self.cfg.agent.coord_space)
+                here = replace(here, bounds=(x + here.bounds[0] - control.bounds[0], y + here.bounds[1] - control.bounds[1], 1, 1))
             control = here
         point = control if isinstance(control, str) else in_picture(control, frame, self.cfg.agent.coord_space)
         if isinstance(point, str):
@@ -1890,18 +1950,20 @@ class SkyDiveRuntime:
                 async def executor_worker() -> None:
                     nonlocal ordered, handed_over, refused, left_out
                     seen = None if step == 1 and instant else await self._glance()  # what the reply is made for, taken while the model is at work
-                    pressed: uia.Control | None = None  # by the command before, if that named it
+                    pressed: uia.Control | None = None  # by the command before, if it is known what that clicked
+                    filling = True  # so far only a form: after anything else an X Y may be meant for what the model expects to come up
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
                             return
                         if self._cancel_event.is_set() or refused or handed_over or (step_results and step_results[-1].command.verb in _LOOKUP_VERBS):
                             continue  # what follows a look-up was chosen without seeing what it finds
-                        last, changed = None, False
+                        last, changed, meant = None, False, self._meant(cmd)
                         if cmd.verb != "mouse_up":  # always let through, or the button would stay pressed
                             last = next((r for r in reversed(step_results) if r.command.verb not in _NON_GUI_VERBS | {"wait"}), None)
                             why = "" if left_out or last is None else await self._breaks_off(last, cmd, seen)
-                            changed = why == _CHANGED and not early_partial and await self._goes_on(cmd, pressed)
+                            changed = why == _CHANGED and not early_partial and await self._goes_on(
+                                cmd, last.command, pressed, meant if filling else None)
                             if why and not changed:
                                 left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}{self._unasked()}"
                             if left_out or self._cancel_event.is_set():
@@ -1917,6 +1979,8 @@ class SkyDiveRuntime:
                         if names_control(cmd) and not isinstance(control := self.controls.pick(cmd.args), str):
                             button = f" {cmd.args['button']}" if "button" in cmd.args else ""
                             cmd = replace(cmd, raw=f"{cmd.verb} {self.controls.called(control)}{button}")
+                        elif changed:
+                            control = meant
                         if early_partial and (cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS
                                               or control and _DESTRUCTIVE_PARTIAL_RE.search(cmd.raw)):
                             res = ActionResult(
@@ -1931,13 +1995,14 @@ class SkyDiveRuntime:
                         if proactive_watch and cmd.verb in _NOTE_VERBS:
                             continue  # what the screen shows must never change what is remembered
                         if control is not None:
-                            cmd, why = await self._point_at(cmd, control, frame, unseen=last is not None, changed=changed)
+                            cmd, why = await self._point_at(cmd, control, frame, unseen=last is not None, changed=changed, seen=seen)
                             if why:
                                 step_results.append(ActionResult(command=cmd, ok=False, error=why + self._unasked()))
                                 continue
                         self._early_on_screen = self._early_on_screen or early_partial
                         if cmd.verb not in _NON_GUI_VERBS | {"wait"}:
-                            pressed = control if cmd.verb == "click" and "button" not in cmd.args else None
+                            pressed = (control or meant) if cmd.verb == "click" and "button" not in cmd.args else None
+                            filling = filling and (pressed.kind in _FORM if pressed else _fills_in(cmd))
                         if cmd.verb in _MOVING_VERBS | _KEY_VERBS and cmd is not instant:
                             self._model_moved = "early" if early_partial else "request"
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)

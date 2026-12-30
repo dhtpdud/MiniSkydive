@@ -59,7 +59,7 @@ def nothing_real(request, monkeypatch):
     # Something that moves on the developer's screen would stop a reply halfway
     monkeypatch.setattr("skydive_agent.agent.runtime.capture_windows_thumbnail", lambda *_: Image.new("L", (64, 36)))
     # Nor is what stands in the developer's windows anybody's business. tests/test_press_by_name.py and tests/test_undo.py have controls of their own
-    blind = SimpleNamespace(**dict.fromkeys(("read", "typed", "now", "at", "focused", "front_window"), lambda *_, **__: None), visible_windows=lambda **_: [])
+    blind = SimpleNamespace(**dict.fromkeys(("read", "typed", "now", "at", "focused", "front_window", "settle"), lambda *_, **__: None), visible_windows=lambda **_: [])
     for user in ("agent.runtime", "agent.controls", "api.task_crew", "api.undo"):
         monkeypatch.setattr(f"skydive_agent.{user}.uia", blind)
     monkeypatch.setattr(uia, "visible_windows", lambda **_: [])  # nor are its passwords looked for

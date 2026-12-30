@@ -1,5 +1,6 @@
 """The model is told the controls of the window it works in, and presses them by number or name instead of by coordinates."""
 import asyncio
+import io
 import re
 import time
 from dataclasses import replace
@@ -67,6 +68,9 @@ class _Windows:
 
     def focused(self, *, budget_s=0.2):
         return self.focus
+
+    def settle(self, budget_s):
+        self.slow = ()  # it has only been busy
 
 
 @pytest.fixture
@@ -456,6 +460,204 @@ def _sliding(screen, cmd, steps=10**6):
 def test_what_has_to_be_seen_first_does_not_follow_a_change_of_the_screen(tmp_path, monkeypatch, windows, reply, spoil):
     done, told = _chain(tmp_path, monkeypatch, windows, [*reply, "press tab"], spoil or (lambda screen, cmd: None))
     assert len(done) == 1 and ("NOT carried out" in told or "nothing was clicked" in told)
+
+
+def _date_form():
+    """The date is half below the edge. Windows tells of its parts too, and the keyboard is always in one of these."""
+    return [_c("City", 100, 100, 200, kind="field", id="city"), _c("Excel", 100, 300, 20, 20, kind="checkbox", id="excel"),
+            _c("Python", 100, 340, 20, 20, kind="checkbox", id="python"), _c("year Start date", 110, 785, 40, 20, kind="spinner", id="year"),
+            _c("month Start date", 155, 785, 20, 20, kind="spinner", id="month"), _c("Start date", 100, 780, 200, 30, kind="field", id="date"),
+            _c("Start", 100, 500, id="start"), _c("Find a job", 100, 600, 200, kind="field", id="find")]
+
+
+def _fill(tmp_path, monkeypatch, windows, reply, after, *, jumps_at, jump=-26, **agent):
+    """What is carried out of `reply`, with what the executor got, if the page moves at the command `jumps_at`. `after`: raw command -> id with the keyboard."""
+    screen, shade = windows(*_date_form()), [250]
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+
+    def during(cmd):
+        if cmd.raw == jumps_at:
+            shade[0] -= 30
+            screen.found = [replace(c, bounds=(c.bounds[0], c.bounds[1] + jump, *c.bounds[2:])) for c in screen.found]
+        if callable(focus := after.get(cmd.raw, screen.focus)):
+            focus(screen)
+        else:
+            screen.focus = next(c for c in screen.found if c.id == focus) if isinstance(focus, str) else focus
+
+    done, llm = _run(tmp_path, ["\n".join(reply) + "\n", "noop\n"], during=during, **{"post_action_settle_ms": 1, **agent})
+    return [d for d in done if d[0] != "noop"], llm.prompts[1] + "".join(m["content"] for m in llm.rt.memory.messages() if m["role"] == "assistant")
+
+
+# What SkyBench's application form got on 2026-12-30: Tab brought the date into view, and the year after it was left out
+_DATE = ["click 55 175", "press tab", 'type "2027"', "press right", 'type "05"', 'type "07"', "scroll 300 200 0 500"]
+_DATE_KEYS = {"click 55 175": "python", "press tab": "year", "press right": "month"}
+
+
+def test_a_date_is_typed_to_its_end_although_tab_has_moved_the_page(tmp_path, monkeypatch, windows):
+    done, told = _fill(tmp_path, monkeypatch, windows, _DATE, _DATE_KEYS, jumps_at="press tab")
+    assert [d[0] for d in done] == _DATE and "NOT carried out" not in told
+
+
+def test_typing_goes_on_after_tab_into_what_windows_has_not_told_of(tmp_path, monkeypatch, windows):
+    new = _c("Referral code", 100, 700, 200, kind="field", id="new")
+    done, _told = _fill(tmp_path, monkeypatch, windows, _DATE[:3], {"press tab": new}, jumps_at="press tab")
+    assert len(done) == 3
+    # Not where a letter has brought it up, as a dialog may be, nor in another window
+    done, told = _fill(tmp_path / "b", monkeypatch, windows, ["press c", 'type "Kim"'], {"press c": new}, jumps_at="press c")
+    assert len(done) == 1 and "the screen has changed" in told
+    done, _told = _fill(tmp_path / "c", monkeypatch, windows, _DATE[:3], {"press tab": replace(new, window=2)}, jumps_at="press tab")
+    assert len(done) == 2
+
+
+@pytest.mark.parametrize("reply, after", [
+    (["click 60 60", 'type "Osaka"'], {"click 60 60": _c("Search", kind="field", id="dialog")}),  # a dialog with a field of its own
+    (['type "Osaka"', 'type "Kim"'], {'type "Osaka"': _c("Search", kind="field", id="dialog")}),
+    (["press tab", 'type "Kim"'], {"press tab": "excel"}),  # no field
+    (["press tab", "press enter"], {"press tab": "city"}),  # sends the form, for all that is known
+    (["press tab", 'type "Osaka\\n"'], {"press tab": "city"}),
+    (["press tab", 'type "Kim"'], {"press tab": None}),  # it does not tell
+    (["click 390 10", 'type "Kim"'], {"click 390 10": "city"}),  # nothing is known there, so the keyboard may still be where it was
+    (["hotkey ctrl+n", 'type "Kim"'], {"hotkey ctrl+n": "city"}),
+    (["press ctrl+tab", 'type "Kim"'], {"press ctrl+tab": _c("Search", kind="field", id="other page")}),
+    (["press tab", "press ctrl+w"], {"press tab": "city"}),
+])
+def test_keys_do_not_go_where_the_model_has_not_looked(tmp_path, monkeypatch, windows, reply, after):
+    if reply[0][:5] == reply[1][:5] == "press":
+        reply = [reply[0], 'type "a"', reply[1]]
+    done, told = _fill(tmp_path, monkeypatch, windows, reply, after, jumps_at=reply[0])
+    assert [d[0] for d in done] == reply[:-1] and "the screen has changed" in told
+
+
+@pytest.mark.parametrize("drawn_late", [False, True])
+def test_a_dialog_that_the_browser_tells_of_a_little_late_gets_no_keys(tmp_path, monkeypatch, windows, drawn_late):
+    def late(screen):
+        at, before = time.monotonic() + 0.05, screen.focus
+        screen.focused = lambda **_: before if time.monotonic() < at else _c("Search", kind="field", id="dialog")
+        if drawn_late:
+            monkeypatch.setattr(runtime, "capture_windows_thumbnail",
+                                lambda _monitor=None: Image.new("L", (320, 180), 250 if time.monotonic() < at else 220))
+
+    done, told = _fill(tmp_path, monkeypatch, windows, ["click 60 60", 'type "Osaka"', 'type "Kim"'], {"click 60 60": "city", 'type "Osaka"': late},
+                       jumps_at=None if drawn_late else 'type "Osaka"', post_action_settle_ms=250)
+    assert len(done) == 2 and "the screen has changed" in told
+
+
+def test_enter_still_searches_when_suggestions_have_come_up(tmp_path, monkeypatch, windows):
+    reply = ["click 60 307", 'type "cook"', "press enter"]
+    done, _told = _fill(tmp_path, monkeypatch, windows, reply, {"click 60 307": "find"}, jumps_at='type "cook"', jump=0)
+    assert [d[0] for d in done] == reply
+
+
+def test_a_place_on_the_screenshot_is_clicked_where_it_has_moved_to(tmp_path, monkeypatch, windows):
+    reply = ["click 53 153", "press tab", "click 53 173", "click 65 395", 'type "2027"']
+    done, told = _fill(tmp_path, monkeypatch, windows, reply, {"click 65 395": "year"}, jumps_at="press tab")
+    assert [d[0] for d in done] == reply and "NOT carried out" not in told
+    assert done[0][1] == {"x": 53, "y": 153} and done[2][1] == {"x": 53, "y": 160} and done[3][1] == {"x": 65, "y": 382}  # 26 pixels are 13 on the picture
+
+
+@pytest.mark.parametrize("reply", [
+    ["scroll 300 200 0 500", "click 60 60"],  # the place that it expects after that, for all that is known
+    ["press pagedown", "click 60 60"],
+    ["press enter", "click 60 60"],
+    ["press f5", "click 60 60"],
+    ['type "Osaka\\n"', "click 60 60"],
+    ["click 60 257", "click 60 60"],  # "Start" may open a page that it knows from earlier
+    ["click 390 10", "click 60 60"],
+    ["click 53 153", "click 53 153"],  # twice the same
+    ["click 53 153", "click 390 10"],  # nothing known there
+])
+def test_a_place_is_not_looked_for_after_more_than_filling_in(tmp_path, monkeypatch, windows, reply):
+    done, told = _fill(tmp_path, monkeypatch, windows, reply, {}, jumps_at=reply[0])
+    assert [d[0] for d in done] == reply[:1] and "the screen has changed" in told
+
+
+def test_only_a_date_is_typed_on_when_no_list_has_come_in_time(tmp_path, monkeypatch, windows):
+    for kind, number in (("field", 2), ("spinner", 3)):  # a dialog may begin with a field
+        screen, shade = windows(*_date_form()), [250]
+        lists = iter([_date_form()])
+        monkeypatch.setattr(runtime, "read_controls", lambda *_: next(lists, None))
+        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+
+        def during(cmd):
+            if cmd.raw == 'type "2027"':
+                _darker(screen, shade)
+                screen.focus = _c("Search", kind=kind, id="new")
+
+        done, _llm = _run(tmp_path / kind, ["click 390 10\n", 'type "2027"\ntype "05"\n', "noop\n"], during=during, post_action_settle_ms=1)
+        assert len([d for d in done if d[0] != "noop"]) == number
+
+
+def test_a_place_is_not_looked_for_in_a_list_that_is_older_than_the_picture(tmp_path, monkeypatch, windows):
+    """What a live frame shows may have moved since the controls were read."""
+    screen, shade, tasks = windows(*_date_form()), [250], []
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+
+    def during(cmd):
+        if cmd.raw == "press tab":
+            _darker(screen, shade)
+        elif live and cmd.raw == "click 390 10":
+            newer = io.BytesIO()
+            Image.new("RGB", (800, 500), "navy").save(newer, "JPEG")
+            tasks[0]._live_stream_frames.append(ScreenFrame(newer.getvalue(), 800, 500, seq=0, ts=time.time() + 5, bounds=(0, 0, 1599, 999)))
+
+    for live, number in ((False, 4), (True, 3)):
+        tasks.clear()
+        done, _llm = _run(tmp_path / str(live), ["click 390 10\n", "click 53 153\npress tab\nclick 53 173\n", "noop\n"], during=during,
+                          request=lambda rt: (tasks.append(rt), rt.submit_text("fill it in", wait=True))[1], post_action_settle_ms=1)
+        assert len([d for d in done if d[0] != "noop"]) == number
+
+
+_BUSY = ["click #1", 'type "Kim"', "click #3", 'type "a"']
+
+
+def _busy(tmp_path, monkeypatch, windows, *, answers, reply=_BUSY, spoil=lambda screen, shade: None):
+    """A browser that does not say where the control of the third command is. `answers`: whether it does when it is asked once more."""
+    screen, shade = windows(_c("First name", 100, 100, 200, kind="field"), _c("Email", 100, 200, 200, kind="field"),
+                            _c("Job title", 100, 300, 200, kind="field"), _c("Delete", 100, 400)), [250]
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+
+    def during(cmd):
+        if cmd.raw == 'type "Kim"':
+            screen.slow = (1,)
+            screen.now = lambda control, **_: None if screen.slow else _Windows.now(screen, control)
+            if not answers:
+                screen.settle = lambda _budget_s: None
+            spoil(screen, shade)
+
+    done, llm = _run(tmp_path, ["\n".join(reply) + "\n", "noop\n"], during=during, post_action_settle_ms=1)
+    return [d for d in done if d[0] != "noop"], llm.prompts[1]
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["asked once more", "where it was"])
+def test_an_app_that_is_busy_for_a_moment_does_not_end_the_reply(tmp_path, monkeypatch, windows, answers):
+    done, told = _busy(tmp_path, monkeypatch, windows, answers=answers)
+    assert [d[0].split(' "')[0] for d in done] == ["click #1", "type", "click #3", "type"] and "nothing was clicked" not in told
+    assert done[2][1] == {"x": 100, "y": 158}
+
+
+def _darker(screen, shade):
+    shade[0] -= 30
+
+
+@pytest.mark.parametrize("reply, spoil", [
+    (_BUSY, _darker),  # it may be somewhere else
+    ([*_BUSY[:2], "click #4"], lambda screen, shade: None),  # deletes
+    (_BUSY, lambda screen, shade: setattr(screen, "front", 2)),
+], ids=["changed", "deletes", "another window"])
+def test_a_control_of_a_busy_app_is_not_clicked_blindly(tmp_path, monkeypatch, windows, reply, spoil):
+    done, told = _busy(tmp_path, monkeypatch, windows, answers=False, reply=reply, spoil=spoil)
+    assert len(done) == 2 and "its app does not answer" in told
+
+
+def test_an_old_place_is_not_clicked_when_an_app_is_busy(tmp_path, windows):
+    """The last screenshot came without a list, so nobody knows whether it is still there."""
+    screen = windows(_c("Email", 100, 200, 200, kind="field"))
+
+    def during(cmd):
+        screen.slow, screen.now, screen.settle = (1,), lambda *_, **__: None, lambda _budget_s: None
+
+    done, llm = _run(tmp_path, ["click 390 10\n", "click #1\n", "noop\n"], during=during)
+    assert [d[0] for d in done if d[0] != "noop"] == ["click 390 10"] and "its app does not answer" in llm.prompts[2]
 
 
 def test_what_the_command_before_has_ticked_is_not_unticked(tmp_path, monkeypatch, windows):
