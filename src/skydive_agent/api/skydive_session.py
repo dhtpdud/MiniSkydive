@@ -1708,13 +1708,14 @@ class SkydiveAppSession:
 
     def _with_previous(self, text: str, started_at: float) -> str:
         """`text` after the voice command it continues, or just `text` if it stands on its own."""
-        quick = self.runtime.quick_action
+        quick, names = self.runtime.quick_action, self.runtime.pressed_names
         if (
             not self._voice_goal
             or _STOP_PHRASE_RE.fullmatch(text)
             or match_instant_clear(text)
             or self.undo.meant(text) and not self._listener.awaits_rest
             or quick(text) and (not self._busy or quick(self._voice_goal))  # "아래로" and once more "아래로" are two
+            or not self._busy and names(text) and (quick(self._voice_goal) or names(self._voice_goal))  # "다음 눌러 줘", too
         ):
             return text
         silence = started_at - self._voice_ended_at
@@ -1736,8 +1737,12 @@ class SkydiveAppSession:
 
     def _done_already(self, goal: str, added: str) -> bool:
         """The first part of `goal` was a quick action, and what they `added` are only the last words of that: "뒤로", "가 줘"."""
-        quick = self.runtime.quick_action
-        if goal == added or _AGAIN_RE.search(added) or (first := quick(self._voice_goal)) is None or (wish := quick(goal)) is None:
+        quick, names = self.runtime.quick_action, self.runtime.pressed_names
+        if goal == added or _AGAIN_RE.search(added):
+            return False
+        if (same := names(goal)) and same == names(self._voice_goal):  # clicked, or the AI is at it: not a second time
+            return True
+        if (first := quick(self._voice_goal)) is None or (wish := quick(goal)) is None:
             return False
         return wish == first or quick_actions.is_little(added)  # it has gone further than "조금만" already
 
@@ -1764,7 +1769,7 @@ class SkydiveAppSession:
             print("[QUICK] Done beside the tasks", flush=True)
             self.crew.did(text, done)
             if quick.show:  # which did not go through the executor
-                self.undo.also(done.command.raw, beside=text)
+                self.undo.also(done.command.raw, beside=text, args=done.command.args)
         return done.ok
 
     async def _agents_done(self, request: str, reports: str, lead: Lead | None = None) -> None:
@@ -1943,7 +1948,7 @@ class SkydiveAppSession:
                     return
                 if await self._dictate(whole, started_at=self._speech_started_at, continues=whole != partial):
                     return
-                if self.runtime.quick_action(whole) or self.undo.meant(whole):
+                if self.runtime.quick_action(whole) or self.undo.meant(whole) or await self.runtime.press_by_name(whole):
                     return  # it is done once they have stopped speaking, and the model must not begin on it
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))

@@ -789,6 +789,40 @@ def test_what_was_done_beside_a_task_is_taken_back_and_the_task_goes_on(tmp_path
 
 
 @only_windows
+def test_a_window_that_was_put_on_one_half_goes_back(tmp_path, desk, monkeypatch):
+    async def run():
+        session, llm, ask = _app(tmp_path, 'press win+left\ndone "ok"', 'done "ok"')
+        await ask("편지를 왼쪽에 놓아 줘")  # the AI presses the very keys that the rule only goes by
+        llm.prompts.clear()
+        session.runtime.cfg.agent.dry_run, maximized = False, []
+        desk.resizes, desk.maximized = (lambda _: True), lambda handle: handle in maximized
+        desk.put_back = lambda handle, rect, was: (desk.place(handle, rect), maximized.append(handle) if was else None)
+        where = lambda: next(x.rect for x in desk.open if x.handle == desk.users)  # noqa: E731
+        before = where()
+        monkeypatch.setattr(win, "windows_monitor_at", lambda *_: win.WindowsMonitor((0, 0, 1000, 640), (0, 0, 1000, 600)))
+        await ask("이 창 왼쪽 반에 붙여 줘")
+        await ask("이 창 오른쪽 반에 붙여 줘")
+        assert where() == (500, 0, 1000, 600)
+        await ask("되돌려 줘")
+        assert where() == (0, 0, 500, 600)
+        await ask("되돌려 줘")
+        assert where() == before and _said(session) == ["창을 원래 자리로 되돌렸어요."] * 2 and not llm.prompts and not maximized
+
+        maximized.append(desk.users)
+        await ask("snap left")
+        maximized.clear()
+        await ask("undo that")
+        assert maximized == [desk.users] and not llm.prompts
+        await ask("snap left")
+        desk.place(desk.users, (40, 40, 300, 300))  # by the user
+        await ask("되돌려 줘")
+        assert where() == (40, 40, 300, 300) and "- press win+left (the window was maximized before)" in _told(llm)
+        await session.runtime.aclose()
+
+    asyncio.run(run())
+
+
+@only_windows
 def test_a_long_task_goes_on_after_many_requests_beside_it_and_after_its_own_work_was_taken_back(tmp_path, desk):
     async def run():
         session, llm, ask = _app(tmp_path, 'type "a report"\n<gate>')
