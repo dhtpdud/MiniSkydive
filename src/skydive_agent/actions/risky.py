@@ -29,6 +29,7 @@ ASK_AGAIN = "; the user has NOT been asked: give `confirm` again on the line bef
 NEEDS_YES = "this sends, pays or deletes something, which needs the user's yes: do not do it in another way, report it instead"
 NOT_ASKED = "nobody can be asked here: `say` what you would do, and `done`"
 REFUSALS = (NO, NOBODY, SOMETHING_ELSE, CHANGED)
+GONE = "nothing was clicked: something else has just come up there"
 
 _ENTER, _SPACE, _DELETE, _SHIFT, _CTRL, _ALT, _WIN = 0x0D, 0x20, 0x2E, 0x10, 0x11, 0x12, 0x5B
 _CLICKS = ("click", "double_click", "mouse_down", "drag", "stroke")
@@ -238,7 +239,7 @@ def _focused() -> uia.Control | None:
 
 @dataclass(frozen=True)
 class Risk:
-    """`what`: "send", "pay" or "delete", "" = only the model says that the user is to be asked. Two are equal if they do the same in the same window."""
+    """`what`: "send", "pay" or "delete", "" = only the model says that the user is to be asked, or `GONE`. Two are equal if they do the same in the same window."""
 
     what: str
     window: int
@@ -348,6 +349,8 @@ def look(cmd: ActionCommand, points: list[tuple[int, int]], typed: dict[int, str
     if points:
         window = window_at(*points[0])
         at = _at(points[0], window)
+        if cmd.on and at and (at.id, at.name, at.enabled) != (cmd.on.id, cmd.on.name, cmd.on.enabled):
+            return Risk(GONE, window)
         program, title = of_window(window)
         app, waits = _app(program, title), typed.get(window, "")
         if at is not None and len(points) > 1:

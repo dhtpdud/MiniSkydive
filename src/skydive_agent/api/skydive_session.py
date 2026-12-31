@@ -515,11 +515,13 @@ class _SkydiveWireExecutor:
             nonlocal risk, words
             if not (words or declined or risky.matters(cmd)):
                 return None
-            now = risky.look(cmd, points, session.typed, goal=(runtime._current_goal or "").partition(MARK)[0], must=bool(words or declined))
+            # Once the user has said yes, the page may have drawn the button anew. `still` looks at what they have agreed to
+            now = risky.look(replace(cmd, on=None) if agreed else cmd, points, session.typed,
+                             goal=(runtime._current_goal or "").partition(MARK)[0], must=bool(words or declined))
             if agreed:
                 return None if risk.still(now) else risky.CHANGED  # type: ignore[union-attr]
-            if now is None:
-                return None
+            if now is None or now.what == risky.GONE:
+                return now and now.what
             if not now.what and not words:  # not its first try: only the same is asked about without `confirm`
                 if declined is None or now != declined[2]:
                     return None
@@ -542,7 +544,7 @@ class _SkydiveWireExecutor:
             return done
 
         done = await self._in_turn(cmd, frame, do)
-        if risk is None and not done.ok and (again := self.unasked()):
+        if risk is None and not done.ok and done.error != risky.GONE and (again := self.unasked()):  # that is looked for once more
             return replace(done, error=f"{done.error or 'failed'}{again}")
         if risk is None or done.ok:
             return done

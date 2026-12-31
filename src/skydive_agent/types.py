@@ -48,6 +48,7 @@ class ActionCommand:
     args: dict[str, Any]
     raw: str
     emitted_at: float = field(default_factory=time.time)
+    on: Any = field(default=None, compare=False, repr=False)  # the `uia.Control` that was at the place of a click a moment ago
 
 
 @dataclass(frozen=True)
