@@ -62,19 +62,19 @@ _AGAIN_RE = re.compile(r"\W*(?:아니|다시|no\b|不)", re.IGNORECASE)
 _SAID = {
     "ko": {
         "type": "입력한 글을 지웠어요.", "open": "열었던 창을 닫았어요.", "scroll": "스크롤을 되돌렸어요.", "sound": "소리를 되돌렸어요.",
-        "ink": "화면에 그린 것을 지웠어요.", "key": "Ctrl+Z를 눌렀어요.", "stopped": "멈췄어요. 아직 해 놓은 일은 없었어요.",
+        "ink": "화면에 그린 것을 지웠어요.", "place": "창을 원래 자리로 되돌렸어요.", "key": "Ctrl+Z를 눌렀어요.", "stopped": "멈췄어요. 아직 해 놓은 일은 없었어요.",
         "none": "더 되돌릴 것이 없어요.", "later": "지금 하는 작업이 끝나기 전에는 되돌릴 수 없어요.",
         "media_prev": "이전 곡 키를 눌렀어요.", "media_next": "다음 곡 키를 눌렀어요.", "play_pause": "재생/일시 정지 키를 눌렀어요.",
         "open?": "창을 닫으려 했는데 아직 열려 있어요. 저장할지 묻고 있다면 직접 골라 주세요.", "rest": "그 전에 한 일은 그대로예요."},
     "zh": {
         "type": "已撤销输入的文字。", "open": "已关闭刚才打开的窗口。", "scroll": "已滚动回去。", "sound": "已恢复音量。",
-        "ink": "已清除屏幕上的标注。", "key": "已按下 Ctrl+Z。", "stopped": "已停止，还没有做任何操作。",
+        "ink": "已清除屏幕上的标注。", "place": "已把窗口放回原来的位置。", "key": "已按下 Ctrl+Z。", "stopped": "已停止，还没有做任何操作。",
         "none": "没有可以撤销的操作了。", "later": "正在进行的任务结束之前无法撤销。",
         "media_prev": "已按下“上一首”键。", "media_next": "已按下“下一首”键。", "play_pause": "已按下“播放/暂停”键。",
         "open?": "我想关闭窗口，但它还开着。如果它在问是否保存，请您自己选择。", "rest": "之前做的操作保持不变。"},
     "en": {
         "type": "I took back the typed text.", "open": "I closed the window that was opened.", "scroll": "I scrolled back.",
-        "sound": "I changed the sound back.", "ink": "I cleared what was drawn on the screen.", "key": "I pressed Ctrl+Z.",
+        "sound": "I changed the sound back.", "ink": "I cleared what was drawn on the screen.", "place": "I put the window back.", "key": "I pressed Ctrl+Z.",
         "stopped": "I stopped. Nothing had been done yet.", "none": "There is nothing more to take back.",
         "later": "I cannot take that back while a task is running.",
         "media_prev": "I pressed the previous track key.", "media_next": "I pressed the next track key.",
@@ -123,7 +123,7 @@ def _language(text: str) -> str:
 
 @dataclass(eq=False)
 class _Did:
-    """One command. `how`: "type", "open", "scroll", "sound" or "ink", by which it is taken back, "" = only the AI can."""
+    """One command. `how`: "type", "open", "scroll", "sound", "ink" or "place", by which it is taken back, "" = only the AI can."""
 
     raw: str
     cmd: ActionCommand | None = None
@@ -131,7 +131,7 @@ class _Did:
     done: bool | None = None  # None = it was cut off, or is under way, as a shell command that has outlived its request
     final: str = ""  # "send", "pay" or "delete"
     parts: int = 1  # of so many in the list this is made up
-    window: int = 0  # what it opened or scrolled, 0 = not known
+    window: int = 0  # what it opened, scrolled or placed, 0 = not known
     new: bool = False  # ... and it did not exist before
     pid: int = 0
     title: str = ""  # "" = not known
@@ -141,6 +141,7 @@ class _Did:
     frame: ScreenFrame | None = None
     desk: Any = None
     looking: asyncio.Task[None] | None = None
+    placed: dict[str, Any] | None = None  # where the window was and is, as `quick_actions.aim` has noted it
 
     def __str__(self) -> str:
         notes = []
@@ -151,6 +152,9 @@ class _Did:
         if self.how == "open":
             notes.append("no window of it is known" if not self.window else "in a new window" if self.new
                          else "in a window that was open before and has to stay open: at most a tab of it is new")
+        if self.how == "place":
+            notes.append("the window was maximized before" if self.placed["maximized"] else
+                         "left, top, right and bottom of the window were {}, {}, {}, {} before".format(*self.placed["was"]))
         # On one line, whatever a page has put into it
         raw = "type (into a password field)" if self.field is not None and self.field.password else "\\n".join(self.raw.splitlines())
         return f"- {raw[:300]}" + (f" ({'; '.join(notes)})" if notes else "")
@@ -267,19 +271,22 @@ class Undo:
         if (did := self._of(cmd)) is not None:
             did.final = what
 
-    def also(self, raw: str, lead: Lead | None = None, *, beside: str = "", manager: str = "") -> None:
+    def also(self, raw: str, lead: Lead | None = None, *, beside: str = "", manager: str = "", args: dict[str, Any] | None = None) -> None:
         """Something was done that did not go through the executor."""
-        self._add(_Did(raw, done=True), lead, beside, manager)
+        did = _Did(raw, done=True)
+        if args and "was" in args:
+            did.how, did.window, did.placed = "place", args["window"], args
+        self._add(did, lead, beside, manager)
 
     def heard(self, ev: EngineEvent, lead: Lead | None = None) -> None:
         """What the runtime does itself: notes, shell commands, work handed out, and what is typed into the calculator."""
         d = ev.data
         if ev.type == "action.result":
-            # What went through the executor is there already
-            if d["ok"] and d["verb"] not in _NOTHING | {"open_app", "open_url"} and not any(
+            # What went through the executor is there already, and `quick_actions` never places a window through it
+            if d["ok"] and d["verb"] not in _NOTHING | {"open_app", "open_url"} and ("was" in d.get("args", {}) or not any(
                 x.cmd is not None and x.raw == d["raw"] for r in self._requests for x in r.did[-1:]
-            ):
-                self.also(d["raw"], lead)
+            )):
+                self.also(d["raw"], lead, args=d.get("args"))
         elif ev.type == "bash.started":  # now, as it may be cut off
             did = self._shells[lead] = _Did(f"run_bash {d['command']}")
             self._add(did, lead, "", "")
@@ -513,6 +520,9 @@ class Undo:
             return False
         if did.how == "scroll":
             return uia.front_window() == window and quick_actions._desk().title(window) == did.title
+        if did.how == "place":
+            there = next((x for x in quick_actions._desk().windows() if x.handle == window and not x.minimized), None)
+            return there is not None and quick_actions.is_at(there.rect, did.placed["to"])
         if did.how == "type":
             quick_actions._desk().front(window)
             until = time.monotonic() + 0.5  # its field gets the keyboard a little later
@@ -578,6 +588,8 @@ class Undo:
             at = {**did.cmd.args, "dx": -did.cmd.args["dx"], "dy": -did.cmd.args["dy"]}
             if not (await self._do(ActionCommand("scroll", at, "scroll {x} {y} {dx} {dy}".format(**at)), did.frame)).ok:
                 return ""
+        elif did.how == "place":
+            await asyncio.to_thread(quick_actions._desk().put_back, did.window, did.placed["was"], did.placed["maximized"])
         elif did.how == "sound":
             keys = [_BACK[win.resolve_windows_vk(key, in_combo=True)] for key in did.cmd.args["keys"]]
             if not (await quick_actions.act(quick_actions.Quick(ActionCommand("press", {"keys": keys}, "press " + "+".join(keys)), audible=True), self._do)).ok:

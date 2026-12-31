@@ -169,6 +169,19 @@ class UsersDesk(Desk):
             raise RuntimeError("Windows does not let this window be moved")
         return self._rects(handle)[1]
 
+    def put_back(self, handle: int, rect: Rect, maximized: bool) -> None:
+        # shortcut: a maximized window forgets the size it had before that. Keep that too if anyone misses it
+        self.place(handle, rect)
+        if maximized:
+            self.show(handle, "maximize")
+
+    def maximized(self, handle: int) -> bool:
+        return bool(self._u.IsZoomed(handle))
+
+    def resizes(self, handle: int) -> bool:
+        """Whether `place` can give it another size. Moving the window of an app that hangs would wait for it."""
+        return bool(self._u.GetWindowLongW(handle, -16) & 0x00040000) and not self._u.IsHungAppWindow(w.HWND(handle))  # WS_THICKFRAME
+
     def close(self, handle: int) -> None:
         self._u.PostMessageW(handle, 0x0010, 0, 0)  # WM_CLOSE, so that an app can still ask about unsaved work
 

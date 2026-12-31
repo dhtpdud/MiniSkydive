@@ -1,13 +1,16 @@
-"""Quick actions: a whole request that is one key or one scroll ("다음 탭", "소리 좀 줄여 줘"), done without the AI.
+"""Quick actions: a whole request that is one key, one scroll or one place for the window ("다음 탭", "소리 좀 줄여 줘"), done without the AI.
 
 `match_quick_action` knows the words, `aim` looks where it goes, `act` does it. What is not surely such a request, or would do
 something else in the program in front, is left to the AI. None of the built-in ones sends or deletes anything.
+
+`pressed_names` and `aim_at` do the same for a control that the user calls by its name ("로그인 눌러 줘").
 """
 from __future__ import annotations
 
 import asyncio
 import functools
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -41,6 +44,20 @@ _MEDIA_KO = r"(?:노래|음악|동?영상|비디오|재생)(?:을|를)?"
 _WINDOW_KO = r"(?:(?:이|현재|지금)?(?:창|화면)(?:을|를)?)?"
 _GO_KO = r"(?:가|넘어가|이동(?:해)?|바꿔|전환(?:해)?|보여|가기)"
 _THE = r"(?:the|this|my|current|thecurrent)?"
+
+
+def _half(ko: str, en: str, zh: str) -> str:
+    """The words for one half of the screen. Without "half" a window has to be named and put against the side: "왼쪽으로 옮겨 줘" may
+    mean the next monitor, "오른쪽에 붙여 줘" what was copied."""
+    window, there = r"(?:이|현재|지금)?창(?:을|를)?", r"(?:에다?가?|으로)?"
+    puts = r"(?:붙여(?:놔|놓아)?|놔|놓아|둬|배치(?:해)?|옮겨(?:놔)?|이동(?:해)?|보내|맞춰|정렬(?:해)?|스냅(?:해)?)"
+    half = rf"(?:화면(?:의)?)?{ko}(?:의)?(?:절반|반쪽|반){there}"
+    return (rf"(?:{window})?{half}(?:{window})?{puts}|{window}{half}|{window}(?:화면(?:의)?)?{ko}{there}(?:붙여(?:놔|놓아)?|정렬(?:해)?|스냅(?:해)?)"
+            rf"|snap(?:it|{_THE}window)?(?:to)?(?:the)?{en}(?:half|side)?(?:ofthescreen)?"
+            rf"|(?:move|put|place|dock)(?:it|{_THE}window)(?:to|on|onto|in)?(?:the)?{en}half(?:ofthe(?:screen|monitor|display))?"
+            rf"|(?:把)?(?:这个|当前)?(?:窗口)?(?:放|移动?|贴|靠)(?:到|在)?(?:屏幕)?(?:的)?{zh}半(?:边|屏|侧)|(?:窗口)?{zh}半屏")
+
+
 
 # What it does, in which programs, and the words for it. A program that is not named might do something else at these keys
 _BUILT_IN: tuple[tuple[str, str, str], ...] = (
@@ -116,6 +133,8 @@ _BUILT_IN: tuple[tuple[str, str, str], ...] = (
      rf"{_WINDOW_KO}최소화(?:해)?|이?창(?:을|를)?내려|minimi[sz]e(?:it|{_THE}window)?|最小化(?:这个|当前)?(?:窗口)?|(?:把)?(?:这个|当前)?窗口最小化"),
     ("maximize", "",
      rf"{_WINDOW_KO}최대화(?:해)?|maximi[sz]e(?:it|{_THE}window)?|最大化(?:这个|当前)?(?:窗口)?|(?:把)?(?:这个|当前)?窗口最大化"),
+    ("left half", "", _half("(?:왼쪽|좌측)", "left", "左")),
+    ("right half", "", _half("(?:오른쪽|우측)", "right", "右")),
     ("press ctrl+c", "no terminal",  # there it stops what is running
      r"(?:선택(?:한|된)(?:거|걸|것|글|부분|내용|텍스트)(?:을|를)?)?복사(?:를)?(?:해|하기)?|copy(?:(?:the)?(?:selection|selectedtext))?|复制(?:选中的?(?:内容|文字|文本)?)?"),
     ("press ctrl+v", "", r"붙여(?:넣어|넣기(?:해)?)|paste(?:it)?(?:here)?|粘贴"),
@@ -135,10 +154,27 @@ _SHIFT, _CTRL, _ALT, _WIN = 0x10, 0x11, 0x12, 0x5B
 _NEVER = {0x08, 0x0D, 0x1B, 0x2E}  # Backspace, Enter, Esc, Delete
 _NOT_WITH_CTRL = {ord(key) for key in "DQXYZ"}  # delete a file, quit, cut, redo, undo
 
+# What the AI would press for what is done to a window. The keys themselves also restore and snap, by what was pressed before
+_WINDOW_KEYS = {"minimize": "down", "maximize": "up", "left half": "left", "right half": "right"}
+_PAGE_S = 0.8  # until a browser tells what is on its page
+_NEAR_PX = 24  # so far a window may miss its place: a console only takes whole letters
+
+# "로그인 버튼 좀 눌러 줘": the name, and the word that may be a key as well
+_PRESS_RES = tuple(map(re.compile, (
+    r"(?P<name>.+?)(?:좀|한번)?(?:(?P<key>눌러)|클릭(?:해)?)",
+    r"(?:please|now|okay|ok|hey|(?:can|could|would)you)*(?:click(?:on)?|(?P<key>press))(?:the)?(?P<name>.+)",
+    r"(?:请|帮我|麻烦你?|给我)*(?:点击|单击|点|(?P<key>按))(?:一下)?(?P<name>.+)")))
+# Not "탭": "유튜브 탭" is no link to YouTube
+_AFTER_NAME = tuple(map(re.compile, (r"(?:을|를)$", r"(?:버튼|링크|메뉴|아이콘|button|link|menu|icon|按钮|链接|菜单|图标)$")))
+_KEY_RE = re.compile(r"(?:엔터|스페이스바?|탭|백스페이스|딜리트|回车|空格)(?:키)?")
+_PRESSED = {"button", "link", "menuitem", "tab", "checkbox", "radio"}
+# They may lose what is open, or a place in a chat, and "Close" may be the X of the window. "오른쪽 클릭" is one with the other button
+_UNCLEAR_RE = re.compile(r"닫기|종료|끝내기|나가기|.+취소(?:하기)?|close|exit|quit|关闭|退出|오른쪽|왼쪽|더블|right|left|右键?|左键?")
+
 
 @dataclass(frozen=True)
 class Wish:
-    """`do`: "press ctrl+tab" or "scroll 480", as the user's own ones are saved, or "minimize" or "maximize"."""
+    """`do`: "press ctrl+tab" or "scroll 480", as the user's own ones are saved, or one of `_WINDOW_KEYS`."""
 
     do: str
     where: str = ""  # "tabs", "web", "no terminal": in what kind of program, "" = anywhere
@@ -163,9 +199,9 @@ class Quick:
     """A `Wish` with the place where it is to be done."""
 
     cmd: ActionCommand
-    frame: ScreenFrame | None = None  # what the X Y of a scroll are on
+    frame: ScreenFrame | None = None  # what the X Y of a scroll or click are on
     window: int = 0  # it is done to this one, 0 = to none
-    show: str = ""  # "minimize" or "maximize"
+    show: str = ""  # one of `_WINDOW_KEYS`
     audible: bool = False
 
 
@@ -205,6 +241,34 @@ def match_quick_action(text: str, *, target: str | None = None, taught: bool = T
     if do == "play":
         return Wish("press play_pause", audible=True)
     return Wish(do, where, audible=do in ("press media_next", "press media_prev"))
+
+
+def _spoken(name: str) -> str:
+    """A name as far as it can be heard. Other signs count: "+1" is not "1". The letter in "저장(S)" is for the keyboard."""
+    return re.sub(r"\(\w\)|[\s.,!?…·。，！？、'\"“”‘’]", "", name).casefold()
+
+
+def pressed_names(text: str, *, target: str | None = None) -> set[str]:
+    """The names that `text` may mean if all it asks for is to press one control, empty = it asks for something else.
+
+    With and without the words that may only go with a name: there is a "더보기 버튼", and a "다시 시도".
+    """
+    if len(_compact(text)) > _LONGEST or _resolve_instant_target(target) != "windows":
+        return set()
+    names, words = set(), text.split()
+    while words:
+        said = _spoken("".join(words))
+        for whole in {said, _POLITE_RE.sub("", said, count=1)}:
+            if not (asked := next(filter(None, (words_re.fullmatch(whole) for words_re in _PRESS_RES)), None)):
+                continue
+            name = asked["name"]
+            these = {name, *(name := after.sub("", name) for after in _AFTER_NAME)}
+            if asked["key"] and any(_KEY_RE.fullmatch(x) or win.resolve_windows_vk(x) is not None for x in these):
+                return set()  # "엔터" is a page of Naver, too
+            names |= these
+        if not _LEAD_RE.fullmatch(_compact(words.pop(0))):
+            break
+    return names - {""}
 
 
 def _by_own_name(said: str) -> Wish | None:
@@ -281,22 +345,78 @@ def aim(wish: Wish, coord_space: str) -> Quick | None:
         return Quick(press)
     if window is None or not _suits(wish.where, window):
         return None
-    if wish.do in ("minimize", "maximize"):
-        keys = ["win", "down" if wish.do == "minimize" else "up"]  # what the AI would press, but these also snap and restore
-        above = next((x.handle for x in _desk().windows() if x.handle == window.parent), window.handle)  # of a dialog
-        return Quick(ActionCommand("press", {"keys": keys}, "press " + "+".join(keys)), window=above, show=wish.do)
+    if wish.do in _WINDOW_KEYS:
+        args: dict[str, Any] = {"keys": ["win", _WINDOW_KEYS[wish.do]]}
+        above = next((x for x in _desk().windows() if x.handle == window.parent), window)  # of a dialog
+        if wish.do.endswith(" half"):
+            if not _desk().resizes(above.handle):
+                return None
+            left, top, right, bottom = above.rect
+            x, y, end, low = win.windows_monitor_at((left + right) // 2, (top + bottom) // 2).work
+            middle = (x + end) // 2
+            # Also for `undo.py`: Windows itself does not know that this window has another place
+            args |= {"window": above.handle, "was": above.rect, "maximized": _desk().maximized(above.handle),
+                     "to": (x, y, middle, low) if wish.do == "left half" else (middle, y, end, low)}
+        return Quick(ActionCommand("press", args, "press " + "+".join(args["keys"])), window=above.handle, show=wish.do)
     if wish.keys:
         return Quick(press, window=window.handle)
     left, top, right, bottom = window.rect
     middle = (left + right) // 2, (top + bottom) // 2
     spots = [_desk().pointer(), middle, *((left + (right - left) * i // 4, top + (bottom - top) * j // 4) for j in (1, 3) for i in (1, 3))]
     x, y = next((spot for spot in spots if _desk().at(*spot) == window.handle), middle)  # something may cover its middle
-    ox, oy, w, h = win.windows_monitor_at(x, y).bounds
-    # A picture of about the size the model sees, as it finds the command among its own
-    frame = ScreenFrame(b"", 1000, max(2, 1000 * h // w), bounds=(ox, oy, w, h))
+    frame = _picture(x, y)
+    ox, oy, w, h = frame.bounds  # type: ignore[misc]
     wide, high = (frame.width - 1, frame.height - 1) if coord_space == "pixel" else (1000, 1000)
     at = {"x": round((x - ox) / (w - 1) * wide), "y": round((y - oy) / (h - 1) * high), "dx": 0, "dy": int(wish.do.split()[1])}
     return Quick(ActionCommand("scroll", at, "scroll " + " ".join(map(str, at.values()))), frame, window.handle)
+
+
+def is_at(rect: tuple[int, ...], place: tuple[int, ...]) -> bool:
+    return all(abs(a - b) <= _NEAR_PX for a, b in zip(rect, place))
+
+
+def _picture(x: int, y: int) -> ScreenFrame:
+    """Of the monitor at this place, without its pixels. About the size the model sees, as it finds the command among its own."""
+    bounds = win.windows_monitor_at(x, y).bounds
+    return ScreenFrame(b"", 1000, max(2, 1000 * bounds[3] // bounds[2]), bounds=bounds)
+
+
+def _tells_its_page(window: int) -> bool:
+    """A browser that was not asked for a while tells only of its toolbar at first, where a name may be the only one of its kind."""
+    until = time.monotonic() + _PAGE_S
+    while risky._tells_later(window) and not any(c.kind == "text" for c in uia.typed(window) or ()):
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def aim_at(names: set[str], coord_space: str) -> Quick | None:
+    """A click on the only control of the user's window that has one of `names`. None = there is no such one, or more than one, or it
+    is not plain what it does: a neighbour is never pressed instead, that is for the AI to see."""
+    from ..agent.controls import READ_S, find, in_picture, label, useful  # not above: the runtime imports this
+
+    window = users_window()
+    if window is None or not _tells_its_page(window.handle):
+        return None
+    found = uia.read(window.handle, budget_s=READ_S)
+    if found is None or isinstance(found, uia.Part):  # another one may be missing
+        return None
+    there = useful(found, {w.handle: w.bounds for w in uia.visible_windows()})
+    alike = [c for c in [*there, *(c for c in found if not c.enabled)] if _spoken(c.name) in names]
+    if len(alike) != 1 or not alike[0].enabled or alike[0].kind not in _PRESSED:
+        return None
+    name = alike[0].name
+    if risky.of_name(name, typed=True) or risky.agrees(name) and _spoken(name) != "signin" or _UNCLEAR_RE.fullmatch(_spoken(name)):
+        return None  # shortcut: "확인" too, as it says yes to whatever is asked there, and nobody has read that
+    here = find(alike[0], lambda _: True)
+    if isinstance(here, str) or here.bounds != alike[0].bounds:  # covered, or still on the move
+        return None
+    frame = _picture(*here.center)
+    point = in_picture(here, frame, coord_space)
+    if isinstance(point, str):
+        return None
+    return Quick(ActionCommand("click", {"x": point[0], "y": point[1]}, f'click "{label(name)}"'), frame, window.handle)
 
 
 Execute = Callable[[ActionCommand, "ScreenFrame | None"], Awaitable[ActionResult]]
@@ -308,6 +428,11 @@ async def act(quick: Quick, execute: Execute, *, dry_run: bool = False) -> Actio
         await execute(ActionCommand("standby", {}, "standby"), None)
     if quick.window and not dry_run:
         try:
+            if "to" in cmd.args:
+                if is_at(await asyncio.to_thread(_desk().place, quick.window, cmd.args["to"]), cmd.args["to"]):
+                    return ActionResult(command=cmd)
+                await asyncio.to_thread(_desk().put_back, quick.window, cmd.args["was"], cmd.args["maximized"])
+                return ActionResult(command=cmd, ok=False, error="the window does not become that small, so it is where it was")
             if quick.show:
                 done = await asyncio.to_thread(_desk().show, quick.window, quick.show)
                 return ActionResult(command=cmd, ok=done, error=None if done else f"the window does not {quick.show}")

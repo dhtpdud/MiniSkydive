@@ -1,4 +1,4 @@
-"""Quick actions: a whole request that is one key or one scroll, by the usual words or the user's own, done without the AI."""
+"""Quick actions: a whole request that is one key, one scroll, one place for the window or one named button, done without the AI."""
 from __future__ import annotations
 
 import asyncio
@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,11 @@ from test_saved_notes import _runtime
 from test_task_crew import MINE, OMOK, TRAVEL, _playing, _World
 from test_wake_word import _say, _scripted_session, _until
 
-from skydive_agent.actions import quick_actions, risky
+from skydive_agent.actions import quick_actions, risky, uia
 from skydive_agent.actions import windows_executor as win
 from skydive_agent.actions.parser import known_app, match_instant_partial_prep, match_quick_open, parse_action_line
-from skydive_agent.actions.quick_actions import Wish, act, aim, match_quick_action, taught_action
+from skydive_agent.actions.quick_actions import Wish, act, aim, aim_at, match_quick_action, pressed_names, taught_action
+from skydive_agent.agent import controls
 from skydive_agent.agent_screen.worker import Window
 from skydive_agent.api.skydive_session import SkydiveAppSession, translate_command_to_skydive
 from skydive_agent.context import saved_notes
@@ -39,6 +41,7 @@ class _Desk:
     def __init__(self):
         self.program_name, self.at_pointer, self.covered, self.done, self.stuck = "chrome.exe", (5000, 5000), [], [], False
         self.open = [Window(7, 70, 0, (0, 0, 800, 600), False, False, False)]
+        self.is_maximized, self.fixed, self.least = False, False, 0  # the least width it takes
 
     windows = lambda self: self.open  # noqa: E731
     program = lambda self, pid: self.program_name  # noqa: E731
@@ -56,13 +59,25 @@ class _Desk:
         self.done.append((how, handle))
         return not self.stuck
 
+    maximized = lambda self, handle: self.is_maximized  # noqa: E731
+    resizes = lambda self, handle: not self.fixed  # noqa: E731
+
+    def place(self, handle, rect):
+        self.front(handle)
+        left, top, right, bottom = rect
+        self.done.append(there := (left, top, max(right, left + self.least), bottom))
+        return there
+
+    def put_back(self, handle, rect, maximized):
+        self.done.append(("back", rect, maximized))
+
 
 @pytest.fixture
 def desk(monkeypatch):
     desk = _Desk()
     monkeypatch.setattr(quick_actions, "_desk", lambda: desk)
     monkeypatch.setattr(quick_actions, "users_window", lambda: desk.open[0] if desk.open else None)
-    monkeypatch.setattr(win, "windows_monitor_at", lambda *_: SimpleNamespace(bounds=(0, 0, 1920, 1080)))
+    monkeypatch.setattr(win, "windows_monitor_at", lambda *_: SimpleNamespace(bounds=(0, 0, 1920, 1080), work=(0, 0, 1920, 1040)))
     monkeypatch.setattr(risky, "_class", lambda _: "ConsoleWindowClass" if desk.program_name == "bash.exe" else "")
     return desk
 
@@ -93,6 +108,8 @@ def desk(monkeypatch):
     ("press win+d", "바탕화면 보여 줘|창 다 내려 줘|show desktop|显示桌面"),
     ("minimize", "창 최소화해 줘|이 창 내려 줘|minimize the window|最小化窗口"),
     ("maximize", "창 최대화|화면 최대화해 줘|maximize|最大化"),
+    ("left half", "이 창 왼쪽 반에 붙여 줘|창 왼쪽 반으로|왼쪽 절반에 놓아 줘|창 왼쪽에 붙여 줘|snap left|move the window to the left half of the screen|把窗口放到左半边"),
+    ("right half", "이 창 오른쪽 반에 붙여 줘|창을 오른쪽으로 붙여 줘|화면 오른쪽 반으로 좀 옮겨 줘|snap this window to the right|put it on the right half|窗口右半屏"),
     ("press ctrl+c", "복사|복사해 줘|선택한 거 복사해 줘|copy|复制"),
     ("press ctrl+v", "붙여넣기|붙여 넣어 줘|paste|粘贴"),
     ("press ctrl+a", "전체 선택|모두 선택해 줘|select all|全选"),
@@ -128,6 +145,8 @@ def test_what_needs_no_ai(do, texts):
     "Go forward with the plan|Zoom meeting|Select all the red ones|Refresh my memory|Go back home|Back up|Sounds good",
     "不要刷新|别关闭标签页|返回桌面文件夹|复制链接|播放列表|继续播放上次的视频|下一步|下一个视频|声音怎么没有了|暂停更新|最大化利润|放大招|向下兼容|前进方向|大声朗读|小声说话",
     "换一首歌词|开个新文件|关小|点大声|把灯关小一点|高点|几点了|换一个",
+    "왼쪽 반|왼쪽으로|왼쪽으로 옮겨 줘|이 창 왼쪽으로 옮겨 줘|오른쪽에 붙여 줘|오른쪽 모니터로 옮겨 줘|이 창 왼쪽 모니터에 붙여 줘|크롬 왼쪽 반에 붙여 줘|오른쪽 반만 확대해 줘",
+    "창 두 개 반반으로 놓아 줘|반으로 줄여 줘|사진 왼쪽 반에 글씨 넣어 줘|move left|turn right|the left half of the text|left|左边|로그인 눌러 줘|click Sign in",
     "", "  ...  ", "아래로 " * 40,
 ])
 def test_everything_else_goes_to_the_ai(texts):
@@ -263,6 +282,164 @@ def test_the_window_is_in_front_before_the_key(desk):
         assert (await do("아래로"))[1][0].startswith("scroll ") and await do("새로고침", dry_run=True) == (True, ["press f5"])
         desk.stuck = True
         assert await do("새로고침") == (False, []) and await do("창 최대화") == (False, [("maximize", 7)])
+
+    asyncio.run(run())
+
+
+def test_a_window_goes_to_one_half_of_its_monitor(desk, monkeypatch):
+    async def run():
+        async def do(text):
+            desk.done.clear()
+            res = await act(aim(match_quick_action(text, target="windows"), "pixel"), None)
+            return res, desk.done[:]
+
+        left, right = "이 창 왼쪽 반에 붙여 줘", "이 창 오른쪽 반에 붙여 줘"
+        res, done = await do(left)
+        assert res.ok and res.command.raw == "press win+left" and done == [("front", 7), (0, 0, 960, 1040)]
+        assert (await do(left))[1] == done and (await do(right))[1][-1] == (960, 0, 1920, 1040)  # not back to where it was, as the keys do
+        monkeypatch.setattr(win, "windows_monitor_at", lambda x, y: SimpleNamespace(bounds=(-2560, -300, 2560, 1440), work=(-2560, -300, 0, 1100)))
+        assert (await do(right))[1][-1] == (-1280, -300, 0, 1100)
+
+        desk.least, desk.is_maximized = 1500, True
+        res, done = await do(left)
+        assert not res.ok and "that small" in res.error and done[-1] == ("back", (0, 0, 800, 600), True)
+        desk.stuck = True
+        assert not (await do(left))[0].ok
+        desk.fixed = True
+        assert aim(Wish("left half"), "pixel") is None
+        desk.open = [Window(7, 70, 8, (0, 0, 300, 200), True, False, False), Window(8, 70, 0, (0, 0, 900, 700), False, False, False)]
+        desk.fixed = False
+        assert aim(Wish("left half"), "pixel").cmd.args["window"] == 8  # not the dialog of it
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name, texts", [
+    ("로그인", "로그인 눌러 줘|로그인 버튼 좀 눌러 줘.|로그인을 클릭해 주세요|음, 로그인 버튼 눌러줄래?|로그인 클릭"),
+    ("회원가입", "회원 가입 눌러 줘|회원가입 버튼 클릭해 줘"), ("다시시도", "다시 시도 눌러 줘"), ("더보기", "더 보기 한 번 눌러 줘"),
+    ("홈", "홈 눌러 줘"), ("home", "click Home"), ("signin", 'click Sign in|please click on the "Sign in" button|Can you press sign in please?'),
+    ("登录", "点击登录|请点一下登录按钮"),
+    ("", "엔터 눌러 줘|엔터를 눌러 줘|엔터 버튼 좀 눌러 줘|탭을 눌러 줘|스페이스바를 눌러 줘|5를 눌러 줘|press the enter button|탭 키 눌러 줘|press enter|press home|press 5|5 눌러 줘|로그인 누르지 마|로그인 눌러도 돼?|로그인해 줘|눌러 줘|클릭|아래로|창 닫아 줘|" + "아" * 70 + " 눌러 줘"),
+])
+def test_which_words_name_a_button(name, texts):
+    for text in texts.split("|"):
+        names = pressed_names(text, target="windows")
+        assert name in names if name else not names, text
+        assert "유튜브" not in pressed_names("유튜브 탭 눌러 줘", target="windows")  # a link on the page may have that name
+        assert not pressed_names(text, target="android")
+
+
+class _Page:
+    """The controls of the user's window, for `aim_at`."""
+
+    def __init__(self, *names):
+        self.controls = [uia.Control(str(n), "button", name, (100, 40 * n + 10, 80, 30), window=7) for n, name in enumerate(names)]
+        self.moves, self.whole, self.covered, self.asleep = 0, True, False, 0
+
+    def typed(self, window, **_):
+        self.asleep -= 1  # a browser tells of its page only a little after it was first asked
+        return [uia.Control("page", "text", "a page", (0, 0, 9, 9), window=window)] if self.asleep < 0 else []
+
+    def read(self, window, **_):
+        return self.controls[:] if self.whole else uia.Part(self.controls)
+
+    def now(self, control, **_):
+        if self.covered:
+            return None
+        here = next((c for c in self.controls if c.id == control.id), None)
+        return here and replace(here, bounds=(here.bounds[0], here.bounds[1] + self.moves, *here.bounds[2:]))
+
+    def at(self, x, y, **_):
+        return next((c for c in self.controls if c.bounds[1] <= y < c.bounds[1] + 30), None)
+
+
+@pytest.fixture
+def page(desk, monkeypatch):
+    def show(*names):
+        page = _Page(*names)
+        eyes = SimpleNamespace(read=page.read, now=page.now, at=page.at, typed=page.typed)
+        monkeypatch.setattr(risky, "_class", lambda _: "Chrome_WidgetWin_1")
+        monkeypatch.setattr(quick_actions, "_PAGE_S", 0.2)
+        monkeypatch.setattr(controls, "uia", eyes)
+        for name, what in vars(eyes).items():
+            monkeypatch.setattr(uia, name, what)
+        return page
+
+    return show
+
+
+def test_a_button_is_only_pressed_if_no_other_one_can_be_meant(page):
+    def clicks(text, space="pixel"):
+        quick = aim_at(pressed_names(text, target="windows"), space)
+        return quick and (quick.cmd.raw, win.map_windows_coords(
+            quick.cmd.args["x"], quick.cmd.args["y"], frame=quick.frame, primary_bounds=(0, 0, 9, 9), coord_space=space))
+
+    page("도움말", "로그인", "저장(S)", "+1", "다시 시도", "시도")
+    for space in ("pixel", "normalized"):
+        raw, (x, y) = clicks("로그인 버튼 눌러 줘", space)
+        assert raw == 'click "로그인"' and abs(x - 140) <= 2 and abs(y - 65) <= 2
+    assert clicks("로그 눌러 줘") is None and clicks("1 클릭해 줘") is None and clicks("다시 시도 눌러 줘") is None  # never one that is only like it
+    assert clicks("저장 눌러 줘") is None  # it may overwrite something
+
+    for name in ("보내기", "결제하기", "삭제", "게시", "확인", "OK", "동의", "닫기", "주문 취소", "나가기", "오른쪽"):  # the AI looks what is asked there
+        page("도움말", name)
+        assert clicks(f"{name} 클릭해 줘") is None, name
+    shown = page("Sign in")
+    shown.asleep = 2
+    assert clicks("click sign in")
+    shown.asleep = 99
+    assert clicks("click sign in") is None
+    shown = page("취소", "로그인", "로그인")
+    assert clicks("로그인 눌러 줘") is None and clicks("취소 눌러 줘")
+    shown.controls[2] = replace(shown.controls[2], enabled=False)  # that may be the one they mean
+    assert clicks("로그인 눌러 줘") is None
+    shown.controls[2] = replace(shown.controls[2], enabled=True, kind="field", name="검색")
+    assert clicks("로그인 눌러 줘") and clicks("검색 눌러 줘") is None
+    shown.moves = 5
+    assert clicks("로그인 눌러 줘") is None
+    shown.moves, shown.covered = 0, True
+    assert clicks("로그인 눌러 줘") is None
+    shown.covered, shown.whole = False, False  # not all of the window is known
+    assert clicks("로그인 눌러 줘") is None
+
+
+def test_a_button_on_a_monitor_to_the_left(page, monkeypatch):
+    monkeypatch.setattr(win, "windows_monitor_at", lambda *_: SimpleNamespace(bounds=(-2560, -300, 2560, 1440)))
+    shown = page("로그인")
+    shown.controls[0] = replace(shown.controls[0], bounds=(-2000, -200, 80, 30))
+    monkeypatch.setattr(uia, "at", lambda *_, **__: shown.controls[0])
+    quick = aim_at({"로그인"}, "normalized")
+    x, y = win.map_windows_coords(quick.cmd.args["x"], quick.cmd.args["y"], frame=quick.frame, primary_bounds=(0, 0, 9, 9), coord_space="normalized")
+    assert abs(x + 1960) <= 2 and abs(y + 185) <= 2
+
+
+def test_a_button_is_pressed_once_and_the_rest_is_for_the_ai(tmp_path, page):
+    async def run():
+        session, llm = _scripted_session(tmp_path, '<gate>\ndone "ok"')
+        session.runtime.cfg.agent.dry_run = session.runtime.cfg.voice.auto_standby = False
+        lines = _hands(session)
+
+        async def say(text, wait=True):
+            await _say(session, text)
+            if wait:
+                await _until(lambda: session._active_task_id is None)
+
+        page("로그인", "다음")
+        for text in ("로그인 눌러", "줘", "다음 눌러 줘", "다음 눌러 줘"):  # "줘" is only the end of the first, but they want "다음" twice
+            await say(text)
+        assert [line.split()[0] for line in lines] == ["click"] * 3 and lines[0] != lines[1] == lines[2] and not llm.prompts
+        assert 'click "다음"' in str(session.runtime.memory.messages())
+
+        await say("설정 눌러 줘", wait=False)  # there is none
+        await _until(lambda: llm.prompts)
+        await say("줘", wait=False)
+        assert len(lines) == 3 and len(llm.prompts) == 1 and not await session._act_beside("로그인 눌러 줘")  # the AI is at work in that window
+        llm.gate.set()
+        await _until(lambda: session._active_task_id is None)
+        assert len(lines) == 3
+        session.runtime.cfg.agent.read_controls = False
+        assert await session.runtime.press_by_name("로그인 눌러 줘") is None
+        await session.runtime.aclose()
 
     asyncio.run(run())
 

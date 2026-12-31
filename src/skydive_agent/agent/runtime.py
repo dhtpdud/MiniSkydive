@@ -1477,9 +1477,20 @@ class SkyDiveRuntime:
     async def _quick(self, goal: str, *, source: str, continued: bool, moved: str) -> quick_actions.Quick | None:
         if moved == "early" or moved and continued:  # the model may have done it already, for the first part of the sentence
             return None
-        if source not in _USERS_WORDS or (wish := self.quick_action(goal)) is None:
+        if source not in _USERS_WORDS:
             return None
+        if (wish := self.quick_action(goal)) is None:
+            return await self.press_by_name(goal)
         return await asyncio.to_thread(quick_actions.aim, wish, self.cfg.agent.coord_space)
+
+    def pressed_names(self, text: str) -> set[str]:
+        """What a control may be called that `text` asks to press, empty = it asks for something else."""
+        return quick_actions.pressed_names(text, target=self._resolved_target()) if self._reads_controls else set()
+
+    async def press_by_name(self, text: str) -> quick_actions.Quick | None:
+        """The click that `text` asks for, if it names a control that there is only one of, which needs no model."""
+        names = self.pressed_names(text)
+        return await asyncio.to_thread(quick_actions.aim_at, names, self.cfg.agent.coord_space) if names else None
 
     def _what_opens(self, cmd: ActionCommand) -> str:
         what = str(cmd.args.get("text", ""))
