@@ -208,7 +208,7 @@ class _Helper(SkyDiveRuntime):
     async def _wait_for_click_result(self, before: Image.Image | None = None) -> None:
         await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
-    def _at_click(self) -> None:
+    def _at_click(self, looked: Image.Image | None = None) -> None:
         return None
 
     async def _glance(self) -> Image.Image | None:

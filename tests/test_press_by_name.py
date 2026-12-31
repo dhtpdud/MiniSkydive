@@ -1,8 +1,12 @@
 """The model is told the controls of the window it works in, and presses them by number or name instead of by coordinates."""
 import asyncio
+import functools
 import io
+import itertools
 import json
 import re
+import sys
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -85,6 +89,8 @@ def windows(monkeypatch):
 
     monkeypatch.setattr(controls, "_LOOK_S", 0)
     monkeypatch.setattr(runtime, "_REST_S", 0.1)
+    monkeypatch.setattr(runtime, "_WATCHED_S", 0.05)
+    monkeypatch.setattr(runtime, "_LOOKS_AGAIN_S", 0.005)
     return show
 
 
@@ -286,6 +292,9 @@ def test_a_control_is_found_where_it_is_now(windows):
     del screen.read
     screen.slow = (1,)
     assert "does not answer" in find(send, lambda window: True)
+    screen.slow, screen.found, told = (), [send], [None, moved]  # it moves while it is looked for
+    screen.now = lambda *_, **__: told.pop(0)
+    assert find(send, lambda window: True) is moved
 
 
 @pytest.mark.parametrize("kind, there, refused", [
@@ -333,8 +342,9 @@ def _run(tmp_path, turns, *, during=lambda cmd: None, request=None, **agent):
 
         async def hands(cmd, frame):
             done.append((cmd.raw, cmd.args))
-            during(cmd)
-            return ActionResult(command=cmd)
+            await asyncio.sleep(0)  # the picture beside a click is begun
+            said = during(cmd)
+            return said if isinstance(said, ActionResult) else ActionResult(command=cmd)
 
         cfg = AppConfig(vad=VADConfig(backend="energy"), context=ContextConfig(runs_dir=str(tmp_path), prefill_on_rollover=False),
                         agent=AgentConfig(**{"dry_run": False, "device_target": "windows", "post_action_settle_ms": 0, **agent}))
@@ -509,6 +519,15 @@ def test_typing_goes_on_after_tab_into_what_windows_has_not_told_of(tmp_path, mo
     assert len(done) == 1 and "the screen has changed" in told
     done, _told = _fill(tmp_path / "c", monkeypatch, windows, _DATE[:3], {"press tab": replace(new, window=2)}, jumps_at="press tab")
     assert len(done) == 2
+    # An app that is only busy is asked again
+    def busy(screen):
+        screen.slow, screen.focus = (1,), new
+
+    done, _told = _fill(tmp_path / "e", monkeypatch, windows, _DATE[:3], {"press tab": busy}, jumps_at="press tab")
+    assert len(done) == 3
+    # Nor if the page has not scrolled: then it is in a dialog that has come up over it
+    done, told = _fill(tmp_path / "d", monkeypatch, windows, _DATE[:3], {"press tab": new}, jumps_at="press tab", jump=0)
+    assert len(done) == 2 and "the screen has changed" in told
 
 
 @pytest.mark.parametrize("reply, after", [
@@ -749,7 +768,6 @@ def _go_ahead(tmp_path, monkeypatch, windows, reply, *, pages=_LIBRARY, takes=0.
     """What of one reply is carried out if every page `takes` a while to come up, and what the model is told of the rest."""
     screen, shade, due = windows(_c("Shelves", 0, 0)), [250], []
     monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
-    monkeypatch.setattr(runtime, "_LOOKS_AGAIN_S", 0.005)
     monkeypatch.setattr(runtime, "_COMES_UP_S", 0.3)
     tell = screen.read
 
@@ -870,6 +888,559 @@ def test_a_reply_does_not_go_ahead_into_another_window_or_after_a_stop(tmp_path,
 
     windows(_c("Shelves"))
     asyncio.run(stopped())
+
+
+_NEXT, _THERE = _c("Next", 300, 400), (75, 100, 95, 107)  # where it is on a picture of a quarter of the size
+
+
+def _picture(*boxes):
+    shown = Image.new("L", (400, 250), 200)
+    for box in boxes:
+        shown.paste(0, box)
+    return shown
+
+
+@pytest.mark.parametrize("then, now, fresh, seconds", [
+    (_picture(_THERE), _picture(_THERE), True, None),
+    (_picture(_THERE), _picture(_THERE), False, "_WATCHED_S"),  # the page may stand still, and change only after the next click
+    (_picture(_THERE), _picture((75, 104, 95, 111)), True, "_REST_S"),
+    (_picture(_THERE), _picture(_THERE, (150, 20, 180, 50)), True, "_WATCHED_S"),  # a video beside it, or a dialog on its way
+    (None, _picture(_THERE), True, "_WATCHED_S"),
+    (_picture(_THERE), None, True, "_WATCHED_S"),
+])
+def test_only_what_has_come_up_on_a_screen_at_rest_is_clicked_at_once(then, now, fresh, seconds):
+    for shared in (True, False):
+        rt = SimpleNamespace(looks_at=(-1600, 0, 1600, 1000), shares_screen=lambda shared=shared: shared)  # the monitor on the left
+        rt._moves = functools.partial(SkyDiveRuntime._moves, rt)
+        assert SkyDiveRuntime._to_watch(rt, replace(_NEXT, bounds=(-1300, 400, 80, 30)), then, now, fresh) == (
+            runtime._WATCHED_S if shared else getattr(runtime, seconds) if seconds else 0)
+    huge = replace(_NEXT, bounds=(-45000, -45000, 90000, 90000))  # more than Pillow cuts out
+    assert SkyDiveRuntime._to_watch(rt, huge, then, now, fresh) == runtime._WATCHED_S
+
+
+@pytest.mark.parametrize("glides", [0, 9])
+def test_a_reply_is_quick_on_a_page_at_rest_and_waits_while_it_glides(tmp_path, monkeypatch, windows, glides):
+    monkeypatch.setattr(runtime, "_WATCHED_S", 9)  # so that only the picture can end the wait
+    monkeypatch.setattr(runtime, "_REST_S", 9)
+    screen, left, looked, clicked = windows(_c("Shelves", 0, 0)), [], [], []
+    tell = screen.now
+    screen.now = lambda control, **more: looked.append(control.name) or tell(control, **more)
+
+    def look(_monitor=None):
+        off = 3 * left.pop() if left else 0
+        return _picture((75, 100 + off, 95, 107 + off))
+
+    def during(cmd):
+        clicked.append((cmd.raw, len(left)))
+        screen.found = [replace(_NEXT, id="last", name="Last") if "Next" in cmd.raw else _NEXT]
+        if "click" in cmd.raw and "Last" not in cmd.raw:
+            left.extend(range(glides))
+
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", look)
+    _run(tmp_path, ['click #1\nclick "Next"\nclick "Last"\n', "noop\n"], post_action_settle_ms=1, during=during)
+    assert clicked[:3] == [('click #1 "Shelves"', 0), ('click "Next"', 0), ('click "Last"', 0)]
+    assert glides or looked.count("Next") == looked.count("Last") == 1
+
+
+def test_one_slow_look_is_not_enough(monkeypatch):
+    """On a large page a look takes long, and the first answer is the most likely to be out of date."""
+    moved, told = replace(_NEXT, bounds=(300, 700, 80, 30)), [_NEXT]
+    monkeypatch.setattr(runtime, "_WATCHED_S", 0.05)
+
+    def slow(_control, _is_own):
+        time.sleep(0.1)
+        return told.pop() if told else moved
+
+    async def glance():
+        return None
+
+    monkeypatch.setattr(runtime, "find", slow)
+    rt = SimpleNamespace(_glanced=None, _glance=glance, is_own=None, own_window=lambda: 1, _listed=1, _to_watch=lambda *_: runtime._WATCHED_S)
+    assert asyncio.run(SkyDiveRuntime._find_at_rest(rt, _NEXT, False)) is moved
+
+
+_SHELVES, _TRUE = _c("Shelves", 0, 0), _c("True", 100, 400)
+
+
+@pytest.mark.parametrize("reply, listed, shifts", [
+    ('click #1\nclick "True"', [_SHELVES], 0),
+    ('click #1\nclick "True"', [_SHELVES], 5),  # what has moved it is something that came late, and not the next page
+    ("click #1\nclick #2", [_SHELVES, _TRUE], 0),
+    ("click #1", [_TRUE], 0),  # the rest of its page has come up after the controls were read
+])
+def test_a_name_that_was_there_before_is_not_clicked_on_the_page_that_is_about_to_go(tmp_path, monkeypatch, windows, reply, listed, shifts):
+    """Every page of a quiz has a "True" and a "Next"."""
+    monkeypatch.setattr(runtime, "_WATCHED_S", 0.5)
+    screen, due, clicked = windows(*listed), [], []
+    tell = screen.now
+
+    def now(control, **more):
+        if due and time.monotonic() > due[0]:
+            screen.found = [replace(c, bounds=(c.bounds[0], 700, *c.bounds[2:])) for c in screen.found]
+            due.clear()
+        return tell(control, **more)
+
+    def during(cmd):
+        if "click" in cmd.raw:
+            clicked.append(screen.found[-1].bounds[1])
+        if "Shelves" in cmd.raw:
+            screen.found = [_TRUE, _NEXT]
+        elif "True" in cmd.raw:
+            due.append(time.monotonic() + 0.1)
+            screen.found = [_TRUE, replace(_NEXT, bounds=(300, 400 + shifts, *_NEXT.bounds[2:]))]
+
+    screen.now = now
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_THERE))
+    _run(tmp_path, [f'{reply}\nclick "Next"\n', "noop\n"], post_action_settle_ms=1, during=during)
+    assert clicked[-1] == 700
+
+
+def test_what_is_greyed_out_for_a_moment_is_looked_at_again(tmp_path, monkeypatch, windows):
+    monkeypatch.setattr(runtime, "_WATCHED_S", 2)
+    screen, grey = windows(_c("Shelves", 0, 0)), [1, 2, 3]
+    tell = screen.now
+    screen.now = lambda control, **more: replace(tell(control, **more), enabled=not (control.name == "Next" and grey and grey.pop()))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_THERE))
+
+    def during(cmd):
+        screen.found = [_NEXT]
+
+    done, _llm = _run(tmp_path, ['click #1\nclick "Next"\n', "noop\n"], post_action_settle_ms=1, during=during)
+    assert [d[0] for d in done][:2] == ['click #1 "Shelves"', 'click "Next"']
+
+
+_FORM_PAGE = [_c("News", 100, 100, id="news", kind="checkbox"), _c("City", 200, 100, id="city", kind="field"), _c("Red", 100, 200, id="red", kind="radio"),
+              _c("Age", 300, 200, id="age", kind="spinner"), _c("Country", 100, 300, id="country", kind="combobox"), _c("Go on", 200, 300, id="go"),
+              _c("Delete my account", 400, 300, id="delete", kind="checkbox")]
+_MARK, _MANY = (300, 200, 306, 206), (0, 20, 400, 60)  # elsewhere on the page: a number that has changed, and a dialog
+
+
+def _becomes(screen, control, **changed):
+    new = replace(control, **changed)
+    screen.found = [new if c.id == control.id else c for c in screen.found]
+    screen.focus = new if screen.focus and screen.focus.id == control.id else screen.focus
+
+
+def _fill_in(tmp_path, monkeypatch, windows, reply, then=lambda screen, cmd: None, *, more=(), answers=("click", "type"), page=_FORM_PAGE):
+    """What is carried out of a reply, and of `more` after it, on a page that `answers` by showing it, and what had to wait as it does after a button."""
+    screen, marks, waited = windows(*page), [], []
+    closely, begin, shown = SkyDiveRuntime._breaks_off, SkyDiveRuntime._at_click, threading.Event()
+    monkeypatch.setattr(SkyDiveRuntime, "_breaks_off", lambda rt, last, cmd, *more: waited.append(cmd.raw) or closely(rt, last, cmd, *more))
+
+    def at_click(rt, looked=None):  # the picture beside it is there before the page answers
+        (shown.set if looked else shown.clear)()
+        return begin(rt, looked)
+
+    def look(_monitor=None):
+        picture = _picture(*marks)
+        shown.set()
+        return picture
+
+    monkeypatch.setattr(SkyDiveRuntime, "_at_click", at_click)
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", look)
+
+    def during(cmd):
+        if cmd.verb == "click":
+            shown.wait(1)
+            screen.focus = screen.at(2 * cmd.args["x"], 2 * cmd.args["y"])
+        if cmd.verb == "type" in answers and screen.focus:
+            _becomes(screen, screen.focus, value=screen.focus.value + str(cmd.args["text"]))
+        if cmd.raw == "press tab":
+            ways = [c for c in screen.found if c.kind in ("field", "spinner", "combobox")]
+            screen.focus = ways[(ways.index(screen.focus) + 1) % len(ways)]
+        if cmd.verb in answers:
+            marks.append((300 + 6 * len(marks), 200, 303 + 6 * len(marks), 203))
+        return then(screen, cmd)
+
+    done, llm = _run(tmp_path, [*("\n".join(lines) + "\n" for lines in (reply, *more)), "noop\n"], during=during, post_action_settle_ms=100)
+    return [d for d in done if d[0] != "noop"], waited, llm
+
+
+@pytest.mark.parametrize("reply", [
+    ["click #1", 'type "Osaka"', "click #4", 'type "7"', "click #3", "click #2", "click #1"],
+    ['click "City"', 'type "Osaka"', 'click "Age"', 'type "7"', 'click "News"', 'click "Red"'],
+    ["click 120 57", 'type "Osaka"', "click 170 107", 'type "7"', "click 70 57", "click 70 107"],
+])
+def test_a_form_is_filled_in_without_waiting(tmp_path, monkeypatch, windows, reply):
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, reply)
+    assert len(done) == len(reply) and not waited
+
+
+@pytest.mark.parametrize("reply", [
+    ['click "Go on"', 'click "City"'],
+    ['click "News"', 'click "Go on"'],
+    ['click "Go on"', 'type "Osaka"'],
+    ['click "Country"', 'click "City"'],  # its list lies over what is below it
+    ['click "News"', 'click "News"'],
+    ['click "News"', 'type "Osaka"'],
+    ['click "News" right', 'click "City"'],
+    ['click "News"', 'click "City" right'],
+    ["click 275 300", 'click "City"'],  # nobody knows what is there
+    ['click "City"', 'type "Osaka\\n"'],  # Enter sends the form
+    ['click "City"', "press enter"],
+    ['click "News"', 'click "Delete my account"'],
+])
+def test_only_what_fills_in_a_form_is_done_without_waiting(tmp_path, monkeypatch, windows, reply):
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, reply)
+    assert len(done) == 2 and waited == reply[1:]
+
+
+@pytest.mark.parametrize("reply", [
+    ['click "City"', 'type "Osaka"', "press tab", 'type "7"', "press tab", 'type "Ja"'],
+    ['click "City"', 'type "(02) 12"', 'type "34"', 'click "News"'],
+    ['click "City"', "hotkey ctrl+a", 'type "Kobe"', "press right", 'type "!"'],
+    ['click "News"', 'click "Country"', 'type "Japan"'],
+])
+def test_keys_go_on_as_soon_as_the_page_has_taken_those_before(tmp_path, monkeypatch, windows, reply):
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, reply)
+    assert len(done) == len(reply) and not waited
+
+
+def _dialog(screen, cmd):
+    screen.focus = _c("Search", 300, 300, id="dialog", kind="field")
+
+
+@pytest.mark.parametrize("reply, then", [
+    (['type "Osaka"', 'type "Kobe"'], lambda screen, _: _becomes(screen, screen.focus, value="")),  # it has not come yet
+    (['type "Osaka"', 'type "Kobe"'], lambda screen, _: _becomes(screen, screen.focus, value="*")),
+    (['type "Osaka"', "press tab"], lambda screen, _: setattr(screen, "focus", None)),
+    (['type "Osaka"', 'type "Kobe"'], lambda screen, _: setattr(screen, "focus", screen.found[3])),  # the page has sent it on
+    (['type "Osaka"', 'type "Kobe"'], _dialog),
+    (["press tab", 'type "7"'], _dialog),
+    (["press tab", 'type "7"'], lambda screen, _: setattr(screen, "focus", screen.found[1])),  # the field has kept the Tab
+    (["press tab", 'type "7"'], lambda screen, _: setattr(screen, "focus", screen.found[5])),  # on to a button
+])
+def test_keys_wait_as_ever_if_nothing_tells_that_the_page_has_taken_those_before(tmp_path, monkeypatch, windows, reply, then):
+    _done, waited, _llm = _fill_in(
+        tmp_path, monkeypatch, windows, ['click "City"', *reply], lambda screen, cmd: then(screen, cmd) if cmd.raw == reply[0] else None)
+    assert waited == [reply[1]]
+
+
+def test_a_dialog_that_takes_the_keyboard_right_after_the_text_gets_no_keys(tmp_path, monkeypatch, windows):
+    """The text is told a moment before it."""
+    def then(screen, cmd):
+        if cmd.raw == 'type "Osaka"':
+            answers = itertools.chain([screen.focus], itertools.repeat(_c("Search", 300, 300, id="dialog", kind="field")))
+            screen.focused = lambda **_: next(answers)
+
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"', 'type "Kobe"'], then)
+    assert waited == ['type "Kobe"']
+
+
+def test_a_text_that_was_there_already_does_not_tell_that_it_has_come(tmp_path, monkeypatch, windows):
+    page = [replace(c, value="Osaka") if c.id == "city" else c for c in _FORM_PAGE]
+    _done, waited, _llm = _fill_in(
+        tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"', "press tab"], page=page,
+        then=lambda screen, cmd: _becomes(screen, screen.focus, value="Osaka") if cmd.verb == "type" else None)
+    assert waited == ["press tab"]
+
+
+def test_an_arrow_in_a_date_has_to_move_on_first(tmp_path, monkeypatch, windows):
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "Age"', 'type "7"', "press right", 'type "8"'])
+    assert waited == ['type "8"']
+
+
+def test_keys_wait_as_ever_on_a_screen_that_other_tasks_use(tmp_path, monkeypatch, windows):
+    begin = SkyDiveRuntime.__init__
+    monkeypatch.setattr(SkyDiveRuntime, "__init__", lambda rt, *a, **k: (begin(rt, *a, **k), setattr(rt, "shares_screen", lambda: True))[0])
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"', 'click "News"'])
+    assert waited == ['type "Osaka"', 'click "News"']
+
+
+def test_after_two_tabs_nobody_knows_whether_both_have_been_taken(tmp_path, monkeypatch, windows):
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', "press tab", "press tab", 'type "Ja"'])
+    assert waited == ["press tab", 'type "Ja"']
+
+
+def test_a_date_is_typed_part_by_part_at_once(tmp_path, monkeypatch, windows):
+    parts = [_c(name, 105 + 50 * n, 102, 40, 20, kind="spinner", id=name) for n, name in enumerate(("year", "month", "day"))]
+    goes_to = {'click "Start"': 0, "press right": 1, 'type "05"': 2}
+    reply = ['click "Start"', 'type "2027"', "press right", 'type "05"', 'type "07"']
+    done, waited, _llm = _fill_in(
+        tmp_path, monkeypatch, windows, reply, lambda screen, cmd: cmd.raw.split(" #")[0] in goes_to and setattr(
+            screen, "focus", screen.found[goes_to[cmd.raw]]) if cmd.verb != "click" else setattr(screen, "focus", screen.found[0]),
+        page=[*parts, _c("Start", 100, 100, 200, kind="field", id="date")])
+    assert len(done) == 5 and not waited
+
+
+_COUNTRIES = [_c(name, 100, 330 + 30 * n, 80, 30, id=name, kind="listitem") for n, name in enumerate(("Japan", "Korea"))]
+_LIST = (25, 83, 45, 98)  # where it shows
+_LONG_FORM = [*_FORM_PAGE, _c("Terms", 100, 340, id="terms", kind="checkbox")]
+
+
+def _unfold(screen, options, told):
+    _becomes(screen, next(c for c in screen.found if c.id == "country"), state="expanded")
+    screen.found = [*options, *screen.found] if told else [*screen.found, *options]
+
+
+def _fold(screen):
+    screen.found = [c for c in screen.found if c.kind != "listitem"]
+    _becomes(screen, next(c for c in screen.found if c.id == "country"), state="", value="Korea")
+
+
+def _pick(tmp_path, monkeypatch, windows, reply, options=_COUNTRIES, late=0.0, opens='"Country"', closes=True, told=True):
+    """`_fill_in` with a combobox that unfolds its list over the field below it. `told`: that it lies there."""
+    timers = []
+
+    def then(screen, cmd):
+        def unfold():
+            _unfold(screen, options, told)
+            shows.append(_LIST)
+
+        if cmd.raw.endswith(opens):
+            timers.append(threading.Timer(late, unfold))
+            timers[0].start() if late else unfold()
+        elif cmd.raw.endswith('"Korea"') and closes:
+            _fold(screen)
+            shows.clear()
+
+    shows, still = [], _picture
+    monkeypatch.setattr(sys.modules[__name__], "_picture", lambda *boxes: still(*boxes, *shows))
+    done, waited, llm = _fill_in(tmp_path, monkeypatch, windows, reply, then, page=_LONG_FORM)
+    return done, waited, llm.prompts[1]
+
+
+@pytest.mark.parametrize("late", [0, 0.1])
+@pytest.mark.parametrize("reply, opens", [
+    (['click "News"', 'click "Country"', 'click "Korea"', 'click "Terms"', 'click "City"', 'type "Osaka"'], '"Country"'),
+    (['click "Country"', 'type "Ko"', 'click "Korea"', 'click "Terms"'], '"Ko"'),
+])
+def test_a_country_is_picked_from_its_list_as_soon_as_it_is_there(tmp_path, monkeypatch, windows, reply, opens, late):
+    monkeypatch.setattr(SkyDiveRuntime, "_comes_up", None)  # which looks at least twice
+    done, waited, _told = _pick(tmp_path, monkeypatch, windows, reply, opens=opens, late=late)
+    assert [d[0].split(" ", 2)[-1] for d in done] == [line.split(" ", 1)[1] for line in reply] and not waited
+    assert next(d[1] for d in done if "Korea" in d[0]) == {"x": 70, "y": 188}
+
+
+@pytest.mark.parametrize("options", [
+    [_COUNTRIES[0]],  # it never comes
+    [*_COUNTRIES, replace(_COUNTRIES[1], id="another", bounds=(100, 420, 80, 30))],
+    [replace(_COUNTRIES[1], kind="button")],
+])
+def test_what_is_no_single_option_is_looked_at_as_ever(tmp_path, monkeypatch, windows, options):
+    monkeypatch.setattr(runtime, "_COMES_UP_S", 0.3)
+    _done, waited, _told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'click "Korea"'], options)
+    assert waited == ['click "Korea"']
+
+
+def test_a_list_that_was_there_before_the_text_may_still_move(tmp_path, monkeypatch, windows):
+    reply = ['click "Country"', 'type "Ko"', 'click "Korea"']
+    _done, waited, _told = _pick(tmp_path, monkeypatch, windows, reply)
+    assert waited == ['click "Korea"']
+
+
+def test_an_option_that_still_moves_is_looked_at_as_ever(tmp_path, monkeypatch, windows):
+    looks, still = itertools.count(1), _picture
+    monkeypatch.setattr(sys.modules[__name__], "_picture", lambda *boxes: still(*boxes).point(lambda by, n=next(looks) % 7: by + 5 * n))
+    _done, waited, _told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'click "Korea"'])
+    assert waited == ['click "Korea"']
+
+
+def test_what_is_typed_into_a_combobox_goes_on_although_its_list_shows(tmp_path, monkeypatch, windows):
+    monkeypatch.setattr(sys.modules[__name__], "_LIST", _MANY)
+    done, waited, _told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'type "Ko"'])
+    assert len(done) == 2 and not waited
+
+
+def test_nothing_under_an_open_list_is_clicked(tmp_path, monkeypatch, windows):
+    """Under the words of an option Chrome tells what is behind them, so the click would pick that option."""
+    done, _waited, told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'click "Terms"', 'click "News"'], told=False)
+    assert len(done) == 1 and "a list that has unfolded lies over it" in told
+    done, _waited, _told = _pick(tmp_path / "b", monkeypatch, windows, ['click "Country"', 'click "City"'], told=False)
+    assert len(done) == 2
+
+
+@pytest.mark.parametrize("options", [[], _COUNTRIES])  # which lie somewhere else
+def test_a_button_that_only_lights_up_after_a_combobox_is_clicked(tmp_path, monkeypatch, windows, options):
+    monkeypatch.setattr(sys.modules[__name__], "_LIST", (50, 75, 70, 83))
+    done, _waited, _told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'type "Ja"', 'click "Go on"'], options=options, opens='"Ja"')
+    assert len(done) == 3
+
+
+def test_the_next_field_waits_until_the_list_over_it_has_closed(tmp_path, monkeypatch, windows):
+    _done, waited, _told = _pick(tmp_path, monkeypatch, windows, ['click "Country"', 'click "Korea"', 'click "Terms"'], closes=False, told=False)
+    assert waited == ['click "Terms"']
+
+
+def test_a_list_item_without_a_combobox_may_open_anything(tmp_path, monkeypatch, windows):
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "Japan"', 'click "City"'], page=[*_FORM_PAGE, _COUNTRIES[0]])
+    assert waited == ['click "City"']
+
+
+def test_a_place_is_not_clicked_at_once_after_a_button(tmp_path, monkeypatch, windows):
+    """What the model wants there may be on what that has brought up."""
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "Go on"', 'click "News"', "click 70 107"])
+    assert waited == ['click "News"', "click 70 107"]
+
+
+def test_nothing_follows_what_failed_in_a_form(tmp_path, monkeypatch, windows):
+    done, _waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Red"'], lambda _, cmd: ActionResult(command=cmd, ok=False, error="no"))
+    assert len(done) == 1
+
+
+def test_the_time_that_a_closer_look_took_is_not_waited_once_more(monkeypatch):
+    waits = []
+    monkeypatch.setattr(runtime.asyncio, "sleep", lambda s, sleep=asyncio.sleep: waits.append(s) or sleep(0))
+    rt = SimpleNamespace(cfg=SimpleNamespace(agent=AgentConfig(post_action_settle_ms=180)))
+    last, cmd = ActionResult(command=parse_action_line("click 1 1")), parse_action_line("click 2 2")
+    for ago in (0, 9):
+        asyncio.run(SkyDiveRuntime._breaks_off(rt, last, cmd, None, False, time.perf_counter() - ago))
+    assert 0.05 < waits[0] <= 0.1 and waits[1] < 0
+
+
+def _all(screen, **changed):
+    screen.found = [replace(c, **changed) for c in screen.found]
+
+
+@pytest.mark.parametrize("then, answers", [
+    (None, ()),  # the page may not have taken it yet
+    (lambda screen, _: screen.over.append(_c("Agree", 0, 0, 900, 700)), ("click",)),
+    (lambda screen, _: _all(screen, state="checked"), ("click",)),
+    (lambda screen, _: _all(screen, name="Newsletter for partners"), ("click",)),
+    (lambda screen, _: _all(screen, enabled=False), ("click",)),
+    (lambda screen, _: screen.found.clear(), ("click",)),
+    (lambda screen, _: setattr(screen, "front", 2), ("click",)),
+])
+def test_the_next_in_a_form_waits_unless_it_is_as_it_was(tmp_path, monkeypatch, windows, then, answers):
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Red"'], then or (lambda *_: None), answers=answers)
+    assert waited == ['click "Red"']
+
+
+def test_the_next_click_waits_until_what_was_typed_shows(tmp_path, monkeypatch, windows):
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"', 'click "News"'], answers=("click",))
+    assert waited == ['click "News"']
+
+
+@pytest.mark.parametrize("focus", ["news", None, "elsewhere"])
+def test_typing_waits_if_the_field_does_not_have_the_keyboard(tmp_path, monkeypatch, windows, focus):
+    def then(screen, cmd):
+        screen.focus = {"news": _FORM_PAGE[0], "elsewhere": replace(_FORM_PAGE[1], window=2)}.get(focus)
+
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"'], then)
+    assert waited == ['type "Osaka"']
+
+
+@pytest.mark.parametrize("late", [0.15, 9])
+def test_nothing_is_typed_into_another_field_of_the_form(tmp_path, monkeypatch, windows, late):
+    """The click has missed, or the page is busy and still has to hand the keyboard on."""
+    monkeypatch.setattr(runtime, "_BUSY_S", 0.4)
+
+    def then(screen, cmd):
+        at = time.perf_counter() + late
+        screen.focused = lambda **_: screen.found[3 if time.perf_counter() < at else 1]
+
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"'], then)
+    assert len(done) == 1 + (late < 1) and not waited
+
+
+def test_a_dialog_that_shows_but_has_no_keyboard_yet_is_waited_for(tmp_path, monkeypatch, windows):
+    def dialog(screen, cmd):
+        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_MANY))
+        screen.focus = screen.found[1]
+
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"'], dialog)
+    assert waited == ['type "Osaka"']
+
+
+def test_a_field_may_take_a_moment_to_get_the_keyboard(tmp_path, monkeypatch, windows):
+    def then(screen, cmd):
+        asked = []
+        screen.focused = lambda **_: asked.append(1) or (screen.found[1] if len(asked) > 2 else None)
+
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"'], then)
+    assert len(done) == 2 and not waited
+
+
+def test_a_form_that_has_shifted_is_read_once_more(tmp_path, monkeypatch, windows):
+    reads = []
+
+    def then(screen, cmd):
+        reads.append(len(screen.asked))
+        if "Red" in cmd.raw:
+            screen.found = [replace(c, bounds=(c.bounds[0], c.bounds[1] + 200 * (c.bounds[1] < 200), *c.bounds[2:])) for c in screen.found]
+
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ["click #3", "click #2", "click #1", 'type "Osaka"'], then, page=_FORM_PAGE[:4])
+    assert not waited and [d[1] for d in done[1:3]] == [{"x": 70, "y": 158}, {"x": 120, "y": 158}] and reads[:4] == [1, 2, 2, 2]
+
+
+@pytest.mark.parametrize("change", [{"name": "No news"}, {"state": "checked"}])
+def test_what_is_different_in_a_form_that_has_shifted_waits(tmp_path, monkeypatch, windows, change):
+    def then(screen, cmd):
+        if "Red" in cmd.raw:
+            screen.found = [replace(c, bounds=(c.bounds[0] + 300, *c.bounds[1:]), **change if c.name == "News" else {}) for c in screen.found]
+
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "Red"', 'click "City"', 'click "News"'], then)
+    assert waited == ['click "News"']
+
+
+def test_the_next_reply_goes_by_the_new_list(tmp_path, monkeypatch, windows):
+    def then(screen, cmd):
+        if "Red" in cmd.raw:
+            screen.found = [replace(c, bounds=(c.bounds[0] + 300, *c.bounds[1:])) for c in screen.found]
+        elif "News" in cmd.raw:
+            screen.found = [replace(c, state="checked" * (c.name == "News")) for c in screen.found]
+
+    done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "Red"', 'click "News"'], then, more=[['click "City"', 'click "News"']])
+    assert len(done) == 4 and not waited
+
+
+def test_nothing_in_a_form_is_clicked_while_it_glides_or_a_dialog_fades_in(tmp_path, monkeypatch, windows):
+    looks, still = itertools.count(1), _picture
+    monkeypatch.setattr(sys.modules[__name__], "_picture", lambda *boxes: still(*boxes).point(lambda by, n=next(looks) % 7: by - 5 * n))
+    _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Red"'])
+    assert waited == ['click "Red"']
+
+
+def test_a_slow_answer_of_windows_is_not_trusted(tmp_path, monkeypatch, windows):
+    """Something has come up while it was on its way."""
+    def then(screen, cmd):
+        asked = []
+
+        def at(x, y, **_more):
+            said = _Windows.at(screen, x, y)
+            asked.append(1)
+            if len(asked) == 2:
+                time.sleep(0.1)
+                screen.over.append(_c("Agree", 0, 0, 900, 700))
+            return said
+
+        screen.at = at
+
+    done, _waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Red"'], then)
+    assert len(done) == 1
+
+
+@pytest.mark.parametrize("left", [True, False])
+def test_what_goes_away_at_the_last_moment_is_looked_for_again(tmp_path, monkeypatch, windows, left):
+    def then(screen, cmd):
+        if "Red" in cmd.raw and cmd.on:  # as the last look at it says, which only the session has
+            screen.found = [replace(c, bounds=(c.bounds[0] + 100, *c.bounds[1:])) for c in screen.found if left or c.name != "Red"]
+            return ActionResult(command=cmd, ok=False, error=risky.GONE)
+
+    done, waited, llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Red"'], then)
+    assert not waited and [d[1] for d in done[1:]] == [{"x": 70, "y": 108}, {"x": 120, "y": 108}][:1 + left]
+    assert ("nothing was clicked: it is gone" in str(llm.asked)) != left
+
+
+def test_a_place_does_not_follow_a_new_name_in_a_form(tmp_path, monkeypatch, windows):
+    """The model has not seen what else that has brought."""
+    def then(screen, cmd):
+        if "News" in cmd.raw:
+            screen.found = [*screen.found, _c("Late", 500, 100, kind="checkbox", id="late")]
+
+    done, _waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "News"', 'click "Late"', "click 70 107"], then)
+    assert len(done) == 2
+
+
+def test_the_picture_after_a_quick_reply_waits_for_what_its_last_click_does(monkeypatch):
+    """What the one before it does late must not be taken for that."""
+    waits, sleep = [], asyncio.sleep
+    monkeypatch.setattr(runtime, "_CLICK_QUIET_S", 0)
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor: _picture(_MANY))
+    rt = SimpleNamespace(cfg=SimpleNamespace(agent=AgentConfig(post_action_settle_ms=180)), _looked=_picture(), looks_at=None)
+    monkeypatch.setattr(runtime.asyncio, "sleep", lambda s: waits.append(s) or sleep(0))
+    asyncio.run(SkyDiveRuntime._wait_for_click_result(rt, rt._looked))
+    assert waits == [0.18]
 
 
 def test_only_what_follows_something_is_waited_for(tmp_path, monkeypatch, windows):

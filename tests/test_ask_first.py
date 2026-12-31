@@ -452,6 +452,33 @@ def test_yes_and_no_on_the_card(app):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("now, goes", [({}, True), ({"bounds": (0, 0, 50, 50)}, True), ({"id": "2"}, False), ({"name": "삭제"}, False), ({"enabled": False}, False)])
+def test_nothing_is_clicked_that_has_come_up_since_the_last_look(app, pc, now, goes):
+    """Neither is the user asked about it."""
+    meant = control("button", "다음")
+    pc.at = replace(meant, **now)
+    done = asyncio.run(app._wire_executor.execute(replace(parse_action_line("click 5 5"), on=meant), app.latest_app_frame))
+    assert (done.ok, done.error, len(app.carried)) == ((True, None, 1) if goes else (False, risky.GONE, 0)) and app.question is None
+
+
+def test_the_question_is_kept_for_the_second_try_and_the_yes_for_a_button_drawn_anew(app, pc):
+    async def run():
+        meant = control("button", "차단")
+        await do(app, 'confirm "민수를 차단할까요?"')
+        pc.at, click = replace(meant, id="2"), replace(parse_action_line("click 5 5"), on=meant)
+        assert (await app._wire_executor.execute(click, app.latest_app_frame)).error == risky.GONE and app.question is None
+        pc.at = meant
+        task = asyncio.create_task(app._wire_executor.execute(click, app.latest_app_frame))
+        async with asyncio.timeout(3):
+            while app.question is None:
+                await asyncio.sleep(0.005)
+        pc.at = replace(meant, id="3")
+        await client(app, "confirm.reply", confirm_id=app.question.id, approved=True)
+        assert (await task).ok and app.carried == ["click 5 5"]
+
+    asyncio.run(run())
+
+
 def test_nobody_answers(app, monkeypatch):
     monkeypatch.setattr(skydive_session, "_ANSWER_S", 0.05)
     done = asyncio.run(do(app))

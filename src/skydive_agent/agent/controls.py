@@ -187,8 +187,10 @@ def find(control: Control, is_own: Callable[[int], bool]) -> Control | str:
         if here is None:
             return "it is gone, or far down in a long list: use `click X Y`" if isinstance(everything, Part) else "it is gone"
         # A window of another task steps aside when it is this one's turn
-        if uia.now(here, budget_s=READ_S) is None and ((over := uia.at(*here.center)) is None or is_own(over.window)):
+        again = uia.now(here, budget_s=READ_S)
+        if again is None and ((over := uia.at(*here.center)) is None or is_own(over.window)):
             return "something else lies over the middle of it: use `click X Y`, or close that first"
+        here = again or here  # it may just have moved
     if label(here.name) != label(control.name):
         return f'it is called "{label(here.name)}" now'
     if not here.enabled:
