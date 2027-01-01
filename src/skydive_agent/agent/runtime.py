@@ -2869,7 +2869,7 @@ class SkyDiveRuntime:
 
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
-                    await self._emit("reflection.started", step=step)
+                    await self._emit("reflection.started", step=step, finished=fast_emitted_done)
                     report = await self.reflector.evaluate(
                         goal=goal,
                         step=step,

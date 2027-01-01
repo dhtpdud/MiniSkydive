@@ -709,7 +709,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
         self.status_label = lbl
         low = (label or lbl).lower()
-        is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
+        is_work = low in ("working", "action", "thinking", "planning", "checking", "search", "tool")
         if getattr(self, "_rich_ui", False):
             # Backend phases such as "Opening" still belong to a running task.
             self._backend_working = is_work

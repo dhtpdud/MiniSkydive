@@ -628,6 +628,36 @@ def test_thoughts_reach_the_client_and_only_the_planners_are_kept_with_the_task(
     assert steps == [("press", "ctrl+s"), ("say", ""), ("done", "")]
 
 
+@pytest.mark.parametrize("mode", ["deep", "normal"])
+def test_the_bar_says_checking_once_the_model_is_done_and_planning_before(tmp_path, mode):
+    """Also after the check has looked something up."""
+    acts = ["escalate \"what next?\"\n", 'done "saved"\n']
+    plans = ["it is saved already", "run_bash echo hi", ""]
+
+    class LLM(StubLLM):
+        async def stream_fast_action(self, messages):
+            yield acts.pop(0)
+
+        stream_deep_action = stream_fast_action
+
+        async def reflect_low_thinking(self, messages):
+            plan = plans.pop(0)
+            return LLMCallResult(content=json.dumps({"task_completed": not plan, "should_continue": bool(plan), "next_action_plan": plan}))
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(dry_run=True, mode=mode, reflect_mode="always", auto_capture_screen=False))
+    cfg.context.runs_dir = str(tmp_path)
+    session = SkydiveAppSession(AsyncMock(), SkyDiveRuntime(cfg, llm=LLM(), asr=MockASR()))
+    shown = []
+
+    async def run():
+        session.runtime.on_event(lambda ev: shown.append(session.status_detail) if ev.type.startswith(("reflection.", "bash.")) else None)
+        await session.runtime.submit_text("Save it", source="text", wait=True)
+
+    asyncio.run(run())
+    assert not acts and not plans
+    assert shown == ["Planning", "Action", "Checking", "Tool", "Checking", "Checking"]
+
+
 def test_assistant_popup_say_reply_without_gui_clicks(tmp_path):
     class SayOnlyLLM:
         def __init__(self):
