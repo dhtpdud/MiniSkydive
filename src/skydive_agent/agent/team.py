@@ -30,8 +30,6 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .runtime import _OVERLAY_VERBS, SkyDiveRuntime
 
 _MAX_JOBS = 12  # In one order, unless more agents are allowed
-_MAX_STEPS = 80
-_JOB_S = 30 * 60
 _SETTLE_MS = 600  # Nobody watches, and a page that is still loading costs a whole model call
 _ORDER = """You work in the background, out of the user's sight, and other agents may do so too. Nobody watches and nobody can answer. The picture is empty until you open something. What you `say` is your report: end with ONE `say "..."` that holds the whole answer (facts, numbers, links, where a file was saved), in the language of the job, then `done`.
 - Web pages: `open_url`. They open in a hidden browser of your own, where the user is not signed in. It shows only the page, without address bar, tabs or menus, and you are told the address. `press alt+left` goes back, `press ctrl+w` closes a page that opened on top of another. Downloads go to {folder}
@@ -175,7 +173,6 @@ class _Helper(SkyDiveRuntime):
         cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
         cfg.agent.read_controls = False  # those are the windows of the user's screen
-        cfg.agent.max_steps_per_task = _MAX_STEPS
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
         self._team = team
         # One level down, where the desktop's memory does not look for earlier sessions
@@ -412,14 +409,11 @@ class AgentTeam:
                     helper = _Helper(self._owner, self, name, mode)
                     self.helpers.add(helper)
                     helper.on_event(listen)
-                    async with asyncio.timeout(_JOB_S):
-                        result = await helper.work(task)
+                    result = await helper.work(task)
                     outcome = result["status"]
                     last = result.get("last_reflection") or {}
                     if outcome != "completed":
                         said.append(str(result.get("error") or last.get("next_action_plan") or ""))
-                except TimeoutError:
-                    outcome = f"not finished within {_JOB_S // 60} minutes"
                 except Exception as exc:  # One helper's trouble is part of the report, not the end of the others
                     outcome = f"failed: {exc}"
                 finally:

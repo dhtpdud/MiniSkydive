@@ -774,6 +774,7 @@ def test_a_sub_agent_uses_the_ais_of_its_mode_and_their_keys_only(tmp_path, monk
             rt.llm = main
             helper = _Helper(rt, AgentTeam(_Screen(), _NoWeb(), rt, None), "helper-1", light)
             assert (helper.cfg.agent.mode, helper.cfg.llm.fast) == ("deep", None)
+            assert helper.cfg.agent.max_steps_per_task == rt.cfg.agent.max_steps_per_task == float("inf")  # no limit of its own
             assert "Be brief." in helper.memory.system_prompt and "Ask first." not in helper.memory.system_prompt
             rt.cfg.agent.profiles, rt.cfg.llm.model = [], "changed"  # the user saves other settings meanwhile
             assert await use(helper.llm) == "BB" and not a.requests
