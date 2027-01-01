@@ -1,8 +1,8 @@
 """Plays games in which a bar fills up before each moment that counts, and which key is right depends on what happens then.
 
 A model sees what happens, but answers a second or more too late. So the moments are found here, from the bars alone: `Bars` tells
-when one is full. What happens then is recognised by `Kinds`, which compares it with what happened at earlier moments. Only for
-what it does not know yet is the model asked, and it learns from the answer.
+when one is full. What happens then is recognised by `Kinds`, which compares it with what happened at earlier moments. The model is
+asked during each bar what it leads up to, for what is not surely recognised, and afterwards for what is still to be learned.
 """
 from __future__ import annotations
 
@@ -459,7 +459,7 @@ class Player:
         if moment.guess and moment.alike >= sure:
             self._hit(moment, moment.guess, f"like {moment.alike:.2f}")
         elif told in self._keys and not moment.crowded:
-            self._hit(moment, told, "told before")
+            self._hit(moment, told, f"told before, looks like {moment.guess} {moment.alike:.2f}")
         elif moment.guess and moment.alike >= perhaps and (late > _WAITS or moment.early is None or told):
             self._hit(moment, moment.guess, f"perhaps like {moment.alike:.2f}")
         elif told in self._keys and late > _WAITS:
