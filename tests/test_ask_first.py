@@ -592,6 +592,37 @@ def test_the_ai_never_operates_miniskydive_itself(own, pc, asks):
     asyncio.run(run())
 
 
+def test_no_click_goes_to_the_picture_of_the_ais_own_screen(app, pc, monkeypatch):
+    """Two that the AI sent there did nothing, and it was told that they were done. The window's own buttons and title bar still work."""
+    app.runtime.agents, app.client_capabilities = SimpleNamespace(screen=SimpleNamespace(viewer=NOTES)), {"confirm", "rhythm"}
+    hit, names = [0], {NOTES: "IHWindowClass", CHAT: "WindowsForms10.Window.8.app.0", SHOP: "Chrome_WidgetWin_1"}
+    monkeypatch.setattr(risky.win, "_get_uipi_dlls", lambda: (None, None, SimpleNamespace(WindowFromPoint=lambda _: hit[0]), None, False))
+    monkeypatch.setattr(risky, "_class", names.get)
+    monkeypatch.setattr(uia, "_pid", lambda window: NOTES if window != SHOP else SHOP)
+    pc.at = control("text")
+
+    async def run():
+        for hit[0], error in ((NOTES, risky.THEIRS), (CHAT, None), (SHOP, None)):
+            assert (await do(app, "click 5 5")).error == (await do(app, "tune space 5 5")).error == error
+        assert app.carried == ["click 5 5", "tune space 5 5"] * 2
+        hit[0] = NOTES
+        assert (await do(app, "mouse_up 5 5")).ok  # or the button would stay down
+        hit[0], app.runtime.agents.screen.viewer = NOTES, 0  # it is not on
+        assert (await do(app, "click 5 5")).ok
+
+    asyncio.run(run())
+
+
+def test_the_click_that_starts_a_game_is_asked_about_like_any_other(app, pc):
+    async def run():
+        task, question = await asked(app, "tune space 5 5")
+        assert app.carried == []
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
+        assert not (await task).ok and app.carried == []
+
+    asyncio.run(run())
+
+
 def test_the_card_over_the_button_is_gone_before_the_click(own, pc, monkeypatch):
     """A said yes gets there before the app has closed it."""
     async def run():

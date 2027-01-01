@@ -1128,9 +1128,10 @@ def test_a_reply_of_several_commands_is_carried_out_in_order(monkeypatch, tmp_pa
     ["click 10 10", 'rhythm 90 860 d=410 f=470'],  # the click starts the song
     ["click 10 10", "track"],
     ["click 10 10", "bridge"],
+    ["click 10 10", "tune space"],
     ["stroke 10 10 90 90", "circle 50 50 20", "stroke 10 90 90 10"],
     ["mouse_down 10 10", "move 50 50", "move 90 90", "mouse_up 90 90"],
-], ids=["scroll", "game", "rhythm", "shells", "bridges", "drawing", "held"])
+], ids=["scroll", "game", "rhythm", "shells", "bridges", "tune", "drawing", "held"])
 def test_what_changes_the_screen_all_the_time_is_carried_out_to_its_end(monkeypatch, tmp_path, reply):
     ran, seen = _carry_out(monkeypatch, tmp_path, "\n".join(reply), changes=reply)
     assert ran == reply and "NOT carried out" not in seen

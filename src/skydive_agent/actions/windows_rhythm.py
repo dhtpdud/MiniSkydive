@@ -1,4 +1,4 @@
-"""Eyes and hands for `rhythm.py`, `osu.py`, `track.py` and `bridge.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
+"""Eyes, ears and hands for `rhythm.py`, `osu.py`, `track.py`, `bridge.py` and `tune.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
 
 It reads one line of JSON from stdin, plays until the song or game is over or stdin is closed, and prints `done` or what went wrong.
 By hand: `python -m skydive_agent.actions.windows_rhythm bridge "PART OF THE WINDOW'S TITLE"`, or `track`. It waits until that
@@ -9,12 +9,14 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import sys
 import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from ctypes import wintypes
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -23,6 +25,7 @@ from .bridge import Player
 from .osu import find_beatmap, play_osu, read_beatmap
 from .rhythm import play_lanes
 from .track import WIDTH, Box, play_shells
+from .tune import play_tune
 from .windows_executor import (
     MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN,
@@ -87,7 +90,8 @@ def play(song: dict[str, Any], stop: threading.Event) -> None:
     def alive() -> bool:
         return not stop.is_set() and user32.GetForegroundWindow() == song["game"]  # or it would type elsewhere
 
-    (_play_circles if "map" in song else _play_shells if "track" in song else _play_bridges if "bridge" in song else _play_lanes)(song, alive)
+    (_play_circles if "map" in song else _play_shells if "track" in song else _play_bridges if "bridge" in song
+     else _play_tune if "tune" in song else _play_lanes)(song, alive)
     if not stop.is_set() and user32.GetForegroundWindow() != song["game"]:
         raise RuntimeError("stopped playing: another window came to the front")
 
@@ -209,6 +213,36 @@ def _play_circles(song: dict[str, Any], alive: Callable[[], bool]) -> None:
         play_osu(beatmap, size, region.read, send, alive, lead_s=_lead_s(region, song))
     finally:
         region.close()
+
+
+def _play_tune(song: dict[str, Any], alive: Callable[[], bool]) -> None:
+    sys.path.append(str(Path(__file__).parents[3]))
+    from windows.played_sound import PlayedSound
+
+    hands, pieces = WindowsExecutor(), queue.SimpleQueue()
+
+    def read() -> list[tuple[float, bytes]]:
+        return [pieces.get() for _ in range(pieces.qsize())]
+
+    def press() -> None:
+        hands._send_inputs([hands._vk_input(song["tune"])])
+        time.sleep(0.035)
+        hands._send_inputs([hands._vk_input(song["tune"], up=True)])
+
+    sound = PlayedSound(lambda at, pcm: pieces.put((at, pcm)))
+    try:
+        if not sound.open.wait(3.0):
+            raise RuntimeError("what this PC plays cannot be heard now")
+        if "start" in song:  # only now, as the first note may follow at once
+            hands._move_abs(*song["start"])
+            time.sleep(0.01)
+            hands._send_inputs([hands._mouse_input(MOUSEEVENTF_LEFTDOWN), hands._mouse_input(MOUSEEVENTF_LEFTUP)])
+            until = time.monotonic() + 1.0
+            while not alive() and time.monotonic() < until:
+                time.sleep(0.01)
+        play_tune(read, press, alive)
+    finally:
+        sound.close()
 
 
 def _by_hand(what: str, title: str) -> None:

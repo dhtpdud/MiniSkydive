@@ -291,6 +291,49 @@ def test_the_windows_of_others_are_grey_and_out_of_reach():
     asyncio.run(run())
 
 
+def test_an_agent_that_is_stopped_ends_the_game_it_plays():
+    """It goes on for minutes, and nobody else there could do anything meanwhile."""
+    async def run():
+        desk, hands, room = _room()
+        for name in "ab":
+            await room.act(name, _cmd("open_app", text=name), None)
+        told = asyncio.Event()
+
+        async def play(cmd, frame):
+            await told.wait()
+            return ActionResult(cmd)
+
+        hands.execute, hands.let_go = play, told.set
+        playing = asyncio.create_task(room.act("a", _cmd("rhythm", tune="space"), FRAME))
+        await asyncio.sleep(0.05)
+        other = asyncio.create_task(room.leave("b"))
+        await asyncio.sleep(0.05)
+        assert not told.is_set()  # that one had nothing to do with it
+        await asyncio.wait_for(asyncio.gather(room.leave("a"), other), 2)
+        assert playing.done()
+
+    asyncio.run(run())
+
+
+def test_who_waits_while_another_agent_plays_is_not_given_up(monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent_screen._ANSWER_S", 0.1)
+
+    async def run():
+        screen = AgentScreen(0, lambda: None)
+
+        class Worker:
+            @staticmethod
+            async def send_json(msg):
+                asyncio.get_running_loop().call_later(0.3, lambda: screen._answers[msg["id"]].set_result({"ok": True}))
+
+        screen._worker = Worker
+        assert await asyncio.gather(screen.call("act", takes_s=1.0), screen.call("act")) == [{"ok": True}] * 2
+        with pytest.raises(ScreenGone):
+            await screen.call("act")
+
+    asyncio.run(run())
+
+
 def test_a_program_that_opens_only_once_is_not_taken_from_the_other_agent():
     async def run():
         desk, hands, room = _room()

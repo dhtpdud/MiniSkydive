@@ -62,15 +62,17 @@ class PlayedSound:
     """Until it is closed, calls `on_sound(when, pcm16)` and `on_picture(when, frame)` from threads of its own.
 
     `when` is in seconds since 1970, to the millisecond: when the first sample was played, or the screen was first seen to look like that.
-    `look` takes a picture of the screen.
+    `look` takes a picture of the screen; without it there are none. `open` is set once it can hear.
     """
 
-    def __init__(self, on_sound: Callable[[float, bytes], None], on_picture: Callable[[float, ScreenFrame], None], look: Callable[[], ScreenFrame]):
+    def __init__(self, on_sound: Callable[[float, bytes], None], on_picture: Callable[[float, ScreenFrame], None] | None = None,
+                 look: Callable[[], ScreenFrame] | None = None):
+        self.open = threading.Event()
         self._on_sound, self._on_picture, self._look = on_sound, on_picture, look
         self._stop = threading.Event()
         self._loud_at = -_RECENT_S  # when something was last heard
         self._epoch = time.time() - time.perf_counter()  # one for both, so that they keep their distance to the millisecond
-        for run in (self._hear, self._watch):
+        for run in (self._hear, self._watch) if look else (self._hear,):
             threading.Thread(target=run, name=f"played-{run.__name__}", daemon=True).start()
 
     def close(self) -> None:
@@ -99,7 +101,9 @@ class PlayedSound:
             enumerator = _enumerator(refs)
             if not (ident := _default(enumerator, 0)):
                 return
-            self._pass_on(_Capture(refs, _device(refs, enumerator, ident), playing=True), lambda: _default(enumerator, 0) == ident)
+            output = _Capture(refs, _device(refs, enumerator, ident), playing=True)
+            self.open.set()
+            self._pass_on(output, lambda: _default(enumerator, 0) == ident)
         finally:
             refs.close()
 

@@ -630,6 +630,10 @@ class _FakeWin32Env:
                         })
                 return count
 
+            def MapVirtualKeyW(self, vk: int, kind: int) -> int:
+                assert kind == 4
+                return {0x20: 0x39, 0xAD: 0xE020, 0x2C: 0x54}.get(vk, 1)
+
             def GetAsyncKeyState(self, vk: int) -> int:
                 if vk == 0x1B:
                     env.esc_polls += 1
@@ -818,6 +822,11 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
     ctrl_downs = [e for e in fake.sent_inputs if e["type"] == "key" and e["vk"] == 0x11 and not (e["flags"] & KEYEVENTF_KEYUP)]
     ctrl_ups = [e for e in fake.sent_inputs if e["type"] == "key" and e["vk"] == 0x11 and (e["flags"] & KEYEVENTF_KEYUP)]
     assert len(ctrl_downs) == len(ctrl_ups) == 1
+
+    # A key comes with its place on the keyboard, which web games go by. The mute key has none without its prefix, and PrintScreen would be the one with Alt
+    fake.sent_inputs.clear()
+    ex._send_inputs([ex._vk_input(0x20), ex._vk_input(0xAD), ex._vk_input(0x2C)])
+    assert [e["scan"] for e in fake.sent_inputs] == [0x39, 0, 0]
 
     # 3. Test Windows GlobalEscMonitor: synthetic Esc ignored, physical single & double Esc detected!
     esc_events: list[bool] = []

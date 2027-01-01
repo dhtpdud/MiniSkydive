@@ -271,6 +271,7 @@ class Room:
         self._last: str | None = None  # whose turn it was
         self._free = asyncio.Condition()
         self._busy = False
+        self._whose: str | None = None  # turn it is, while `_busy`
         # The agent that left a menu open or a button held down goes first until then
         self._keeper: str | None = None
         self._keep_until = self._keep_end = 0.0
@@ -290,7 +291,7 @@ class Room:
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(wait_s):
                         await self._free.wait()
-            self._busy = True
+            self._busy, self._whose = True, agent
         try:
             if agent in self._gone:
                 raise RuntimeError("this agent has been stopped")
@@ -472,6 +473,8 @@ class Room:
             ears.close()
         if self._keeper == agent:
             self._keep_until = 0.0
+        if self._busy and self._whose == agent:
+            self.hands.let_go()  # of a game that it still plays
         async with self.turn(None):
             self._owner = {h: None if a == agent else a for h, a in self._owner.items()}
             self._copied.pop(agent, None)
