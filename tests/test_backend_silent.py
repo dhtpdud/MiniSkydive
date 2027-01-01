@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import math
 import queue
@@ -121,7 +122,7 @@ def test_a_slow_backend_is_not_reported(backend, monkeypatch):
 
     def ask(url, timeout):
         try:
-            answer = opener.open(url, timeout=timeout)
+            answer = io.BytesIO(opener.open(url, timeout=timeout).read())  # it can also stand still in the middle of an answer
         except Exception as exc:
             asked.put(type(exc))
             raise
@@ -147,7 +148,7 @@ def test_a_slow_backend_is_not_reported(backend, monkeypatch):
 def test_what_counts_as_silence(monkeypatch):
     late, late_to_connect = TimeoutError(), urllib.error.URLError(TimeoutError())
     gone = urllib.error.URLError(ConnectionRefusedError())
-    client = _client()
+    client, answered = _client(), Mock()
     answers = [None, late, None,  # the PC slept while one was on its way
                gone, gone, gone, None,  # not started yet, or it has ended: the bar says "reconnecting"
                late, late_to_connect, late, gone, None]  # it hangs, and is ended and started again
@@ -158,12 +159,13 @@ def test_what_counts_as_silence(monkeypatch):
             client.stop_flag.set()
         if answer:
             raise answer
-        return Mock()
+        return answered
 
     monkeypatch.setattr(miniskydive_win, "_NO_PROXY_OPENER", SimpleNamespace(open=ask))
     watch = _watch(client, monkeypatch, 0, 1)
     watch.join(5)
     assert not answers and list(client.ui_queue.queue) == [("silent", True), ("silent", False)]
+    answered.read.assert_called()  # closed unread, it is cut off, and the backend may never quit
 
 
 def test_the_questions_of_the_bar_do_not_fill_the_log(monkeypatch, capsys):
@@ -183,3 +185,33 @@ def test_the_questions_of_the_bar_do_not_fill_the_log(monkeypatch, capsys):
     cli.main(["serve", "--port", "1"])
     out = capsys.readouterr().out
     assert "GET /v1/config" not in out and "POST /v1/config" in out and "GET /health" in out
+
+
+def test_the_server_ends_although_python_waits_for_a_lost_connection(monkeypatch):
+    """Seen on 2027-01-01: the app was closed, and its backend stayed in `Server.wait_closed`."""
+    ended = []
+
+    async def app(scope, receive, send):
+        assert scope["type"] == "lifespan"
+        for step in ("startup", "shutdown"):
+            await receive()
+            await send({"type": f"lifespan.{step}.complete"})
+        ended.append(True)  # here the agents and their screen are stopped
+
+    async def for_ever(_server):
+        await asyncio.Event().wait()
+
+    async def serve(given):
+        assert 0 < given["timeout_graceful_shutdown"] <= 5
+        server = uvicorn.Server(uvicorn.Config(app, **{**given, "port": 0, "timeout_graceful_shutdown": 0.1, "log_config": None}))
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        server.should_exit = True
+        await asyncio.wait_for(serving, 5)
+
+    monkeypatch.setattr("skydive_agent.api.server.create_app", lambda _cfg: None)
+    monkeypatch.setattr(asyncio.base_events.Server, "wait_closed", for_ever)
+    monkeypatch.setattr(uvicorn, "run", lambda _app, **given: asyncio.run(serve(given)))
+    cli.main(["serve"])
+    assert ended

@@ -786,6 +786,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         )
         try:
             with _NO_PROXY_OPENER.open(req, timeout=1.2) as resp:
+                resp.read()  # as in `_watch_backend`
                 return int(getattr(resp, "status", 200)) == 200
         except Exception as exc:
             print(f"[WIN-QUIT] Backend shutdown notice: {exc}", flush=True)
@@ -1587,7 +1588,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         missed = 0
         while not self.stop_flag.wait(_ASK_EVERY_S):
             try:
-                _NO_PROXY_OPENER.open(f"{self._http_base()}/v1/config", timeout=_ANSWER_WITHIN_S).close()
+                # Read to the end: closing before that cuts the connection off, and the backend may then never quit
+                _NO_PROXY_OPENER.open(f"{self._http_base()}/v1/config", timeout=_ANSWER_WITHIN_S).read()
             except Exception as exc:
                 if isinstance(getattr(exc, "reason", exc), TimeoutError):  # else it has ended, which `_network_main` shows
                     missed += 1
