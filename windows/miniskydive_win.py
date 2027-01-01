@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import ctypes
 import functools
 import io
@@ -56,6 +57,7 @@ from skydive_agent.types import ScreenFrame
 if __package__:
     from . import ui_ink, ui_text
     from .echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
+    from .played_sound import PlayedSound
     from .ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from .ui_glass import motion_enabled
     from .ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
@@ -67,6 +69,7 @@ else:
     import ui_ink
     import ui_text
     from echo_cancel import DEFAULT_OUTPUT, RATE as ECHO_FREE_RATE, EchoCancelledMic
+    from played_sound import PlayedSound
     from ui_components import RichWindowsUIMixin, brain_modes, first_modes
     from ui_glass import motion_enabled
     from ui_i18n import STRINGS, agent_window_texts, limit_texts, resolve_language, tr
@@ -1800,6 +1803,52 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     self.ui_queue.put(("say", tr(resolve_language(self.ui_language_pref), "msg_mic_unavailable")))
                                 await asyncio.sleep(2.0)
 
+                    async def played_loop() -> None:
+                        """What this PC plays, with the screen at that time, while the brain asks for it. Apart from the microphone: it is not the user."""
+                        loop = asyncio.get_running_loop()
+                        url = f"{self.ws_url.rsplit('/', 1)[0]}/played?pid={os.getpid()}"
+
+                        def look() -> ScreenFrame:
+                            return capture_windows_screen(
+                                max_edge=960, jpeg_quality=self.jpeg_quality, bounds=self._bar_monitor(),
+                                hide_secrets=getattr(self, "hide_secrets", True),
+                            )
+
+                        async def send(played: Any, pieces: asyncio.Queue[tuple[int, float, Any]]) -> None:
+                            bounds = None
+                            while True:
+                                kind, at, piece = await pieces.get()
+                                if isinstance(piece, ScreenFrame):
+                                    if piece.bounds != bounds:
+                                        bounds = piece.bounds
+                                        await played.send(json.dumps({"bounds": bounds}))
+                                    piece = piece.jpeg_bytes
+                                await played.send(MEDIA_HEADER.pack(kind, at, 0) + piece)
+
+                        while not self.stop_flag.is_set():
+                            with contextlib.suppress(OSError, websockets.WebSocketException):
+                                async with websockets.connect(url) as played:
+                                    pieces: asyncio.Queue[tuple[int, float, Any]] = asyncio.Queue(maxsize=3000)  # half a minute
+
+                                    def put(kind: int, at: float, piece: Any) -> None:
+                                        with contextlib.suppress(RuntimeError):  # the loop has just been closed
+                                            loop.call_soon_threadsafe(_keep_newest, pieces, (kind, at, piece))
+
+                                    sending = asyncio.create_task(send(played, pieces))
+                                    source: PlayedSound | None = None
+                                    try:
+                                        async for message in played:
+                                            if source is not None:
+                                                source.close()
+                                            listen = json.loads(message)["listen"]
+                                            source = PlayedSound(functools.partial(put, 2), functools.partial(put, 1), look) if listen else None
+                                    finally:
+                                        if source is not None:
+                                            source.close()
+                                        sending.cancel()
+                                        await asyncio.gather(sending, return_exceptions=True)
+                            await asyncio.sleep(2.0)
+
                     # Apart from the messages below, so that a song or a long `press` can still be cancelled
                     commands: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue()
                     cancelled: set[str] = set()
@@ -1847,6 +1896,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         asyncio.create_task(sender_loop()),
                         asyncio.create_task(screen_loop()),
                         asyncio.create_task(mic_loop()),
+                        asyncio.create_task(played_loop()),
                         asyncio.create_task(command_loop()),
                     ]
                     try:
