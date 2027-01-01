@@ -1723,3 +1723,52 @@ def test_stop_in_the_task_list_ends_only_that_task_while_others_run():
     client.tasks_history[0]["state"] = "stopped"
     client._stop_task(client.tasks_history[1])
     client._on_stop_clicked.assert_called_once()
+
+
+def test_the_list_shows_what_each_sub_agent_does_and_for_how_long(monkeypatch):
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client._post_net, client._on_stop_clicked, client.ui_language_pref = Mock(), Mock(), "ko"
+    client.tasks_history = [{"task_id": "s/2", "title": "b", "state": "done", "notes": []},
+                            {"task_id": "s/1", "title": "a", "state": "done", "notes": []}]
+    monkeypatch.setattr(ui_components.time, "monotonic", lambda: 10_000.0)
+    job = {"id": "helper-1", "job": "벤치 반복", "task_id": "s/1", "agent": ""}
+    client._show_helpers([{**job, "seconds": 0.0}, {**job, "id": "helper-2", "seconds": None}])
+    b, a = client.tasks_history
+    assert client._is_running(a) and not client._is_running(b)  # its card is closed, but the work is not done
+    assert [client._worked_for(h) for h in client._helpers_of(a)] == ["방금 시작", "대기 중"]
+    assert client._count(client.helpers) == "하위 에이전트 1개 · 대기 1개" and client._count(client.helpers[:1]) == "하위 에이전트 1개"
+    for now, text in ((10_061, "1분째"), (13_599, "59분째"), (10_000 + 2 * 3600 + 300, "2시간 5분째")):
+        monkeypatch.setattr(ui_components.time, "monotonic", lambda now=now: float(now))
+        assert client._worked_for(client.helpers[0]) == text
+
+    client._stop_task(a)
+    client._on_stop_clicked.assert_called_once()
+    b["state"] = "active"
+    client._stop_task(a)  # only the sub-agents of that one
+    client._post_net.assert_called_once_with("json", {"type": "task.dismiss", "data": {"task_id": "1"}})
+
+    client._show_helpers([{**job, "task_id": "s/0", "seconds": 1.0}])  # its task is not in the list any more
+    assert client.tasks_history[0]["title"] == "벤치 반복" and client._is_running(client.tasks_history[0])
+    assert client.tasks_history[0]["began"] == client.helpers[0]["began"]
+    client._end_stale_tasks()
+    assert not client.helpers and not any(map(client._is_running, client.tasks_history))
+
+
+def test_a_running_task_has_the_name_of_its_agent_and_a_clock_of_its_own(monkeypatch):
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.tasks_history, client.ui_language_pref = [], "ko"
+
+    def at(minutes, **card):
+        monkeypatch.setattr(ui_components.time, "monotonic", lambda: 1000.0 + 60 * minutes)
+        client._record_task("벤치", task_id="s/1", **card)
+        return client._worked_for(client.tasks_history[0])
+
+    assert at(0, agent="Solo") == "방금 시작" and at(5, notes=["x"]) == "5분째"  # a note does not start it again
+    assert client.tasks_history[0]["agent"] == "Solo"
+    client.helpers = [{"task_id": "s/1"}]
+    assert at(6, state="done") == "6분째" and at(8) == "8분째"  # its sub-agents have been at it all the time
+    client.helpers = []
+    at(9, state="done")
+    assert at(60) == "방금 시작"  # the user has come back to it

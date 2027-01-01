@@ -959,6 +959,7 @@ class SkydiveAppSession:
         self.runtime.on_event(self._on_runtime_event)
         if agent_screen is not None and hidden_browser is not None:
             self.runtime.agents = AgentTeam(agent_screen, hidden_browser, self.runtime, self._agents_done)
+            self.runtime.agents.card = lambda: self._active_task_id
             self.runtime.rules, self.runtime.shares_screen = TASKS_PROMPT + HAND_OVER_PROMPT, self.crew.shares
             self.runtime.may_hand_over = lambda: self.crew.task_of(self.crew.default) is not None
             self.runtime.sync_target_prompt()
@@ -1019,6 +1020,11 @@ class SkydiveAppSession:
         if reading and self.runtime.cfg.agent.hide_secrets:  # both ask Windows through one thread, and what is secret must not come second
             await asyncio.wait(reading, timeout=0.5)
         return await asyncio.to_thread(self._provide_latest_frame, seq, bounds)
+
+    @property
+    def agent_name(self) -> str:
+        """What the user calls the default agent, "" if it is none of those that the brain knows."""
+        return next((m.name for m in self.runtime.cfg.agent.modes if m.chosen), "")
 
     def next_task_id(self) -> str:
         self._task_serial += 1
@@ -1120,7 +1126,7 @@ class SkydiveAppSession:
                 self._task_serial += 1
                 tid = str(self._task_serial)
                 self._active_task_id = tid
-                rec = {"task_id": tid, "title": title[:140], "state": "active", "notes": []}
+                rec = {"task_id": tid, "title": title[:140], "agent": self.agent_name, "state": "active", "notes": []}
                 self._tasks[tid] = rec
                 await self.emit("task.updated", **rec)
 
@@ -1528,10 +1534,10 @@ class SkydiveAppSession:
         if rec := self._tasks.get(task_id or self._active_task_id or ""):
             rec["notes"].append(note)
 
-    async def open_card(self, task_id: str, title: str, source: str) -> None:
+    async def open_card(self, task_id: str, title: str, source: str, agent: str) -> None:
         """Show that a task beside the default agent's is being worked on, or worked on again."""
         rec = self._tasks.setdefault(task_id, {"task_id": task_id, "title": title, "notes": []})
-        rec["state"] = "active"
+        rec["state"], rec["agent"] = "active", agent
         rec.pop("outcome", None)
         rec.pop("reason", None)
         self.undo.begin(task_id, source)
@@ -1579,7 +1585,8 @@ class SkydiveAppSession:
                     self._task_serial += 1
                     tid = str(self._task_serial)
                     self._active_task_id = tid
-                    rec = {"task_id": tid, "title": str(ev.data.get("goal") or "Proactive assist"), "state": "active", "notes": []}
+                    rec = {"task_id": tid, "title": str(ev.data.get("goal") or "Proactive assist"), "agent": self.agent_name,
+                           "state": "active", "notes": []}
                     self._tasks[tid] = rec
                     self.undo.begin(tid, "screen_watch", self._last_watch_at)  # it has acted already
                     await self.emit("task.updated", **rec)
@@ -1604,8 +1611,8 @@ class SkydiveAppSession:
                 self.crew.notes_changed()
             elif ev.type == "action.result" and self._scheduled and "nobody answered" in str(ev.data.get("error")):
                 self._left_undone()
-            elif ev.type == "mode.made":
-                await self.emit("mode.made", **ev.data)
+            elif ev.type in ("mode.made", "agents.working"):
+                await self.emit(ev.type, **ev.data)
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Planning")
             elif ev.type == "reflection.state_cleanup":
@@ -1876,7 +1883,7 @@ class SkydiveAppSession:
         if news := self.crew.news():
             self.runtime.memory.append_user(news, frame=None, tag="other_tasks")
             self.runtime.memory.append_assistant("Understood.", tag="other_tasks_ack")
-        rec = {"task_id": tid, "title": title or goal, "state": "active", "notes": notes}
+        rec = {"task_id": tid, "title": title or goal, "agent": self.agent_name, "state": "active", "notes": notes}
         self._tasks[tid] = rec
         self.undo.begin(tid, source, self._voice_began_at if source == "voice" else math.inf)
         await self.emit("task.updated", **rec)
@@ -2443,6 +2450,10 @@ class SkydiveAppSession:
                 await self._settle_label()
             return
 
+        if etype == "agents.stop":  # one helper, in the task list
+            await self._drop_helpers(str(d.get("id", "")))
+            return
+
         if etype in ("task.activate", "task.dismiss", "task.finish"):
             tid = str(d.get("task_id", ""))
             rec = self._tasks.get(tid)
@@ -2450,7 +2461,7 @@ class SkydiveAppSession:
                 return
             if etype != "task.activate" and self.crew.knows(tid):
                 await self.crew.stop_lead(tid)
-            else:
+            elif etype == "task.activate" or rec["state"] == "active":  # else only its helpers are still at work
                 await self.runtime.stop_current(reason=etype)
                 if self._realtime is not None:
                     self._drop_question()
@@ -2459,9 +2470,19 @@ class SkydiveAppSession:
                 self._user_spoke_at = time.monotonic()
                 await self._start_task(rec["title"], source="task_reactivate")
             else:
+                await self._drop_helpers(tid)
                 rec["state"] = "stopped" if etype == "task.dismiss" else "done"
                 await self.emit("task.updated", **rec)
             return
+
+    async def _drop_helpers(self, which: str) -> None:
+        team = self.runtime.agents
+        for card in await team.drop(which) if team is not None else ():
+            await self.crew.helpers_left(card)
+            rec = self._tasks.get(card)
+            if rec is not None and rec["state"] == "done" and all(job["task_id"] != card for job in team.at_work):
+                rec["state"] = "stopped"  # it was closed when all of it had been handed out
+                await self.emit("task.updated", **rec)
 
     async def _maybe_trigger_screen_watch(
         self,
