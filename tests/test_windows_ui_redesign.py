@@ -1275,6 +1275,33 @@ def test_bar_opens_under_a_resting_pointer_and_folds_once_pointer_and_typing_lea
     assert widths()[-1] == 120 and client._bar_xy == (880, 400)
 
 
+def test_a_click_on_the_bar_leaves_the_window_in_front_while_the_ai_works(monkeypatch):
+    """Else the keys that the AI presses go to the bar, and a game that it plays stops."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    styles, hwnds = {}, {}
+    user = SimpleNamespace(GetParent=lambda wid: wid, GetWindowLongW=lambda hwnd, _n: styles.setdefault(hwnd, 0x88),
+                           SetWindowLongW=lambda hwnd, _n, style: styles.update({hwnd: style}))
+    monkeypatch.setattr(ui_components, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ui_components, "ctypes", SimpleNamespace(windll=SimpleNamespace(user32=user)))
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    for number, name in enumerate(("root", "_drawer_win", "_reply_win"), 1):
+        setattr(client, name, Mock(**{"winfo_id.return_value": number}))
+        hwnds[name] = number
+    stays_behind = lambda: [name for name, hwnd in hwnds.items() if styles.get(hwnd, 0) & 0x08000000]  # noqa: E731
+
+    client._active_drawer, client.task_active = "activity", True
+    client._leave_keyboard()
+    assert stays_behind() == ["root", "_drawer_win", "_reply_win"]
+    client.task_active = False
+    client._leave_keyboard()
+    assert stays_behind() == [] and set(styles.values()) == {0x88}
+    client._active_drawer, client.task_active = "api", True  # a key is typed into this one
+    client._leave_keyboard()
+    assert stays_behind() == ["root", "_reply_win"]
+
+
 def test_the_pill_stops_a_task_and_mutes_the_microphone_while_waiting():
     import time
     from unittest.mock import Mock

@@ -24,9 +24,12 @@ Spot = tuple[float, float]
 WIDTH = 800  # about as many columns of the game are looked at. All lengths below are in these
 # What a colour can be part of, as measured in "Draw a Way Home" of Skydive-Arena: a bit for each
 _SNOW, _ICE, _COAT, _ORANGE, _BROWN = (1 << bit for bit in range(5))
-_BRIGHT = 40  # of 255: the page around the game is darker, even than its night sky
-_SKY, _SEA = 0.33, 0.84  # shares of the height: above are numbers, hints and ice that hangs, below are water, floes and buttons
-_INK = 0.068, 0.069, 0.257  # where the bar with the ink is: its row, and from which column to which, as shares
+_BRIGHT = 40  # of 255: the page around the game is darker, even than its night sky. The bars of a browser may be as bright as the game
+_SOLID = 0.8  # the game fills so much of its box. The bars around a page are connected too, but they leave out its middle
+_SKY, _SEA = 0.25, 0.84  # shares of the height: above are numbers, hints and ice that hangs, below are water, floes and buttons
+_INK = 0.068, 0.064, 0.254  # where the bar with the ink is: its row, and from which column to which, as shares
+_WAY = 0.064, 0.41, 0.65  # and the one that gets white as he comes nearer to the end
+_MARK = 0.025  # the mark for him on it hides so much of the white
 _BODY, _TALL = 28, 34  # the walker, of whom only the dark back is looked for
 _REACH = 7  # the ground goes up or down so much from one column to the next
 _HOLE = 5  # so many columns without ground do not stop him
@@ -37,13 +40,15 @@ _UP, _DOWN = 0.8, 1.2  # steepness. He was seen to climb 1.1 and to go down 1.5
 _AHEAD = 6  # what begins nearer to him than this comes too late
 _NEAR_S = 1.2  # he will be at the edge so soon: first the bridge, and do not wait for the other bank to come into view
 _EARLY_S, _BEHIND = 2.5, 120  # before this there is time to wait until so much is to be seen behind the gap
-_FISH_AT, _FISH_COSTS, _SPARE = 60, 80, 0.35  # so far from the gap, for so much more line each, and only while so much ink is left
+_FISH_AT, _FISH_COSTS = 60, 80  # so far from the gap, and for so much more line each
+_NEEDED = 0.95  # of the ink, for the whole way with flat bridges and roofs, where ink is scarcest. Only what is left over is for fish
 _GLOW = 14  # the light around a fish reaches so far
 _POINT = 14  # from one point of a stroke to the next
 _PEN = 480.0  # columns/s. The game lays about 600: with a faster mouse the line comes later, when the world has moved on
 _LAG_S = 0.025  # what is on the screen is so old when the game gets the mouse
 _SETTLES_S = 0.3  # a stroke is on the screen after this
 _CALM_S = 0.15  # the game has been running for so long before anything is drawn
+_SURE_S = 0.3  # and so long the same place has needed it: in a single picture light or snow can hide a part of a line that is there
 _PAGE_STEP = 4  # pixels: how exactly the whole window is looked at
 _TRIES = 3  # a stroke that does not come, as when the ink is used up
 _START_S = 30.0  # for the game to begin
@@ -67,6 +72,7 @@ class Scene:
     guides: list[Box] = field(default_factory=list)  # the orange bars: a line along them stops the ice that will fall
     lifts: list[Box] = field(default_factory=list)
     ink: float = 1.0  # the share that is left
+    ahead: float = 1.0  # the share of the way that is
 
     @property
     def playing(self) -> bool:
@@ -103,19 +109,20 @@ def _pieces(mask: np.ndarray, least: int) -> list[Box]:
 
 
 def find_game(page: np.ndarray) -> Box | None:
-    """Where the game is in a picture of its window: the one large bright part of a dark page."""
+    """Where the game is in a picture of its window: the largest solid bright part of a dark page."""
     h, w = page.shape[:2]
     bright = page.max(axis=2) > _BRIGHT
-    boxes = blobs(bright)
+    boxes = blobs(bright, _SOLID)
     if not boxes:
         return None
     left, top, right, bottom = max(boxes, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
     wide, high = right - left, bottom - top
     if wide * high < 0.1 * w * h or not 1.2 < wide / high < 2.6:
         return None
-    columns = left + np.flatnonzero(bright[top:bottom, left:right].mean(axis=0) > 0.5)  # without the rounded corners
-    rows = top + np.flatnonzero(bright[top:bottom, left:right].mean(axis=1) > 0.5)
-    return (int(columns[0]) + 1, int(rows[0]) + 1, int(columns[-1]), int(rows[-1])) if len(columns) and len(rows) else None
+    left, top = max(0, left - 4), max(0, top - 4)  # `blobs` leaves out a cell that is only half in it, and the bars of the game are thin
+    columns = left + np.flatnonzero(bright[top:bottom + 4, left:right + 4].mean(axis=0) > 0.5)  # without the rounded corners
+    rows = top + np.flatnonzero(bright[top:bottom + 4, left:right + 4].mean(axis=1) > 0.5)
+    return (int(columns[0]), int(rows[0]), int(columns[-1]), int(rows[-1])) if len(columns) and len(rows) else None
 
 
 def _runs(columns: np.ndarray, hole: int) -> list[tuple[int, int]]:
@@ -172,10 +179,11 @@ def see(picture: np.ndarray) -> Scene:
     ys, xs = np.nonzero(scene.lines)
     plate = sum(ice[ys + by, xs].astype(int) for by in range(1, 13)) >= 7
     ys, xs = ys[plate], xs[plate]  # blue for so long below the white: ice that goes up and down in a gap, not a stroke
-    scene.lines[ys, xs] = False
     for left, right in _runs(np.unique(xs), _HOLE):
-        if right - left > _COVERED:
-            rows = ys[(xs >= left) & (xs <= right)]
+        here = (xs >= left) & (xs <= right)
+        rows = ys[here]
+        if right - left > _COVERED and np.ptp(rows) < _COVERED / 2:  # it is level. A steep stroke has as much blue straight below it
+            scene.lines[rows, xs[here]] = False
             scene.lifts.append((left, int(rows.min()), right + 1, int(rows.max()) + 13))
     colours[:first] = colours[last:] = 0
     coats = [box for box in _pieces(colours & _COAT > 0, 9) if box[2] - box[0] < w // 16 and box[3] - box[1] < h // 9]
@@ -188,8 +196,11 @@ def see(picture: np.ndarray) -> Scene:
     for left, top, right, bottom in scene.guides:
         orange[top - 8:bottom + 8, max(0, left - 12):right + 12] = False
     scene.fish = [box for box in _pieces(orange, w // 70) if box[3] - box[1] < h // 18]
-    row, left, right = (int(share * size) for share, size in zip(_INK, (h, w, w)))
-    scene.ink = float((picture[row, left:right].max(axis=1) > 200).mean())
+    ink, way = (picture[int(row * h) - 3:int(row * h) + 4, int(left * w):int(right * w)].max(axis=(0, 2)) > 200 for row, left, right in (_INK, _WAY))
+    scene.ink = float(ink.mean())
+    from_ = int(way.argmax())  # the corner of the game is only known to a few pixels
+    done = from_ + int(way[from_:].argmin()) if from_ < len(way) / 20 else 0  # where the white ends first: ice may hang behind the rest
+    scene.ahead = 1 - _MARK - done / len(way)
     return scene
 
 
@@ -301,6 +312,14 @@ def _next_ground(scene: Scene, x: int, y: float, roofs: list[Spot]) -> tuple[int
 
 
 @dataclass
+class Budget:
+    """What drawing costs in this level, as far as it is known."""
+
+    cost: float = 0.0  # the share of the ink that a column of line takes, as the last stroke has shown
+    way: float = math.inf  # the columns from the start to the end, as the walker has shown
+
+
+@dataclass
 class Stroke:
     points: list[Spot]
     at: float = 0.0  # the column of the edge or of the ice it is for
@@ -323,7 +342,7 @@ def _arch(corners: list[Spot]) -> Stroke:
     return Stroke([(float(x), float(y)) for x, y in zip(columns, np.interp(columns, xs, ys))])
 
 
-def plan(scene: Scene, *, speed: float, roofs: list[Spot], skip: Callable[[float], bool] = lambda _x: False) -> Stroke | None:
+def plan(scene: Scene, *, speed: float, roofs: list[Spot], budget: Budget, skip: Callable[[float], bool] = lambda _x: False) -> Stroke | None:
     """The stroke that is needed first. `roofs`: those that are there already. `skip`: columns where drawing does not help."""
     if scene.walker is None or (floor := _floor(scene)) is None:
         return None
@@ -333,13 +352,14 @@ def plan(scene: Scene, *, speed: float, roofs: list[Spot], skip: Callable[[float
     way[max(0, left - 3):right + 3] = floor
     near = end - right < _NEAR_S * max(speed, 40.0)
     bridge = None
-    if end < w - _HOLE - 1 and not skip(end):
+    known = not budget.cost or budget.way < math.inf  # after the first stroke he has to walk a little until it shows what is left over for fish
+    if end < w - _HOLE - 1 and not skip(end) and (near or known):
         ground = float(way[~np.isnan(way)][-1])
         goes_on = _next_ground(scene, end, ground, roofs)
         if goes_on is None and near:
             goes_on = w - _OVERLAP - 3, ground  # better a bridge into nowhere than none: it is mended when more is to be seen
         if goes_on and (goes_on[0] < w - _BEHIND or end - right < _EARLY_S * max(speed, 40.0)):
-            bridge = _bridge(scene, way, end, goes_on, right + _AHEAD)
+            bridge = _bridge(scene, way, end, goes_on, right + _AHEAD, budget)
     for from_, top, to, bottom in scene.guides:
         at, row = (from_ + to) / 2, (top + bottom) / 2
         if at > left and not (bridge and near) and not skip(at) and not any(abs(at - x) < _OVERLAP for x, _y in roofs):
@@ -349,7 +369,7 @@ def plan(scene: Scene, *, speed: float, roofs: list[Spot], skip: Callable[[float
     return bridge
 
 
-def _bridge(scene: Scene, way: np.ndarray, end: int, goes_on: tuple[int, float], start: int) -> Stroke:
+def _bridge(scene: Scene, way: np.ndarray, end: int, goes_on: tuple[int, float], start: int, budget: Budget) -> Stroke:
     """From bank to bank, or only what is missing, and just below the fish that can be reached without a steeper climb."""
     h, w = scene.lines.shape
     to, there = goes_on
@@ -364,8 +384,9 @@ def _bridge(scene: Scene, way: np.ndarray, end: int, goes_on: tuple[int, float],
     last = min(to + _OVERLAP, w - 3)
     corners = [(first, ground(first)), (end, here + 1), (max(to - _CAP, end + 1), there + 1), (last, there + 2)]
     best = _arch(corners)
-    if scene.banks[to] == h or scene.ink < _SPARE:
+    if scene.banks[to] == h:
         return best
+    flat, spare = best.long, scene.ink - _NEEDED * (scene.ahead - (to - start) / budget.way)  # the rest is for what comes behind this gap
     near = [box for box in sorted(scene.fish) if end - _FISH_AT < box[0] and box[2] < to + _FISH_AT and box[3] < min(here, there) - _REACH]
     gain = 0.0
     for some in (near[i:j] for i in range(len(near)) for j in range(i + 1, len(near) + 1)):
@@ -375,8 +396,8 @@ def _bridge(scene: Scene, way: np.ndarray, end: int, goes_on: tuple[int, float],
         if before < start or abs(ground(before) - here - 2) > _REACH or behind > w - 3 or scene.banks[int(behind)] != there:
             continue
         arch = _arch([(before, ground(before)), *corners[1:-1], *tops, (behind, there + 2)])
-        pays = _FISH_COSTS * sum(max(1, round((box[2] - box[0]) / 18)) for box in some) - arch.long + _arch(corners).long
-        if pays > gain:
+        pays = _FISH_COSTS * sum(max(1, round((box[2] - box[0]) / 18)) for box in some) - arch.long + flat
+        if pays > gain and arch.long * budget.cost < spare:
             best, gain = arch, pays
     return best
 
@@ -392,6 +413,8 @@ class Player:
         self.strokes = 0
         self._roofs: list[Spot] = []  # places in the world, as all that is remembered
         self._tries: dict[int, tuple[int, float]] = {}
+        self._needed: tuple[float, float] | None = None  # the place that the next stroke is for, and since when it has needed one
+        self._budget, self._from = Budget(), 0.0
         self._lost = 0
 
     def _find(self) -> None:
@@ -414,6 +437,7 @@ class Player:
         played_at: float | None = None
         calm_since = drawn_at = 0.0
         running, found_at = False, float("-inf")
+        drawn: tuple[float, float] | None = None  # how long the last stroke is, and the ink before it
         while self._alive() and (now := time.perf_counter()) - began < MAX_PLAY_S:
             if not running and now - found_at > 0.3:
                 self._find()  # it may have another place in the next level
@@ -429,17 +453,30 @@ class Player:
             self.scroll.see(now, scene)
             if not running or self.scroll.lost != self._lost:
                 running, calm_since, self._lost = True, now, self.scroll.lost
-                self._roofs, self._tries = [], {}
+                self._roofs, self._tries, drawn = [], {}, None
+                if scene.walker and scene.ahead > 0.9:  # a new level, not a jump within one
+                    self._budget, self._from = Budget(), self.scroll.at + scene.walker[0]
             played_at = now
             if now - calm_since < _CALM_S or now - drawn_at < _SETTLES_S:
                 continue
+            if drawn:
+                self._budget.cost, drawn = max(0.0, drawn[1] - scene.ink) / drawn[0], None
             at = self.scroll.at
-            stroke = plan(scene, speed=self.scroll.speed, roofs=[(x - at, y) for x, y in self._roofs], skip=lambda x: self._in_vain(x + at, now))
+            if scene.walker and scene.ahead < 0.9:
+                self._budget.way = max(1.0, at + scene.walker[0] - self._from) / (1 - scene.ahead)
+            stroke = plan(scene, speed=self.scroll.speed, roofs=[(x - at, y) for x, y in self._roofs], budget=self._budget, skip=lambda x: self._in_vain(x + at, now))
             if stroke is None:
+                self._needed = None
                 continue
             about = stroke.at + at
-            if self._draw([(x + at, y) for x, y in stroke.points]) and stroke.roof:
-                self._roofs.append((about, stroke.points[0][1]))
+            if self._needed is None or abs(about - self._needed[0]) > _OVERLAP:
+                self._needed = about, now
+            if now - self._needed[1] < _SURE_S:
+                continue
+            if self._draw([(x + at, y) for x, y in stroke.points]):
+                drawn = stroke.long, scene.ink
+                if stroke.roof:
+                    self._roofs.append((about, stroke.points[0][1]))
             drawn_at = time.perf_counter()
             key = round(about / _OVERLAP)
             self._tries[key] = self._tries.get(key, (0, 0.0))[0] + 1, drawn_at
