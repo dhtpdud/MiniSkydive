@@ -22,6 +22,7 @@ from skydive_agent.agent.runtime import _DEEP_OUTPUT, SkyDiveRuntime
 from skydive_agent.agent.team import AgentTeam, _Helper
 from skydive_agent.agent_screen import AgentScreen, ScreenGone, worker
 from skydive_agent.agent_screen.browser import HiddenBrowser, SiteRefused
+from skydive_agent.agent_screen.shared import UsersDesk
 from skydive_agent.agent_screen.worker import Room, Window
 from skydive_agent.api.server import create_app
 from skydive_agent.api.skydive_session import _AGENT_REPORTS
@@ -50,6 +51,7 @@ class _Desk:
     def __init__(self):
         self.open: list[Window] = []
         self.clip, self.seq = None, 0
+        self.start = False  # the Start menu is open
         self.log: list[str] = []
         self.ids = iter(range(100, 1000))
 
@@ -65,12 +67,21 @@ class _Desk:
         return {x.handle for x in self.open}
 
     def foreground(self):
-        return self.open[0].handle if self.open else 0
+        return 7 if self.start else self.open[0].handle if self.open else 0
+
+    def panel(self):
+        return self.start
+
+    def close_panel(self):
+        self.start = False
+        self.log.append("panel closed")
 
     def at(self, px, py):
         return next((x.handle for x in self.open if x.rect[0] <= px < x.rect[2] and x.rect[1] <= py < x.rect[3]), 0)
 
     def front(self, handle):
+        if self.start:
+            raise RuntimeError("your window could not be brought to the front")  # as Windows refuses it
         self.log.append(f"front {handle}")
         self.open = [x for x in self.open if not x.popup]  # as Windows does with menus
         self.open.sort(key=lambda x: x.handle != handle)
@@ -118,6 +129,8 @@ class _Hands:
             self.desk.open.reverse()
         elif cmd.verb == "right_click":
             self.desk.add(parent=self.desk.foreground(), rect=(10, 10, 60, 60), popup=True)
+        elif cmd.verb == "press" and a["keys"] == ["win"]:
+            self.desk.start = True
         elif a.get("keys") == ["ctrl", "c"]:
             self.desk.copy(f"text of {self.desk.foreground()}")
         self.done.append((cmd.verb, self.desk.foreground(), self.desk.clip))
@@ -210,6 +223,45 @@ def test_the_setting_for_secrets_reaches_the_other_screen():
         assert [line for line in screen.desk.log if "secrets" in line] == ["secrets hidden", "secrets shown"]
 
     asyncio.run(run())
+
+
+def test_a_start_menu_left_open_does_not_lock_the_others_out(monkeypatch):
+    monkeypatch.setattr(worker, "_KEEP_S", 0.3)
+
+    async def run():
+        desk, hands, room = _room()
+        await room.act("b", _cmd("open_app", text="y", pid=2), None)
+        await room.act("a", _cmd("open_app", text="x"), None)
+        await room.act("a", _cmd("press", keys=["win"]), None)
+        await room.look("a", 400, 95)
+        assert await room.act("a", _cmd("type", text="memo"), None) is None
+        assert desk.start and "panel closed" not in desk.log  # whoever has opened it goes on in it
+        began = time.monotonic()
+        await room.look("b", 400, 95)
+        assert time.monotonic() - began > 0.2 and not desk.start  # and has a moment for it
+        assert room._owner[desk.foreground()] == "b"
+        await room.look("a", 400, 95)
+        assert desk.log.count("panel closed") == 1  # no Esc into an ordinary window of another agent
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_escape_goes_only_to_what_windows_does_not_list(monkeypatch):
+    desk, sent = worker.Desk(), []
+    monkeypatch.setattr(worker.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(desk.hands, "_send_inputs", sent.append)
+    monkeypatch.setattr(desk, "everything", lambda: {5, 6})
+    for front, presses in ((5, 0), (0, 0), (7, 3)):
+        monkeypatch.setattr(desk, "foreground", lambda front=front: front)
+        desk.close_panel()
+        assert len(sent) == presses
+    sent.clear()
+    monkeypatch.setattr(UsersDesk, "foreground", lambda _self: 7)
+    users = UsersDesk()
+    monkeypatch.setattr(users.hands, "_send_inputs", sent.append)
+    users.close_panel()
+    assert not sent  # the user's own Start menu stays open
 
 
 def test_the_windows_of_others_are_grey_and_out_of_reach():

@@ -104,11 +104,8 @@ class UsersDesk(Desk):
         self._own |= {x.pid for x in there if x.handle in own}
         return [x for x in there if x.handle not in own]
 
-    def everything(self) -> set[int]:
-        """Also what `windows` leaves out: a program in the notification area hides its window, and it is not new once that shows."""
-        found: set[int] = set()
-        self._u.EnumWindows(self._visit_type(lambda handle, _: found.add(handle) or True), 0)
-        return found
+    def panel(self) -> bool:
+        return False  # here the user opens the Start menu, and nobody waits for it or closes it
 
     def title(self, handle: int) -> str:
         text = ctypes.create_unicode_buffer(200)

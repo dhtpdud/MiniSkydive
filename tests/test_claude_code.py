@@ -80,6 +80,18 @@ elif ask.startswith("cut"):  # as 2.1.358 does: the model goes on where it was c
     result('click 7 7\n')
 elif ask == "silent":
     time.sleep(60)
+elif ask.startswith("stuck once "):  # it starts to answer, and then nothing more comes
+    first = not os.path.exists(ask[11:])
+    open(ask[11:], "w").close()
+    if first and ask.endswith("planning"):
+        say("half")
+    if first and ask.endswith("thinking"):
+        say("")
+    if first:
+        time.sleep(60)
+    say("click 5 5\n")
+    time.sleep(1.5)  # the second time it may take longer
+    result("click 5 5\n")
 else:
     say("click 5 5\n")
     if ask == "retry":
@@ -268,6 +280,28 @@ def test_an_unwanted_or_overdue_reply_ends_its_process(started, monkeypatch, tmp
     asyncio.run(run())
     assert all(p.returncode is not None for p in started)
     assert not list(tmp_path.glob("miniskydive-claude-*"))  # a running process would keep its folder
+
+
+def test_a_request_that_gets_stuck_is_asked_once_more(started, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(claude_code, "_STUCK_S", 1.0)
+
+    async def run():
+        llm = _llm()
+        for when in ("acting", "thinking"):  # before it says anything, or after it has begun to think
+            assert "".join(await _act(llm, _ask(f"stuck once {tmp_path / when}"))) == "click 5 5\n"
+        assert (await llm.reflect_low_thinking(_ask(f"stuck once {tmp_path / 'planning'}"))).content == "click 5 5"
+        assert capfd.readouterr().out.count("so it is asked again") == 3
+
+        llm.cfg.timeout_s = 2.0
+        heard: list[str] = []
+        with pytest.raises(httpx.ReadTimeout):
+            await _act(llm, _ask("hang"), heard)
+        assert heard == ["click 5 5\n"]  # once it has said something, its actions would run twice
+        assert "asked again" not in capfd.readouterr().out
+        await llm.aclose()
+
+    asyncio.run(run())
+    assert all(p.returncode is not None for p in started)
 
 
 def test_the_next_request_finds_a_process_waiting(started, monkeypatch):
