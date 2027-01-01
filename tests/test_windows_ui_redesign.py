@@ -41,6 +41,7 @@ def test_i18n_key_parity_and_resolution() -> None:
     assert ui_i18n.status_label_text("en", "working") == "ACTION"
     assert ui_i18n.status_label_text("zh-CN", "Reconnecting") == "重连中"
     assert ui_i18n.status_label_text("ko", "Listening") == "듣는 중"
+    assert ui_i18n.status_label_text("ko", "Checking") == "확인 중"
 
 
 @pytest.mark.parametrize(("lang_id", "loc", "expected"), [
@@ -168,7 +169,7 @@ def test_rich_bar_keeps_stop_available_for_backend_phase():
     client._rich_ui = client.live_on = client._reachable = True
     client.tasks_history = []
     client._redraw_rich_bar = Mock()
-    for phase in ("Opening", "Planning", "Tool", "Search"):
+    for phase in ("Opening", "Planning", "Checking", "Tool", "Search"):
         client._apply_status_badge(phase, "Working")
         assert client._status_visual(client.status_label)[2]
     client._apply_status_badge("Listening", "Listening")

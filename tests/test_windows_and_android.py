@@ -2150,7 +2150,7 @@ def _stop_client_module():
     return module
 
 
-@pytest.mark.parametrize("phase", ["Action", "Planning", "Tool", "Search", "Opening"])
+@pytest.mark.parametrize("phase", ["Action", "Planning", "Checking", "Tool", "Search", "Opening"])
 def test_active_backend_phase_keeps_stop_visible(phase):
     module = _stop_client_module()
     client = module.MiniSkydiveWindowsClient.__new__(module.MiniSkydiveWindowsClient)

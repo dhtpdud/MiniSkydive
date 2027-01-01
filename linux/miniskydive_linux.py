@@ -554,7 +554,7 @@ class MiniSkydiveLinuxClient:
         self.status_label = lbl
         self.state_lbl.configure(text=lbl.upper()[:12])
         low = lbl.lower()
-        is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
+        is_work = low in ("working", "action", "thinking", "planning", "checking", "search", "tool")
         if is_work:
             dot_col = "#38BDF8"
         elif low in ("offline", "reconnecting"):

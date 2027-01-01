@@ -872,6 +872,7 @@ class SkydiveAppSession:
         self.target_app: str | None = None
         self.status_label: str = "Listening"
         self.status_detail: str | None = None
+        self._reflects = "Planning"  # or "Checking", once the acting model has said that it is done
         self.client_state: dict[str, Any] = {}
 
         self.live_on: bool = True
@@ -1607,7 +1608,8 @@ class SkydiveAppSession:
             elif ev.type == "mode.made":
                 await self.emit("mode.made", **ev.data)
             elif ev.type == "reflection.started":
-                await self.set_label("Working", detail="Planning")
+                self._reflects = "Checking" if ev.data["finished"] else "Planning"
+                await self.set_label("Working", detail=self._reflects)
             elif ev.type == "reflection.state_cleanup":
                 self._requests_current = True
                 self._save_requests()
@@ -1620,7 +1622,7 @@ class SkydiveAppSession:
                     flush=True,
                 )
                 self.append_task_note(f"Memory recall ({ev.data.get('range')}, {ev.data.get('attached_frames')} frames)")
-                await self.set_label("Working", detail="Planning")
+                await self.set_label("Working", detail=self._reflects)
             elif ev.type == "bash.started":
                 await self.set_label("Working", detail="Tool")
             elif ev.type == "bash.result":
@@ -1631,7 +1633,7 @@ class SkydiveAppSession:
                     flush=True,
                 )
                 self.append_task_note(f"Bash (rc={ev.data.get('exit_code')}): {cmd_head}")
-                await self.set_label("Working", detail="Planning")
+                await self.set_label("Working", detail=self._reflects)
             elif ev.type == "reflection.json":
                 dec = ev.data.get("decision") or {}
                 plan = str(dec.get("next_action_plan") or "").strip()

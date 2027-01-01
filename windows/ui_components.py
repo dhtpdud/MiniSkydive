@@ -494,7 +494,7 @@ class RichWindowsUIMixin:
             return text, p["secondary"], False, False
         if low == "hearing":
             return text, p["cyan_text"], busy, True
-        for tokens, color in ((("plan", "think"), "action"), (("search", "recall", "action", "working"), "cyan_text"),
+        for tokens, color in ((("plan", "check", "think"), "action"), (("search", "recall", "action", "working"), "cyan_text"),
                               (("tool", "bash"), "amber")):
             if any(token in low for token in tokens):
                 return text, p[color], True, self.live_on
