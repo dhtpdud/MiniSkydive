@@ -22,6 +22,7 @@ from PIL import Image
 
 from ..actions import risky
 from ..actions.bash_tool import BashExecResult, check_bash_safety
+from ..actions.rhythm import MAX_PLAY_S
 from ..agent_screen import AgentScreen, ScreenGone
 from ..agent_screen.browser import SIZE, BrowserError, HiddenBrowser, SiteRefused
 from ..config import AppConfig, ModeProfile
@@ -130,7 +131,7 @@ class _Hands:
             if self._listening is None:
                 self._listening = asyncio.create_task(self._listen())
         done = await self._team.screen.call(
-            "act", agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
+            "act", takes_s=MAX_PLAY_S if cmd.verb == "rhythm" else 0.0, agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
             width=frame.width if frame else 0, height=frame.height if frame else 0, job=self.job if self.asks_first else None,
         )
         return None if done.get("ok") else str(done.get("error"))

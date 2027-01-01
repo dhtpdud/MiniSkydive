@@ -344,6 +344,8 @@ def translate_command_to_skydive(
         return f'rhythm osu "{args["map"]}" offset={int(args.get("offset") or 0)}', None
     if verb == "rhythm" and ("track" in args or "bridge" in args):
         return "track" if "track" in args else "bridge", None
+    if verb == "rhythm" and "tune" in args:
+        return " ".join(map(str, ("tune", args["tune"], *(_px(args["x"], args["y"]) if "x" in args else ())))), None
     if verb == "rhythm":
         (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
         lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])
@@ -576,6 +578,10 @@ class _SkydiveWireExecutor:
         asking = self._session.question is not None
         if (asking or self._session.app_pid) and risky.is_ours(cmd, self._points(cmd, frame), asking=asking):
             return risky.OURS if asking else risky.OWN
+        agents = self._runtime.agents
+        if (cmd.verb not in ("move", "mouse_up") and agents is not None and (viewer := agents.screen.viewer)
+                and risky.in_picture_of(viewer, self._points(cmd, frame))):
+            return risky.THEIRS
         return check() if check is not None else None
 
     def _desk(self) -> UsersDesk:

@@ -391,6 +391,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return None
     if first_verb in ("track", "bridge"):  # Alone in its line: "Track the cup" is a sentence. They play by themselves, as `rhythm` does
         return None if _strip_inline_comment(parts[1] if len(parts) == 2 else "") else ActionCommand(verb="rhythm", args={first_verb: True}, raw=line)
+    if first_verb == "tune":  # `tune KEY` or `tune KEY X Y`, nothing else: "Tune the guitar" is a sentence
+        m = re.fullmatch(r"(\S+)(?:\s+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?))?", _strip_inline_comment(parts[1] if len(parts) == 2 else ""))
+        where = {"x": _clamp(m[2]), "y": _clamp(m[3])} if m and m[2] else {}
+        return ActionCommand(verb="rhythm", args={"tune": m[1].lower(), **where}, raw=line) if m else None
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:
         try:
             if (sampled := _sample_overlay_shape(first_verb, parts[1], line)) is not None:
@@ -553,7 +557,7 @@ _DSML_PARAM_RE = re.compile(
 
 # `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
 _NOTHING_ELSE_RE = re.compile(
-    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?"
+    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?|tune\s+\S+(?:\s+[\d.]+\s+[\d.]+)?"
     r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSRT]\d+|#\d+(?:\s+[a-z]+(?=\s+["']))?|\w+=\S+))*""",
     re.IGNORECASE,
 )
@@ -617,6 +621,8 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"monitor {next(iter(params.values()))}"
     if v in ("clear", "standby", "hand_over", "track", "bridge"):
         return v
+    if v == "tune" and (key := params.get("key") or params.get("keys")):
+        return f"tune {key} {params.get('x', '')} {params.get('y', '')}"
     return None
 
 

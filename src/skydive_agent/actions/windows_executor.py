@@ -1401,7 +1401,14 @@ class WindowsExecutor:
         if not items or sys.platform != "win32":
             return
         arr = (_INPUT * len(items))(*items)
-        sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))  # type: ignore[attr-defined]
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        for item in arr:
+            if item.type == INPUT_KEYBOARD and not item.u.ki.dwFlags & KEYEVENTF_UNICODE:
+                # A key has its place on the keyboard as well. Without it, browsers give a page no `event.code`, which many games go by
+                place = user32.MapVirtualKeyW(item.u.ki.wVk, 4)  # MAPVK_VK_TO_VSC_EX
+                # Nothing for the mute key, whose prefix is not sent: it would be a D. 0x54 is PrintScreen with Alt
+                item.u.ki.wScan = place if place < 0x100 and place != 0x54 else 0
+        sent = user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))
         if sent == 0:
             raise RuntimeError("Win32 SendInput returned 0 (target window may be running elevated as Administrator)")
 
@@ -1498,6 +1505,14 @@ class WindowsExecutor:
             song["map"] = args["map"]
         elif "track" in args or "bridge" in args:
             song |= args
+        elif "tune" in args:
+            if (vk := resolve_windows_vk(args["tune"], in_combo=True)) is None:
+                raise RuntimeError(f"unknown key {args['tune']!r}")
+            song["tune"] = vk
+            if "x" in args:
+                song["start"] = x, y = point(args["x"], args["y"])
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                song["game"] = user32.GetAncestor(user32.WindowFromPoint(_POINT(x, y)), GA_ROOT)  # the click brings it to the front
         else:
             vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
             if None in vks:
@@ -1561,7 +1576,7 @@ class WindowsExecutor:
             return
 
         if verb == "rhythm":
-            _guard_uipi(None, None)
+            _guard_uipi(*(_pt(cmd.args["x"], cmd.args["y"]) if "x" in cmd.args else ()))
             self._play_rhythm(cmd.args, _pt, let_go)
             return
 

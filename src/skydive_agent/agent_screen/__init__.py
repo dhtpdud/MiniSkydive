@@ -39,6 +39,7 @@ class AgentScreen:
         self._worker: WebSocket | None = None
         self._sending = asyncio.Lock()
         self._ids = itertools.count(1)
+        self._taken_s = 0.0  # how long what is being done there may take by itself. The others wait for it
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._ears: dict[str, asyncio.Queue[tuple[str, float, bytes]]] = {}  # the agents that listen to what plays there
         self.texts: dict[str, str] = {}  # the window's words in the user's language, English without them
@@ -50,6 +51,11 @@ class AgentScreen:
     @property
     def ready(self) -> bool:
         return self._worker is not None and not self._stopping
+
+    @property
+    def viewer(self) -> int:
+        """The process whose window shows it, 0 = none."""
+        return self._viewer.pid if self._viewer is not None and self.ready else 0
 
     @property
     def state(self) -> str:
@@ -173,15 +179,17 @@ class AgentScreen:
         ws = self._worker
         if ws is None:
             raise ScreenGone("the agents' screen is off")
-        call_id = next(self._ids)
+        call_id, wait_s = next(self._ids), _ANSWER_S + takes_s + self._taken_s
+        self._taken_s += takes_s
         waiting = self._answers[call_id] = asyncio.get_running_loop().create_future()
         try:
             async with self._sending:
                 await ws.send_json({"id": call_id, "op": op, **data})
-            return await asyncio.wait_for(waiting, _ANSWER_S + takes_s)
+            return await asyncio.wait_for(waiting, wait_s)
         except TimeoutError:
             raise ScreenGone("the agents' screen has stopped answering") from None
         finally:
+            self._taken_s -= takes_s
             self._answers.pop(call_id, None)
 
     async def listen(self, agent: str, *, hide_secrets: bool) -> AsyncIterator[tuple[str, float, bytes]]:

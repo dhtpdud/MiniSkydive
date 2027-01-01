@@ -30,11 +30,15 @@ NEEDS_YES = "this sends, pays or deletes something, which needs the user's yes: 
 NOT_ASKED = "nobody can be asked here: `say` what you would do, and `done`"
 REFUSALS = (NO, NOBODY, SOMETHING_ELSE, CHANGED)
 GONE = "nothing was clicked: something else has just come up there"
+THEIRS = (
+    "that is only a picture of the AI's own screen, and clicks on it do not arrive there. What is open there is used, and work there is "
+    "ended, only in the background: `escalate` that"
+)
 
 _ENTER, _SPACE, _DELETE, _SHIFT, _CTRL, _ALT, _WIN = 0x0D, 0x20, 0x2E, 0x10, 0x11, 0x12, 0x5B
 _CLICKS = ("click", "double_click", "mouse_down", "drag", "stroke")
 _KEYS = ("press", "hotkey", "type")
-ACTING = frozenset({*_CLICKS, *_KEYS, "right_click", "open_url"})
+ACTING = frozenset({*_CLICKS, *_KEYS, "right_click", "open_url", "rhythm"})
 _PRESSED = ("button", "menuitem", "link", "item", "text")  # "text": a button that a page or an app has only drawn
 
 
@@ -273,6 +277,13 @@ def hits_us(points: list[tuple[int, int]]) -> bool:
     return bool({uia._pid(window) for window in windows} & uia._own_programs())
 
 
+def in_picture_of(viewer: int, points: list[tuple[int, int]]) -> bool:
+    """Whether the mouse would go to the remote screen that this process shows, and not to its window's own buttons."""
+    user32 = win._get_uipi_dlls()[2]
+    hit = [user32.WindowFromPoint(win._POINT(*point)) for point in points]
+    return any(uia._pid(window) == viewer and not _class(window).startswith("WindowsForms") for window in hit if window)
+
+
 def is_ours(cmd: ActionCommand, points: list[tuple[int, int]], *, asking: bool) -> bool:
     """Whether `cmd` would operate MiniSkydive's own app, where the AI could answer for the user or switch these questions off."""
     if points:
@@ -311,6 +322,8 @@ def matters(cmd: ActionCommand) -> bool:
         return str(cmd.args.get("button")).lower() not in ("right", "middle")  # anything else becomes a left click
     if cmd.verb == "type":
         return "\n" in str(cmd.args.get("text", ""))
+    if cmd.verb == "rhythm":
+        return "x" in cmd.args  # it begins with a click
     keys = _vks(cmd)
     return bool(keys & {_ENTER, _DELETE} or keys == {_SPACE} or {_ALT, 0x53} <= keys or {_CTRL, 0x44} <= keys)
 
