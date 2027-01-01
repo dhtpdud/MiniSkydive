@@ -14,8 +14,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from ctypes import wintypes as w
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Any
 if __name__ == "__main__":  # Started by its path and without a console, in a session that knows nothing of the brain's settings
     sys.stdout = sys.stderr = open(sys.argv.pop(), "a", encoding="utf-8", buffering=1)
     sys.path[0] = str(Path(__file__).resolve().parents[2])
+    sys.path.append(str(Path(__file__).resolve().parents[3]))  # for `windows/played_sound.py`
     os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1"
 
 from PIL import Image, ImageDraw
@@ -277,6 +279,8 @@ class Room:
         self._copied: dict[str | None, str | None] = {}
         self._copies = desk.copies()
         self._typed: dict[int, str] = {}  # window -> what was typed there and not sent yet
+        self._ears: dict[str, Any] = {}
+        self.tell: Callable[[dict[str, Any]], None] = lambda _piece: None  # gives the brain what was heard, from any thread
 
     @contextlib.asynccontextmanager
     async def turn(self, agent: str | None) -> AsyncIterator[None]:
@@ -447,9 +451,25 @@ class Room:
         screen.paste(_GREY, (0, 0), theirs)
         return screen
 
+    def listen(self, agent: str, hide_secrets: bool) -> None:
+        """From now on `tell` what this session plays, and how the screen looks to `agent` meanwhile. That takes no turn."""
+        # shortcut: an agent also hears the programs of the others. Listen to single processes if several ever need their sound at once
+        if agent in self._gone or agent in self._ears:
+            return
+        from windows.played_sound import PlayedSound
+
+        def tell(kind: str, at: float, data: bytes) -> None:
+            self.tell({"played": kind, "agent": agent, "at": at, "data": base64.b64encode(data).decode("ascii")})
+
+        self._ears[agent] = PlayedSound(
+            functools.partial(tell, "sound"), lambda at, shot: tell("picture", at, shot.jpeg_bytes),
+            lambda: self.desk.picture(max_edge=960, jpeg_quality=70, edit=functools.partial(self._cover, agent), hide_secrets=hide_secrets))
+
     async def leave(self, agent: str) -> None:
         """The agent is done or stopped. Its windows stay open for the user and may be used by others."""
         self._gone.add(agent)
+        if (ears := self._ears.pop(agent, None)) is not None:
+            ears.close()
         if self._keeper == agent:
             self._keep_until = 0.0
         async with self.turn(None):
@@ -472,6 +492,9 @@ async def answer(room: Room, msg: dict[str, Any]) -> dict[str, Any]:
         if msg["op"] == "bash":
             done = await run_safe_bash(msg["command"], cwd=msg["cwd"], timeout_s=msg["timeout_s"])
             return {"id": msg["id"], "ok": True, "result": asdict(done)}
+        if msg["op"] == "listen":
+            room.listen(msg["agent"], msg["hide_secrets"])
+            return {"id": msg["id"], "ok": True}
         if msg["op"] == "leave":
             await room.leave(msg["agent"])
             return {"id": msg["id"], "ok": True}
@@ -486,7 +509,14 @@ async def serve(url: str, room: Room) -> None:
 
     async with websockets.connect(url, max_size=None) as ws:
         print("connected", flush=True)
-        tasks: set[asyncio.Task[None]] = set()
+        loop, heard = asyncio.get_running_loop(), asyncio.Queue()
+        room.tell = lambda piece: loop.call_soon_threadsafe(heard.put_nowait, piece)
+
+        async def pass_on() -> None:
+            while True:
+                await ws.send(json.dumps(await heard.get()))
+
+        tasks: set[asyncio.Task[None]] = {asyncio.create_task(pass_on())}
 
         async def handle(raw: str | bytes) -> None:
             await ws.send(json.dumps(await answer(room, json.loads(raw)), ensure_ascii=False))
@@ -510,6 +540,10 @@ def main(url: str, session: str) -> int:
         print(f"refused: this is not the agents' session {session}")
         return 3
     win.enable_windows_dpi_awareness()
+    with contextlib.suppress(ImportError):  # installed without the app, whose folder that is: then it hears nothing
+        from windows.played_sound import silence
+
+        threading.Thread(target=silence, daemon=True).start()
     desk = Desk()
     desk.hands = Hands()
     asyncio.run(serve(url, Room(desk, desk.hands)))

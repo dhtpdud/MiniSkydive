@@ -1,7 +1,8 @@
 """What the user's computer plays, for the tasks that run: the words, when each sentence began, and the screen around that moment.
 
 The app sends it on a connection of its own (`windows/played_sound.py`), so nothing of it can be taken for the user, who speaks
-into the microphone and is heard by the app session.
+into the microphone and is heard by the app session. What plays on the AI's own screen comes from the worker there
+(`agent_screen/worker.py`) and is read by the helper at work in it (`agent/team.py`).
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import math
 import time
 from collections import deque
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, AsyncIterator
 
 from PIL import Image
 from starlette.websockets import WebSocket
@@ -24,6 +25,7 @@ from ..types import ScreenFrame, format_ts
 from .skydive_session import MEDIA_HEADER
 
 if TYPE_CHECKING:
+    from ..agent.runtime import SkyDiveRuntime
     from ..audio.asr import FastASR
     from .skydive_session import SkydiveAppSession
 
@@ -57,8 +59,10 @@ class PlayedSpeech:
         self._rest.clear()
         self._pictures.clear()
 
-    def see(self, picture: ScreenFrame) -> None:
-        """The screen looks like this from `picture.ts` on."""
+    def see(self, at: float, jpeg: bytes, bounds: tuple[int, int, int, int] | None = None) -> None:
+        """The screen, or the monitor with these bounds, looks like this from `at` on."""
+        with Image.open(io.BytesIO(jpeg)) as image:
+            picture = ScreenFrame(jpeg, *image.size, ts=at, bounds=bounds)
         self._pictures.append(picture)
         while len(self._pictures) > 1 and self._pictures[1].ts < picture.ts - _KEPT_S:
             self._pictures.popleft()
@@ -89,15 +93,15 @@ class PlayedSpeech:
         return [shown[i] for i in near]
 
 
-class _Words:
+class Words:
     """Recognizes what is played, which may be in any language, unlike what the user says.
 
     Left free, the recognizer takes a short Korean word for Chinese; held to Korean, it writes "That one!" as Korean syllables as soon
     as there is music behind it. So where the two differ, whoever reads it gets both.
     """
 
-    def __init__(self, session: SkydiveAppSession) -> None:
-        self._runtime = session.runtime
+    def __init__(self, runtime: SkyDiveRuntime) -> None:
+        self._runtime = runtime
         self._free, self._cfg = None, None
         self._loading: asyncio.Task[None] | None = None
 
@@ -122,10 +126,28 @@ class _Words:
         return " / ".join(reversed(readings.values()))
 
 
+async def sentences(speech: PlayedSpeech, words: Words, at: float, pcm: bytes) -> AsyncIterator[tuple[str, float, list[ScreenFrame]]]:
+    """This was played from `at` on. What was said in the sentences that are over now, when each began, and the screen around then."""
+    for began, sound in speech.hear(at, pcm):
+        started = time.perf_counter()
+        try:
+            said = await words.read(sound)
+        except Exception as exc:
+            print(f"[PLAYED] Not recognized: {exc}", flush=True)
+            continue
+        if said:
+            pictures = speech.around(began)
+            took = (time.perf_counter() - started) * 1000
+            print(f"[PLAYED] {format_ts(began)} {took:.0f}ms -> {len(said)} characters, {len(pictures)} pictures", flush=True)
+            yield said, began, pictures
+    if speech.goes_on:
+        words.get_ready()
+
+
 async def serve(ws: WebSocket, session: SkydiveAppSession) -> None:
     """Ask the app for what it plays as long as a task runs, and let that task read it."""
     speech = await asyncio.to_thread(PlayedSpeech, session.runtime.cfg.vad)
-    words = _Words(session)
+    words = Words(session.runtime)
     bounds: tuple[int, int, int, int] | None = None
 
     async def ask() -> None:
@@ -152,23 +174,10 @@ async def serve(ws: WebSocket, session: SkydiveAppSession) -> None:
             if not math.isfinite(at):
                 continue
             if kind == PICTURE:
-                with Image.open(io.BytesIO(payload)) as image:
-                    speech.see(ScreenFrame(payload, *image.size, ts=at, bounds=bounds))
+                speech.see(at, payload, bounds)
             elif kind == SOUND and len(payload) % 2 == 0:
-                for began, pcm in speech.hear(at, payload):
-                    started = time.perf_counter()
-                    try:
-                        said = await words.read(pcm)
-                    except Exception as exc:
-                        print(f"[PLAYED] Not recognized: {exc}", flush=True)
-                        continue
-                    if said:
-                        pictures = speech.around(began)
-                        took = (time.perf_counter() - started) * 1000
-                        print(f"[PLAYED] {format_ts(began)} {took:.0f}ms -> {len(said)} characters, {len(pictures)} pictures", flush=True)
-                        await session.crew.hear_played(said, began, pictures)
-                if speech.goes_on:
-                    words.get_ready()
+                async for said, began, pictures in sentences(speech, words, at, payload):
+                    await session.crew.hear_played(said, began, pictures)
     finally:
         asking.cancel()
         await asyncio.gather(asking, return_exceptions=True)

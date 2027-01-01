@@ -18,6 +18,8 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.agent.team import AgentTeam
+from skydive_agent.agent_screen import AgentScreen, worker
 from skydive_agent.api import played_sound
 from skydive_agent.api.played_sound import PICTURE, SOUND, PlayedSpeech
 from skydive_agent.api.server import create_app
@@ -26,12 +28,14 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ASRConfig, ContextConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore, read_lines
 from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.agent_screen.browser import HiddenBrowser
 from skydive_agent.types import ScreenFrame, format_ts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+LISTEN = worker.Room.listen  # the real one, which `conftest.py` takes away
 RATE = 16000
 T = 1_800_000_000.0
 MONITOR = (0, 0, 640, 360)
@@ -51,7 +55,7 @@ def _sound(*parts: tuple[float, bool]) -> bytes:
 
 def _shade(frame: ScreenFrame) -> int:
     with Image.open(io.BytesIO(frame.jpeg_bytes)) as image:
-        return image.convert("L").getpixel((600, 300))
+        return image.convert("L").getpixel((image.width - 40, image.height - 60))
 
 
 def test_every_sentence_has_the_moment_it_began():
@@ -75,13 +79,13 @@ def test_speech_without_a_pause_is_read_in_parts():
 def test_the_picture_that_was_shown_when_the_word_began():
     speech = PlayedSpeech(VAD)
     for i, at in enumerate((0.0, 0.7, 1.5, 2.1, 2.9, 3.6)):
-        speech.see(_picture(i * 40, T + at))
+        speech.see(T + at, _picture(i * 40).jpeg_bytes)
     assert [p.ts - T for p in speech.around(T + 1.499)] == pytest.approx([0.0, 0.7, 1.5, 2.1])
     assert [p.ts - T for p in speech.around(T + 1.501)] == pytest.approx([0.0, 0.7, 1.5, 2.1, 2.9])
     assert [p.ts - T for p in speech.around(T - 1)] == pytest.approx([0.0, 0.7])  # nothing is known about that moment
     # The steps of an animation are not what "the one before" means
     for i in range(5):
-        speech.see(_picture(i * 40 + 20, T + 4.3 + i * 0.1))
+        speech.see(T + 4.3 + i * 0.1, _picture(i * 40 + 20).jpeg_bytes)
     assert [p.ts - T for p in speech.around(T + 4.9)] == pytest.approx([2.9, 3.6, 4.7])
 
 
@@ -102,6 +106,9 @@ class _LLM:
         self.before(len(self.texts))
         yield self.turns.pop(0) if self.turns else 'done "ok"\n'
 
+    def stream_deep_action(self, messages):  # solo: one model does it all
+        return self.stream_fast_action(messages)
+
     async def reflect_low_thinking(self, messages):
         return LLMCallResult(content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}), elapsed_ms=1.0)
 
@@ -113,7 +120,8 @@ def _runtime(tmp_path, llm, **agent) -> SkyDiveRuntime:
                           frame_provider=lambda seq: _picture(250))
 
 
-def test_the_next_step_reads_it_once_with_the_screen_then_and_now(tmp_path):
+@pytest.mark.parametrize("mode", ["normal", "deep"])
+def test_the_next_step_reads_it_once_with_the_screen_then_and_now(tmp_path, mode):
     shown = [_picture(40 * i, T + 0.7 * i) for i in range(4)]
 
     def before(step):
@@ -122,13 +130,13 @@ def test_the_next_step_reads_it_once_with_the_screen_then_and_now(tmp_path):
             rt.hear_played("The one before that.", T + 1.45, shown)
 
     llm = _LLM(["click 5 5\n", "click 6 6\n"], before)
-    rt = _runtime(tmp_path, llm)
+    rt = _runtime(tmp_path, llm, mode=mode)
     asyncio.run(rt.submit_text("play the game", wait=True))
     first, second, third = llm.texts[:3]
     assert "That one!" not in first and "That one!" not in third
     assert f'- began at {format_ts(T + 0.9)}: "That one!" (on the screen at that moment: image 2)' in second
     assert '"The one before that." (on the screen at that moment: image 3)' in second
-    assert "NOT the user" in second
+    assert "NOT the user" in second and "images right after this text" in second
     assert "That one!" not in re.search(r"^Goal: .*$", second, re.M)[0]  # it does not become part of the request
     assert llm.shades[1] == pytest.approx([0, 40, 80, 120, 250], abs=3)  # the screen now is the last one
     kept = [line for line in read_lines(rt.history.history_path) if "That one!" in line]
@@ -193,7 +201,7 @@ def test_both_readings_are_given_where_they_differ(monkeypatch, free, fixed, sai
     made = []
     monkeypatch.setattr(played_sound, "make_asr", lambda cfg: made.append(cfg) or MockASR(free))
     cfg = AppConfig(asr=ASRConfig(language="ko"))
-    words = played_sound._Words(SimpleNamespace(runtime=SimpleNamespace(cfg=cfg, asr=MockASR(fixed))))
+    words = played_sound.Words(SimpleNamespace(cfg=cfg, asr=MockASR(fixed)))
     assert asyncio.run(words.read(b"")) == said
     assert [c.language for c in made] == [""] and cfg.asr.language == "ko"
 
@@ -236,6 +244,83 @@ def test_from_the_app_to_the_running_task(tmp_path):
         session = client.app.state.sessions.apps()[0]
         assert len(told) == 1 and "on the screen at that moment: image 2" in told[0]
         assert session._last_partial_text == "" and not session._voice_goal and not session.runtime.vad.in_speech
+
+
+class _Ears:
+    """In place of `windows.played_sound.PlayedSound`."""
+
+    def __init__(self, on_sound, on_picture, look):
+        self.on_sound, self.on_picture, self.look, self.closed = on_sound, on_picture, look, False
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("mode", ["normal", "deep"])
+def test_a_helper_reads_what_is_said_on_the_ais_own_screen(tmp_path, monkeypatch, mode):
+    """From the sound inside that session to the helper's next question, over the real connection between the two."""
+    from test_agent_team import _Desk, _Hands
+
+    monkeypatch.setitem(sys.modules, "windows.played_sound", SimpleNamespace(PlayedSound=_Ears))
+    monkeypatch.setattr(worker.Room, "listen", LISTEN)
+    monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
+
+    def play(ears):
+        for i in range(3):
+            ears.on_picture(T + 0.7 * i, _picture(40 * i))
+        ears.on_sound(T, _sound((1.0, False), (0.6, True), (0.5, False)))
+
+    async def run():
+        import uvicorn
+        from starlette.applications import Starlette
+        from starlette.routing import WebSocketRoute
+
+        desk = _Desk()
+        room = worker.Room(desk, _Hands(desk))
+        screen = AgentScreen(0, lambda: None)
+        screen._token = "t"
+        server = uvicorn.Server(uvicorn.Config(Starlette(routes=[WebSocketRoute("/w", screen.serve)]), port=0, log_level="error"))
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        inside = asyncio.create_task(worker.serve(f"ws://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/w?token=t", room))
+        while not screen.ready:
+            await asyncio.sleep(0.01)
+
+        heard = []
+
+        def before(step):
+            if step == 1:
+                assert not room._ears  # nobody listens before a program is open there
+            elif room._ears and not heard:
+                heard.append(next(iter(room._ears.values())))
+                threading.Thread(target=play, args=(heard[0],)).start()  # from a thread, as in reality
+
+        llm = _LLM(['open_app "game"\n'] + ["wait 2500\n"] * 4, before)
+        rt, reports = _runtime(tmp_path, llm, mode=mode), asyncio.Queue()
+        rt.cfg.agent.dry_run = False
+        monkeypatch.setattr(AgentTeam, "apps", True)
+        team = rt.agents = AgentTeam(screen, HiddenBrowser(), rt, lambda *report: reports.put(report))
+        await team.order("play", ["play the game"])
+        _, report = await asyncio.wait_for(reports.get(), 20)
+        assert "(completed)" in report
+        told = [(text, shades) for text, shades in zip(llm.texts, llm.shades) if '"That one!"' in text]
+        assert len(told) == 1 and "(on the screen at that moment: image 2)" in told[0][0] and "NOT the user" in told[0][0]
+        assert told[0][1][:3] == pytest.approx([0, 40, 80], abs=3)
+        for _ in range(100):
+            if heard[0].closed:
+                break
+            await asyncio.sleep(0.02)
+        assert heard[0].closed and not screen._ears and not room._ears
+        assert _shade(heard[0].look()) > 200  # it looks without a turn at the mouse
+        room.listen(next(iter(room._gone)), True)
+        assert not room._ears  # one that has left does not listen again
+        inside.cancel()
+        server.should_exit = True
+        await asyncio.gather(inside, serving, return_exceptions=True)
+        await rt.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 50))
 
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="the client needs Windows")

@@ -1310,7 +1310,8 @@ class SkyDiveRuntime:
         if any(" / " in said for said, _began, _pictures in played):
             lines.append("Words with ` / ` between are the same words, recognized twice: take what makes sense.")
         if shown:
-            lines.append("The first images of this message show what was on the screen then, one after the other: " + ", ".join(
+            # Claude Code is sent the steps before in the same message, with their images in front of this text
+            lines.append("The images right after this text, counted from 1 there, show what was on the screen then, one after the other: " + ", ".join(
                 f"image {i} from {format_ts(p.ts)[11:]}" for i, p in enumerate(shown, 1)
             ) + ". The last image is the screen now: only there do positions count.")
         lines.append("To wait for what it says next, use `wait 2500`: that ends as soon as something has been said.")

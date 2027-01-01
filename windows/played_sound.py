@@ -17,17 +17,40 @@ from PIL import Image
 from skydive_agent.types import ScreenFrame
 
 if __package__:
-    from .echo_cancel import _CHECK_S, _LATE, _QUIET, _SAMPLE, _Capture, _default, _device, _enumerator
-    from .ui_glass import _Refs
+    from .echo_cancel import _CHECK_S, _LATE, _QUIET, _SAMPLE, _Capture, _default, _device, _enumerator, _guid
+    from .ui_glass import P, U, _invoke, _Refs
 else:
-    from echo_cancel import _CHECK_S, _LATE, _QUIET, _SAMPLE, _Capture, _default, _device, _enumerator
-    from ui_glass import _Refs
+    from echo_cancel import _CHECK_S, _LATE, _QUIET, _SAMPLE, _Capture, _default, _device, _enumerator, _guid
+    from ui_glass import P, U, _invoke, _Refs
 
 _SECOND = 10_000_000  # of Windows' audio clock, which is the one of `time.perf_counter`
 _LOOK_S = 0.1  # how often to look at the screen while something plays: a game may change it every 0.6 s
 _IDLE_LOOK_S = 1.0  # and while nothing has played for `_RECENT_S`
 _RECENT_S = 60.0
 _CHANGED = 0.01  # share of the screen that makes it another picture. A clock, a caret or a small counter changes less
+
+
+def silence() -> None:
+    """In the AI's own session: keep what it plays from the user's speakers. Who listens inside hears it all the same.
+
+    Never returns, as a new connection brings a new output. Each is muted once, so that the user can turn it on in there.
+    """
+    ct.oledll.ole32.CoInitializeEx(None, 0)
+    done = ""
+    while True:
+        refs = _Refs()
+        try:
+            enumerator = _enumerator(refs)
+            if (ident := _default(enumerator, 0)) != done:
+                if ident.startswith("{3."):  # an output over remote desktop: never one of the PC's own
+                    volume = refs.create(_device(refs, enumerator, ident), 3, ct.pointer(_guid("5cdf2c82-841e-4546-9722-0cf74078229a")), U(1), P())
+                    _invoke(volume, 14, ct.c_int(1), P())  # IAudioEndpointVolume.SetMute
+                done = ident
+        except OSError:  # it is just coming or going
+            pass
+        finally:
+            refs.close()
+        time.sleep(0.5)
 
 
 def _small(picture: ScreenFrame) -> np.ndarray:

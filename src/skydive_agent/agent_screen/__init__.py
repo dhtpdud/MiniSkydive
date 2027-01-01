@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -40,6 +40,7 @@ class AgentScreen:
         self._sending = asyncio.Lock()
         self._ids = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._ears: dict[str, asyncio.Queue[tuple[str, float, bytes]]] = {}  # the agents that listen to what plays there
         self.texts: dict[str, str] = {}  # the window's words in the user's language, English without them
         self._stopping = False  # told to go away, which takes the window a moment
         self._lost = False  # the worker has gone and does not come back, even if the window is still there
@@ -148,6 +149,10 @@ class AgentScreen:
         try:
             while True:
                 answer = await ws.receive_json()
+                if "played" in answer:
+                    if (ears := self._ears.get(answer["agent"])) is not None:
+                        ears.put_nowait((answer["played"], answer["at"], base64.b64decode(answer["data"])))
+                    continue
                 waiting = self._answers.get(answer.get("id"))
                 if waiting is not None and not waiting.done():
                     waiting.set_result(answer)
@@ -178,6 +183,18 @@ class AgentScreen:
             raise ScreenGone("the agents' screen has stopped answering") from None
         finally:
             self._answers.pop(call_id, None)
+
+    async def listen(self, agent: str, *, hide_secrets: bool) -> AsyncIterator[tuple[str, float, bytes]]:
+        """What plays there from now on, until `agent` leaves: ("sound", when, PCM16) and, whenever it changes, ("picture", when, JPEG)."""
+        pieces = self._ears[agent] = asyncio.Queue()
+        try:
+            got = await self.call("listen", agent=agent, hide_secrets=hide_secrets)
+            if not got.get("ok"):
+                raise RuntimeError(got.get("error") or "nothing can be heard")
+            while True:
+                yield await pieces.get()
+        finally:
+            self._ears.pop(agent, None)
 
     async def look(self, agent: str, *, max_edge: int, jpeg_quality: int, hide_secrets: bool = True) -> ScreenFrame:
         """What `agent` sees: its own windows, with those of the others greyed out."""
