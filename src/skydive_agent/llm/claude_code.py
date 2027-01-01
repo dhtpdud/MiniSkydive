@@ -32,6 +32,10 @@ _KEPT_ENV = {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GIT_BA
 _LINE_LIMIT = 2**26  # one printed line can hold a whole reply
 _SPARES = 2  # acting and planning may use another model or effort
 _SPARE_S = 600.0  # a spare holds about 200 MB
+# It prints something within 2 s, and then every second or so, also while the model thinks. After so long without a line the
+# request is stuck: on 2027-01-01, 99 % of 641 began to answer within 9 s, one took 47 s, one 196 s, and one said nothing in 60 s.
+# shortcut: a version that prints nothing while the model thinks is asked twice at high effort; the second time it may take as long as it needs
+_STUCK_S = 20.0
 
 # It is used to having tools, and `_pack` shows it the replies of both modes, the planner's JSON and the command lines
 _NO_TOOLS = (
@@ -65,24 +69,34 @@ def _pack(messages: list[dict[str, Any]]) -> bytes:
     return json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}).encode() + b"\n"
 
 
-async def _events(proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool) -> AsyncIterator[dict[str, Any]]:
-    """The API's stream events, and last the CLI's own `result` or `control_response`."""
+async def _events(
+    proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool, patience: float | None = None
+) -> AsyncIterator[dict[str, Any]]:
+    """The API's stream events, and last the CLI's own `result` or `control_response`.
+
+    `patience`: instead of `read_s` for as long as nothing of the reply can have been used, so that it can be asked for again.
+    """
+    patience = patience or read_s
     assert proc.stdout
     spoke = False
     while True:
         try:
-            line = await asyncio.wait_for(proc.stdout.readline(), read_s)
+            line = await asyncio.wait_for(proc.stdout.readline(), patience)
         except TimeoutError:
             raise httpx.ReadTimeout("Claude Code did not answer in time") from None
         if not line:
             raise httpx.RemoteProtocolError("Claude Code stopped before it finished its reply")
         item = json.loads(line)
         event = item.get("event") or {}
+        if item.get("subtype") == "api_retry":
+            print(f"[CLAUDE CODE] It tries again by itself: {item.get('error_status')} {item.get('error')}", flush=True)
         # After a dropped connection the CLI writes the reply again from the start, and its actions would run twice.
         if streaming and spoke and (item.get("subtype") == "api_retry" or event.get("type") == "message_start"):
             raise httpx.RemoteProtocolError("Claude Code lost the connection in the middle of a reply")
         spoke = spoke or bool((event.get("delta") or {}).get("text"))
         if event:
+            if streaming and spoke:
+                patience = read_s
             yield event
             if not streaming and spoke and (event.get("delta") or {}).get("stop_reason") == "max_tokens":
                 # The CLI now has the model go on from there, and its own `result` would hold only what comes after the cut
@@ -95,15 +109,15 @@ async def _events(proc: asyncio.subprocess.Process, read_s: float | None, stream
 
 class _Reply(httpx.AsyncByteStream):
     def __init__(self, transport: ClaudeCodeTransport, proc: asyncio.subprocess.Process,
-                 first: dict[str, Any], rest: AsyncIterator[dict[str, Any]]):
-        self._transport, self._proc, self._first, self._rest = transport, proc, first, rest
+                 head: list[dict[str, Any]], rest: AsyncIterator[dict[str, Any]]):
+        self._transport, self._proc, self._head, self._rest = transport, proc, head, rest
         self._done = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        event = self._first
+        event = self._head.pop(0)
         while event["type"] != "result":
             yield b"data: " + json.dumps(event).encode() + b"\n\n"
-            event = await anext(self._rest)
+            event = self._head.pop(0) if self._head else await anext(self._rest)
         self._done = True
         if event.get("is_error"):  # ending normally would run an action that was cut short
             raise httpx.RemoteProtocolError(_error_text(event))
@@ -143,21 +157,30 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         if request.url.path == "/ready":
             self._background(self._keep_spare(key))
             return httpx.Response(200)
-        proc = await self._take(key)
-        events = _events(proc, request.extensions.get("timeout", {}).get("read"), body["stream"])
-        try:
-            assert proc.stdin
-            with suppress(ConnectionError):  # it already gave up; what it printed says why
-                proc.stdin.write(_pack(body["messages"]))
-                await proc.stdin.drain()
-            event = await anext(events)
-            while not body["stream"] and event["type"] != "result":
-                event = await anext(events)
-        except BaseException:
-            self.finish(proc, kill=True)
-            raise
-        if event["type"] != "result":
-            return httpx.Response(200, stream=_Reply(self, proc, event, events))
+        read_s = request.extensions.get("timeout", {}).get("read")
+        tries = [read_s] if read_s is not None and read_s <= _STUCK_S else [_STUCK_S, read_s]
+        while True:
+            patience = tries.pop(0)
+            proc = await self._take(key)
+            events = _events(proc, read_s, body["stream"], patience)
+            try:
+                assert proc.stdin
+                with suppress(ConnectionError):  # it already gave up; what it printed says why
+                    proc.stdin.write(_pack(body["messages"]))
+                    await proc.stdin.drain()
+                head = [await anext(events)]
+                # Nothing can be carried out before its first words, so until then it may be asked again
+                while head[-1]["type"] != "result" and not (body["stream"] and (head[-1].get("delta") or {}).get("text")):
+                    head.append(await anext(events))
+                break
+            except BaseException as exc:
+                self.finish(proc, kill=True)
+                if not tries or not isinstance(exc, httpx.ReadTimeout):
+                    raise
+                print(f"[CLAUDE CODE] Nothing for {patience:.0f} s, so it is asked again", flush=True)
+        event = head[-1]
+        if body["stream"] and len(head) > 1:
+            return httpx.Response(200, stream=_Reply(self, proc, head, events))
         self.finish(proc, kill=event.get("stop_reason") == "max_tokens")
         if event.get("is_error"):
             return httpx.Response(500, text=_error_text(event))  # not 400, which is read as a refused field
