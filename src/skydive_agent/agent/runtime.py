@@ -153,9 +153,13 @@ _LOOKS_AGAIN_S = 0.05
 _ANSWERS_S = 0.02  # So long after a form was filled in a little it is first looked at what that has done
 _PICTURE_S = 0.025  # So long it takes to get the screen in small
 _UNFOLDS_S = 0.3  # So long a list may take to unfold before it is looked for as anything else that comes up
+_PLAIN = 32  # Of 255: with no more contrast than this there is nothing to know a place by. Text drawn anew differs by about 20, other text by far more
+_REDRAWN = 0.5  # Share of a place that text drawn anew may change a little. A page that goes dim, or a dialog fading in, changes nearly all of it
 _FADES = 2  # So little of 255 a page changes when a dialog begins to fade in. One at rest is the same to the last pixel
 _WATCHED_S = 0.15  # So long a control is watched before the last look at it, unless it has just come up and the picture shows that all is at rest
 _OPENING_S = 3.0  # How long the window of an app or a page may take to show
+_LATE_S = 0.35  # So long after a click what it brings up may still be on its way
+_AROUND = 32  # This part of the screen's width and height, to each side of an X Y, is looked at to know it again. What is beside it may change
 _KEYS_MOVED = 0.0005  # Share that a small game character changes by moving. The clock or a caret changes less
 
 
@@ -903,6 +907,38 @@ class SkyDiveRuntime:
         if pressed is not None and pressed.id == control.id:  # "Next" twice: the second page has not been seen
             return False
         return self._is_harmless(control)
+
+    async def _looks_as_before(self, cmd: ActionCommand, done: list[ActionResult], meant: uia.Control | None, seen: Image.Image | None) -> bool:
+        """Whether an X Y can be clicked although a click or drag before it in the reply (`done`) has changed the screen: what was there on the
+        picture that the reply answers to (`seen`) is still there, and nothing has come up over it. For what Windows does not tell of."""
+        last = next(r.command for r in reversed(done) if r.command.verb not in _NON_GUI_VERBS | {"wait"})
+        if (cmd.verb != "click" or last.verb not in ("click", "drag") or names_control(cmd) or not seen or not self.looks_at
+                or self.shares_screen() or meant is not None and not self._is_harmless(meant)):
+            return False
+        left, top, width, height = self.looks_at
+        x, y = on_desktop(cmd.args, self._latest_frame, self.cfg.agent.coord_space)
+        w, h = width // _AROUND, height // _AROUND
+        for before in (r.command for r in done if r.ok and r.command.verb in ("click", "double_click")):
+            bx, by = on_desktop(before.args, self._latest_frame, self.cfg.agent.coord_space)
+            if abs(bx - x) < 2 * w and abs(by - y) < 2 * h:  # "Next" twice: the second page has not been seen
+                return False
+        scale = seen.width / width
+        spot = (max(0, round((x - w - left) * scale)), max(0, round((y - h - top) * scale)),
+                min(seen.width, round((x + w - left) * scale)), min(seen.height, round((y + h - top) * scale)))
+        if spot[0] >= spot[2] or spot[1] >= spot[3]:  # on another monitor
+            return False
+        was = seen.crop(spot)
+        darkest, brightest = was.getextrema()
+        if brightest - darkest <= _PLAIN:  # an empty place looks the same on any page
+            return False
+        others = ([(spot[0], t) for t in range(seen.height - was.height + 1) if t != spot[1]]
+                  + [(l, spot[1]) for l in range(seen.width - was.width + 1) if l != spot[0]])
+        if any(_changed_share(was, seen.crop((l, t, l + was.width, t + was.height)), _PLAIN) < _SCREEN_STILL for l, t in others):
+            return False  # one of a list: if a row has gone, the button of another row is there now
+        await asyncio.sleep(self._acted_at + _LATE_S - time.perf_counter())
+        now = await self._glance()
+        return (now is not None and now.size == seen.size and _changed_share(was, now.crop(spot), _FADES) < _REDRAWN
+                and _changed_share(was, now.crop(spot), _PLAIN) < _SCREEN_STILL)
 
     async def _keeps_the_keyboard(self, cmd: ActionCommand, last: ActionCommand, pressed: uia.Control | None) -> bool:
         """Whether the keys are where the model wants them, and not in a dialog or page that has come up."""
@@ -1880,6 +1916,7 @@ class SkyDiveRuntime:
 
             burst_steps = 0
             planned_at = 0  # step of the last planner check
+            live = False  # whether the screen has moved by itself since then
             talk_rounds = 0
             burst_action_results: list[ActionResult] = []
             any_gui_executed_in_task = False
@@ -2244,8 +2281,9 @@ class SkyDiveRuntime:
                                 why, changed = (came, False) if isinstance(came, str) else (_CHANGED, True)
                                 ahead = ahead or changed
                             else:
-                                changed = why == _CHANGED and not early_partial and await self._goes_on(
-                                    cmd, last.command, pressed, meant if filling else None)
+                                changed = why == _CHANGED and not early_partial and (
+                                    await self._goes_on(cmd, last.command, pressed, meant if filling else None)
+                                    or not ahead and await self._looks_as_before(cmd, step_results, meant, seen))
                             if why and not changed:
                                 left_out = f"`{cmd.raw}` and the lines after it were NOT carried out: {why}{self._unasked()}"
                             if left_out or self._cancel_event.is_set():
@@ -2601,6 +2639,7 @@ class SkyDiveRuntime:
                         coord_space=self.cfg.agent.coord_space,
                     )
                 burst_action_results.extend(step_results)
+                live = live or had_live_motion
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
@@ -2623,7 +2662,8 @@ class SkyDiveRuntime:
                             recent_key_frames = recent_key_frames[-8:]
                     cycle_len = _detect_cycle(recent_signatures, recent_key_frames) if had_gui_action else 0
                     repeated_same_action = cycle_len > 0
-                    if playing:  # The game goes on while the planner thinks: ask it as seldom as while waiting
+                    # The game, or a partner who works on, does not wait while the planner thinks: ask it as seldom as while waiting
+                    if playing or live and all(r.ok for r in burst_action_results):
                         burst_steps = min(burst_steps, max(1, self.cfg.agent.fast_burst_max_steps - 1))
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
@@ -2843,7 +2883,7 @@ class SkyDiveRuntime:
                     )
                     burst_action_results = []
                     burst_steps = 0
-                    planned_at = step
+                    planned_at, live = step, False
                     recent_signatures.clear()
                     recent_key_frames.clear()
                     consecutive_waits = 0
