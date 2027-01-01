@@ -197,9 +197,12 @@ def test_what_is_only_a_bit_like_something_known_waits_for_the_model():
     unanswered = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3)
     player._decide(unanswered, None, 0.75)  # better than nothing
     assert pressed == ["a", "b", "a"]
+    crowded = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3, crowded=True)
+    player._decide(crowded, "b", 0.2)  # the model may have meant the one before it
+    assert pressed == ["a", "b", "a", "a"]
     too_late = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.9)
     player._decide(too_late, "a", 0.9)
-    assert pressed == ["a", "b", "a"]
+    assert pressed == ["a", "b", "a", "a"]
 
 
 def test_a_model_that_is_wrong_about_the_future_spoils_nothing_for_later():

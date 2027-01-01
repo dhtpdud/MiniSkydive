@@ -295,6 +295,7 @@ class Moment:
     at: float
     took: float  # how long its bar took to fill up
     early: Callable[[], str | None] | None = None
+    crowded: bool = False  # another one came just before, and the model may have meant that one
     after: Callable[[], str | None] | None = None
     change: np.ndarray | None = None
     guess: str | None = None
@@ -321,6 +322,7 @@ class Player:
         self._early: list[tuple[Bar, Callable[[], str | None]]] = []
         self._questions = 0
         self._quiet_at = 0.0
+        self._last_at = 0.0  # when the last moment was
         self.presses = 0
         self.log: list[tuple[float, str | None, str]] = []  # the moment, what was pressed, and why
 
@@ -354,7 +356,8 @@ class Player:
         for bar in self._bars.look(now, picture):
             early = next((answer for b, answer in self._early if b is bar), None)
             self._early = [e for e in self._early if e[0] is not bar]
-            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, early))
+            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, early, crowded=bar.began < self._last_at))
+            self._last_at = bar.full_at
         self._ask_early(now)
         self._learn_noise(now)
         for moment in self._moments:
@@ -455,10 +458,12 @@ class Player:
         perhaps, sure = (_RATHER_LIKE, _VERY_LIKE) if self._unknown() else (_LIKE, _RATHER_LIKE)
         if moment.guess and moment.alike >= sure:
             self._hit(moment, moment.guess, f"like {moment.alike:.2f}")
-        elif told in self._keys:
+        elif told in self._keys and not moment.crowded:
             self._hit(moment, told, "told before")
         elif moment.guess and moment.alike >= perhaps and (late > _WAITS or moment.early is None or told):
             self._hit(moment, moment.guess, f"perhaps like {moment.alike:.2f}")
+        elif told in self._keys and late > _WAITS:
+            self._hit(moment, told, "told before, if that one was meant")
 
     def _hit(self, moment: Moment, key: str, why: str) -> None:
         self._press(key)

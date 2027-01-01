@@ -28,7 +28,8 @@ _SYSTEM = (
     "You are the eyes of a program that plays a game. The program presses a key for each thing that happens, and asks you which one it is. "
     "Reply with that key alone and nothing else."
 )
-_EARLY = "A bar is filling up, and when it is full, one of these happens. What is about to happen next, and has not happened yet? The key alone."
+# Asked what is about to happen, Sonnet 5.6 thought first 11 times of 12 and took 2.0 s; asked what fits, once, and 0.9 s
+_EARLY = "The picture is from just before one of these. Which one fits it best? The key alone."
 _AFTER = (
     "These pictures follow each other within about half a second. Right after the second one, one of these things happened. Which one? "
     "What was already going on before that is not meant, even if it still shows. The key alone."
