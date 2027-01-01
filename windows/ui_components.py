@@ -783,7 +783,9 @@ class RichWindowsUIMixin:
         filled = bool(self._draft.get().strip())
         if self.task_active and not busy:
             self._task_ended = time.monotonic()
-        self.task_active = busy
+        if self.task_active != busy:
+            self.task_active = busy
+            self._leave_keyboard()
         lit = {widget for widget in (self._pill, self._mic) if widget in (focus, self._hovered)}
         action = self._pill_action()
         key = (text, accent, busy, wave, focused, filled, bool(self._draft.get()), self._lang(),
@@ -1025,7 +1027,19 @@ class RichWindowsUIMixin:
         win.configure(bg=KEY_COLOR)
         if sys.platform == "win32":
             win.wm_attributes("-transparentcolor", KEY_COLOR)
+        win.bind("<Map>", lambda e: self._leave_keyboard() if e.widget is win else None)
         return win
+
+    def _leave_keyboard(self):
+        """While the AI works, a click on the bar or a card does not bring it to the front: what the AI types or plays goes to the window there."""
+        if sys.platform != "win32":
+            return
+        user = ctypes.windll.user32
+        for win in (self.root, self._reply_win, None if self._active_drawer == "api" else self._drawer_win):  # keys are typed into that one
+            if win and win.winfo_ismapped():
+                hwnd = self._hwnd_of(win)
+                style = user.GetWindowLongW(hwnd, -20)
+                user.SetWindowLongW(hwnd, -20, style | 0x08000000 if self.task_active else style & ~0x08000000)  # NOACTIVATE
 
     def _position_cards(self):
         left, top, right, bottom = self._area
@@ -1175,6 +1189,7 @@ class RichWindowsUIMixin:
         body.pack(fill="x")
         body.insert("1.0", text.strip())
         body.configure(state="disabled")
+        body.bind("<Button-1>", lambda _e: body.focus_force())  # to copy from it, also while the AI works
         def fit_reply(event):
             if event.width <= 1:
                 return
