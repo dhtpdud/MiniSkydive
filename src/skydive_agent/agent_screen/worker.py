@@ -127,8 +127,25 @@ class Desk:
         self._u.EnumWindows(self._visit_type(visit), 0)
         return found
 
+    def everything(self) -> set[int]:
+        """Also what `windows` leaves out: a program in the notification area hides its window, and it is not new once that shows."""
+        found: set[int] = set()
+        self._u.EnumWindows(self._visit_type(lambda handle, _: found.add(handle) or True), 0)
+        return found
+
     def foreground(self) -> int:
         return self._u.GetForegroundWindow() or 0
+
+    def panel(self) -> bool:
+        """Whether the Start menu, the search or the like is in front: Windows lists none of them, and lets no window before them."""
+        return self.foreground() not in self.everything() | {0}
+
+    def close_panel(self) -> None:
+        for _ in range(3):  # in the search, the first Esc only clears the text
+            if not self.panel():
+                return
+            self.hands._send_inputs([self.hands._vk_input(0x1B), self.hands._vk_input(0x1B, up=True)])
+            time.sleep(0.3)
 
     def at(self, x: int, y: int) -> int:
         return self._u.GetAncestor(self._u.WindowFromPoint(w.POINT(x, y)), 2) or 0  # GA_ROOT
@@ -143,7 +160,10 @@ class Desk:
             self._u.SetForegroundWindow(handle)
             time.sleep(0.005)
             if time.monotonic() > until:
-                raise RuntimeError("your window could not be brought to the front")
+                name, pid = ctypes.create_unicode_buffer(64), w.DWORD()
+                self._u.GetClassNameW(self.foreground(), name, 64)
+                self._u.GetWindowThreadProcessId(self.foreground(), ctypes.byref(pid))
+                raise RuntimeError(f"your window could not be brought to the front, where {name.value!r} of process {pid.value} is")
 
     def maximize(self, handle: int) -> None:
         if self._u.GetWindowLongW(handle, -16) & 0x00010000:  # WS_MAXIMIZEBOX
@@ -293,7 +313,11 @@ class Room:
         if self._copied.get(agent) != self._copied.get(self._last):
             self.desk.copy(self._copied.get(agent))
         self._copies = self.desk.copies()
-        self._last = agent
+        before, self._last = self._last, agent
+        if agent is not None and self.desk.panel():
+            if before == agent:
+                return  # it has opened this itself, and goes on in it
+            self.desk.close_panel()
         if agent is not None and self._owner.get(self.desk.foreground()) != agent:
             mine = next((x for x in self.desk.windows() if self._owner.get(x.handle) == agent and not x.popup), None)
             if mine is not None:
@@ -309,7 +333,7 @@ class Room:
             self._pid.update((x.handle, x.pid) for x in self.desk.windows() if x.handle == front)
         self._holds_button = verb == "mouse_down" or (self._holds_button and verb != "mouse_up")
         now = time.monotonic()
-        if not (self._holds_button or self._menus(agent) - self._menus_before):
+        if not (self._holds_button or self._menus(agent) - self._menus_before or self.desk.panel()):
             self._keeper = None
             return
         if self._keeper != agent:
