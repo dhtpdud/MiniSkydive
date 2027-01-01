@@ -145,7 +145,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[MiniSkydive] Starting HTTP/WS server on http://{cfg.server.host}:{cfg.server.port} ...", flush=True)
         # The Windows app asks for this every other second, to notice when the brain hangs
         logging.getLogger("uvicorn.access").addFilter(lambda record: '"GET /v1/config ' not in record.getMessage())
-        uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+        # On Windows Python can lose count of a connection that the other side cut off, and would wait for it for ever
+        uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, timeout_graceful_shutdown=3)
         return
 
     if args.cmd == "asr-serve":
