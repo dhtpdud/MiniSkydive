@@ -645,6 +645,64 @@ def test_startup_programs_are_switched_off_for_a_moment_and_put_back(tmp_path):
         "off=3 on=2 app=2", "never set=3 off=3 on=3 app=1", "off=3 on=2 app=2 / off=3 on=2 app=2", "1+4", "False"], done.stdout + done.stderr
 
 
+def test_the_user_sees_every_helper_and_can_stop_just_one(tmp_path, monkeypatch):
+    monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
+
+    async def run():
+        rt, screen, got, lists = _owner(tmp_path, ""), _Screen(), asyncio.Queue(), []
+        rt.cfg.agent.max_agents, rt.cfg.agent.modes = 2, [ModeProfile("가벼움", "deep", "x")]
+        team = rt.agents = AgentTeam(screen, _NoWeb(), rt, lambda *report: got.put(report))
+        team.card = lambda: "7"
+        rt.on_event(lambda ev: lists.append(ev.data["helpers"]) if ev.type == "agents.working" else None)
+
+        async def until(true):
+            async with asyncio.timeout(20):
+                while not true():
+                    await asyncio.sleep(0.01)
+
+        await team.order("셋 해줘", ["[가벼움] 느린 일 하나", "느린 일 둘", "빠른 일"])
+        await until(lambda: lists and sum(h["seconds"] is not None for h in lists[-1]) == 2)
+        one, two, quick = lists[-1]
+        assert [h["job"] for h in lists[-1]] == ["느린 일 하나", "느린 일 둘", "빠른 일"] and quick["seconds"] is None
+        assert [h["agent"] for h in lists[-1]] == ["가벼움", "", ""]  # "" = one like the lead
+        assert {h["task_id"] for h in lists[-1]} == {"7"} and 0 <= one["seconds"] < 20
+        before = len(lists)
+        await team.drop(one["id"])
+        assert [h["job"] for h in lists[before]] == ["느린 일 둘", "빠른 일"]  # at once, not when it has left
+        await until(lambda: [h["job"] for h in lists[-1]] == ["느린 일 둘"])  # its place was free for the next one
+        assert got.empty() and not await team.drop(one["id"]) and not await team.drop("") and team.busy
+        await team.drop(two["id"])
+        _, reports = await asyncio.wait_for(got.get(), 20)
+        stopped, also, done = reports.splitlines()
+        assert stopped.startswith("1. (stopped by the user") and also.startswith("2. (stopped by the user") and done.startswith("3. (completed)")
+        await until(lambda: not team.busy)
+
+        # Nobody waits for a report if all of it was stopped, here by the card of its task
+        await team.order("둘 해줘", ["느린 일 하나", "느린 일 둘"])
+        await until(lambda: len(lists[-1]) == 2)
+        assert await team.drop("7") == {"7"}
+        assert not team.busy and lists[-1] == [] and got.empty() and not team._jobs
+
+        # Everything at once, while one of them has not begun yet and the others take a while to leave
+        leave = _Helper.aclose
+
+        async def slowly(helper):
+            await asyncio.sleep(0.2)
+            await leave(helper)
+
+        monkeypatch.setattr(_Helper, "aclose", slowly)
+        await team.order("셋 해줘", ["느린 일 하나", "느린 일 둘", "느린 일 셋"])
+        await until(lambda: sum(h["seconds"] is not None for h in lists[-1]) == 2)
+        await asyncio.sleep(0.3)
+        await team.stop()
+        assert lists[-1] == []
+        await until(lambda: all(line[0] == "✗" for line in screen.shown[-1]))
+        assert len(screen.shown[-1]) == 3 and got.empty()
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("mode", ["normal", "deep"])
 def test_the_acting_model_starts_a_simple_job_without_the_planner(tmp_path, monkeypatch, mode):
     monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
@@ -774,6 +832,7 @@ def test_a_sub_agent_uses_the_ais_of_its_mode_and_their_keys_only(tmp_path, monk
             rt.llm = main
             helper = _Helper(rt, AgentTeam(_Screen(), _NoWeb(), rt, None), "helper-1", light)
             assert (helper.cfg.agent.mode, helper.cfg.llm.fast) == ("deep", None)
+            assert helper.cfg.agent.max_steps_per_task == rt.cfg.agent.max_steps_per_task == float("inf")  # no limit of its own
             assert "Be brief." in helper.memory.system_prompt and "Ask first." not in helper.memory.system_prompt
             rt.cfg.agent.profiles, rt.cfg.llm.model = [], "changed"  # the user saves other settings meanwhile
             assert await use(helper.llm) == "BB" and not a.requests

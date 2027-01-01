@@ -97,6 +97,7 @@ _PROFILE = ("name", "dialect", "url", "model", "effort", "web_search", "instruct
 
 # To the user this is an agent. In the code and in saved files it is a "mode", as it was called in earlier versions.
 _MODE = ("mode_name", "agent_mode", "fast_profile", "planner_profile", "use_for", "common_instructions")
+_HELPERS_SHOWN = 6  # of each task in the small list; the full history has all
 _MANY_AGENTS = 4  # From here on the settings warn of what they cost
 
 
@@ -238,6 +239,8 @@ def read_settings_file(text):
 
 
 class RichWindowsUIMixin:
+    helpers: list = []  # replaced as a whole with each message of the brain
+
     wake_word = ""  # shown in hints; empty when the brain needs no wake word
     voice_enrolled = False
     echo_outputs = DEFAULT_OUTPUT
@@ -1089,7 +1092,7 @@ class RichWindowsUIMixin:
         for child in win.winfo_children():
             child.destroy()
         card = self._panel(win, 22, surface="bar_bg", inset=19, top=13)
-        active = any(item["state"] == "active" for item in self.tasks_history)
+        active = any(map(self._is_running, self.tasks_history))
         title = {"ink": "tip_ink", "api": "drawer_api_title",
                  "activity": "drawer_act_active" if active else "drawer_act_title"}[kind]
         header = self._card_header(card, t(title), self._close_drawer, "action")
@@ -1108,21 +1111,25 @@ class RichWindowsUIMixin:
             self._button(header, t("btn_full_history"), self._open_history_window, kind="link").pack(side="right")
             if not self.tasks_history:
                 self._label(card, t("act_empty"), 13, color="secondary", anchor="w").pack(fill="x", pady=sp(10))
-            running = sum(item["state"] == "active" for item in self.tasks_history)
-            for item in sorted(self.tasks_history, key=lambda i: i["state"] != "active")[:max(4, running)]:
+            running = sum(map(self._is_running, self.tasks_history))
+            for item in sorted(self.tasks_history, key=lambda i: not self._is_running(i))[:max(4, running)]:
                 row = self._frame(card)
                 row.pack(fill="x", pady=sp(2))
-                state = item["state"]
-                color = "sky" if state == "active" else "emerald" if state == "done" else "rose"
-                self._label(row, "●", 10, color=color).pack(side="left", padx=(0, sp(8)))
-                if state == "active":
-                    self._button(row, t("btn_stop"), lambda i=item: self._stop_task(i), kind="danger").pack(side="right")
+                running = self._is_running(item)
+                self._label(row, "●", 10, color="sky" if running else "emerald" if item["state"] == "done" else "rose").pack(
+                    side="left", anchor="n", padx=(0, sp(8)), pady=(sp(5), 0))
+                if running:
+                    self._work_row(row, item, item["title"], lambda i=item: self._stop_task(i), 14, short=True, bold=True)
                 else:
                     self._label(row, self._format_age(item["at"]), 12, color="secondary").pack(side="right")
                     self._button(row, "", lambda i=item: self._send_task(i["title"]),
                                  icon="rerun", kind="quiet").pack(side="right", padx=sp(6))
-                self._label(row, self._short_title(item["title"]), 14, bold=state == "active",
-                            anchor="w", width=1).pack(side="left", expand=True, fill="x")
+                    self._label(row, self._short_title(item["title"]), 14, anchor="w", width=1).pack(side="left", expand=True, fill="x")
+                helpers = self._helpers_of(item)
+                self._helper_rows(card, item, helpers[:_HELPERS_SHOWN], short=True)
+                if len(helpers) > _HELPERS_SHOWN:
+                    self._button(card, t("helper_more", n=len(helpers) - _HELPERS_SHOWN), self._open_history_window,
+                                 kind="link").pack(anchor="w", padx=sp(18))
             self.tk.Frame(card, height=1, bg=self.p["border"]).pack(fill="x", pady=sp(8))
             self._label(card, t("shortcut_foot"), 12, color="secondary").pack(anchor="w")
         elif kind == "api":
@@ -1337,7 +1344,7 @@ class RichWindowsUIMixin:
         else:
             self._cursor_item_ids = [self.canvas.create_image(x, y, image=self._cursor_photo, anchor="nw")]
 
-    def _record_task(self, title, *, state="active", note=None, task_id=None, notes=None):
+    def _record_task(self, title, *, state="active", note=None, task_id=None, notes=None, agent=""):
         """The server sends a snapshot keyed by task_id, including previous notes."""
         title = title.strip()
         if not title:
@@ -1346,15 +1353,21 @@ class RichWindowsUIMixin:
         item = next((i for i in hist if task_id and i.get("task_id") == task_id), None)
         if not task_id and hist and hist[0]["title"] == title and hist[0]["state"] == "active":
             item = hist[0]
+        went_on = item is not None and self._is_running(item)
         if item is None:
             item = {"task_id": task_id, "notes": []}
             hist.insert(0, item)
             del hist[40:]
-        item.update(title=title, state=state, at=time.time())
+        item.update(title=title, state=state, at=time.time(), agent=agent or item.get("agent", ""))
+        if state == "active" and not went_on:
+            item["began"] = time.monotonic()
         if isinstance(notes, list):
             item["notes"] = [str(n) for n in notes if n]
         if note and note not in item["notes"]:
             item["notes"].append(note)
+        self._redraw_tasks()
+
+    def _redraw_tasks(self):
         if getattr(self, "_rich_ui", False):
             self._redraw_rich_bar()
             if self._active_drawer == "activity":
@@ -1362,9 +1375,74 @@ class RichWindowsUIMixin:
             if self._history_win:
                 self._draw_history()
 
+    def _show_helpers(self, helpers):
+        """`helpers`: all that are at work now, or wait for a place."""
+        now, known = time.monotonic(), {item.get("task_id") for item in self.tasks_history}
+        self.helpers = [{**h, "task_id": h["task_id"] or h["id"],
+                         "began": None if h["seconds"] is None else now - h["seconds"]} for h in helpers]
+        for h in self.helpers:
+            if h["task_id"] not in known:  # its task is not in the list any more, but it must be possible to stop it
+                known.add(h["task_id"])
+                self._record_task(h["job"], state="done", task_id=h["task_id"], agent=h["agent"])
+                self.tasks_history[0]["began"] = h["began"]
+        self._redraw_tasks()
+
+    def _helpers_of(self, item):
+        return [h for h in self.helpers if h["task_id"] == item.get("task_id")]
+
+    def _is_running(self, item):
+        """With one task at a time, its card is closed as soon as all of it is handed to sub-agents."""
+        return item["state"] == "active" or bool(self._helpers_of(item))
+
+    def _count(self, helpers):
+        waiting = sum(h["began"] is None for h in helpers)
+        return self._t("helper_count", n=len(helpers) - waiting) + (self._t("helper_queued", n=waiting) if waiting else "")
+
+    def _worked_for(self, work):
+        """`work`: a task or the job of a sub-agent."""
+        if work.get("began") is None:
+            return self._t("helper_waiting")
+        hours, minutes = divmod(int(time.monotonic() - work["began"]) // 60, 60)
+        if hours:
+            return self._t("helper_hours", h=hours, n=minutes)
+        return self._t("helper_minutes", n=minutes) if minutes else self._t("helper_began")
+
+    def _work_row(self, row, work, what, stop, size, *, short=False, agent="", wrap=300, **look):
+        """[agent] what it does, since when, and a button to stop it."""
+        sp, agent = self._sp, work.get("agent") or agent
+        self._button(row, self._t("btn_stop"), stop, kind="danger").pack(side="right", anchor="n")
+        self._age(row, work).pack(side="right", anchor="n", padx=sp(6), pady=sp(3))
+        what = f"[{agent}] {what}" if agent else what
+        if short and len(what) > 56:
+            what = what[:55] + "…"
+        self._label(row, what, size, justify="left", wraplength=sp(wrap), **look).pack(side="left", pady=sp(1))
+
+    def _age(self, parent, work):
+        """How long it has been worked on, kept up to date."""
+        label = self._label(parent, self._worked_for(work), 12, color="secondary")
+
+        def tick():
+            if label.winfo_exists():
+                _set_image(label, self._type(self._worked_for(work), 12, label["fg"]))
+                self.root.after(5000, tick)
+
+        self.root.after(5000, tick)
+        return label
+
+    def _helper_rows(self, parent, item, helpers, *, short=False):
+        """Under its task: how many sub-agents it has, and each of them with a button that stops only that one."""
+        sp = self._sp
+        if helpers:
+            self._label(parent, self._count(self._helpers_of(item)), 12, color="action").pack(anchor="w", padx=sp(18), pady=sp(1))
+        for h in helpers:
+            row = self._frame(parent)
+            row.pack(fill="x", padx=(sp(18), 0), pady=sp(1))
+            self._work_row(row, h, h["job"], lambda h=h: self._post_net("json", {"type": "agents.stop", "data": {"id": h["id"]}}),
+                           12.5, short=short, agent=item.get("agent", ""), color="secondary")
+
     def _stop_task(self, item):
         """Only that one, if others go on beside it."""
-        if not item.get("task_id") or sum(i["state"] == "active" for i in self.tasks_history) < 2:
+        if not item.get("task_id") or sum(map(self._is_running, self.tasks_history)) < 2:
             self._on_stop_clicked()
         else:
             self._post_net("json", {"type": "task.dismiss", "data": {"task_id": item["task_id"].rsplit("/", 1)[-1]}})
@@ -1373,19 +1451,15 @@ class RichWindowsUIMixin:
         """Called when a new /v1/session starts. It has no tasks yet, so anything still active
         belongs to a dropped connection and must not keep the bar in its working state."""
         note = self._t("note_interrupted")
-        changed = False
+        changed, self.helpers = bool(self.helpers), []
         for item in self.tasks_history:
             if item["state"] == "active":
                 item["state"] = "stopped"
                 if note not in item["notes"]:
                     item["notes"].append(note)
                 changed = True
-        if changed and getattr(self, "_rich_ui", False):
-            self._redraw_rich_bar()
-            if self._active_drawer == "activity":
-                self._draw_drawer()
-            if self._history_win:
-                self._draw_history()
+        if changed:
+            self._redraw_tasks()
 
     def _format_age(self, ts):
         delta = max(0, int(time.time() - ts))
@@ -1484,12 +1558,12 @@ class RichWindowsUIMixin:
         self._label(head, t("hist_count", n=len(self.tasks_history)), 15, bold=True).pack(side="left")
 
         def clear_done():
-            self.tasks_history[:] = [i for i in self.tasks_history if i["state"] == "active"]
+            self.tasks_history[:] = [i for i in self.tasks_history if self._is_running(i)]
             self._draw_history()
             if self._active_drawer == "activity":
                 self._draw_drawer()
 
-        if any(item["state"] != "active" for item in self.tasks_history):
+        if not all(map(self._is_running, self.tasks_history)):
             self._button(head, t("btn_clear_done"), clear_done).pack(side="right")
         if not self.tasks_history:
             center = self._frame(win)
@@ -1508,8 +1582,8 @@ class RichWindowsUIMixin:
                 self._rule(group)
             row = self._frame(group)
             row.pack(fill="x", pady=(sp(10), sp(7)))
-            state = item["state"]
-            active = state == "active"
+            active = self._is_running(item)
+            state = "active" if active else item["state"]
             color = self.p["action" if active else "emerald" if state == "done" else "rose"]
             text = t("badge_" + state) if state in ("active", "done", "stopped") else state
             tag = self._label(row, text, 11, color=color, bold=True, compound="center")
@@ -1519,10 +1593,15 @@ class RichWindowsUIMixin:
             action = (lambda i=item: self._stop_task(i)) if active else lambda i=item: self._send_task(i["title"])
             self._button(row, t("btn_stop" if active else "btn_rerun"), action,
                          kind="danger" if active else "link").pack(side="right", padx=sp(8))
-            self._label(row, item["title"], 13.5, bold=True, wraplength=sp(300), justify="left").pack(side="left")
+            title = item["title"]
+            if active:
+                self._age(row, item).pack(side="right")
+                title = f"[{item['agent']}] {title}" if item.get("agent") else title
+            self._label(row, title, 13.5, bold=True, wraplength=sp(270 if active else 300), justify="left").pack(side="left")
             for note in item["notes"]:
                 self._label(group, "•  " + note, 12, color="secondary", justify="left",
                             wraplength=sp(450)).pack(anchor="w", pady=(0, sp(6)))
+            self._helper_rows(group, item, self._helpers_of(item))
             self._frame(group, height=sp(4)).pack()
         self._frame(body, height=sp(18)).pack()
 

@@ -455,6 +455,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             setattr(self, key, saved_init.get(key, getattr(self, key)))
         self.echo_outputs = str(saved_init.get("echo_outputs", DEFAULT_OUTPUT))  # comma-separated ids
         self.tasks_history: list[dict[str, Any]] = []
+        self.helpers: list[dict[str, Any]] = []  # the jobs that the AI has handed to sub-agents
         self._reply_expiry: float = 0.0
         self.session_id: str = ""
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -1434,7 +1435,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                         state=str(payload.get("state") or "active"),
                         note=str(payload.get("note") or payload.get("detail") or "")
                         or (self._t("note_handed_over") if payload.get("reason") == "handed_over" else None),
-                        task_id=_session_task_id(payload), notes=payload.get("notes"),
+                        task_id=_session_task_id(payload), notes=payload.get("notes"), agent=str(payload.get("agent") or ""),
                     )
             elif kind == "ripple":
                 self._show_ripple(int(payload[0]), int(payload[1]))
@@ -1893,6 +1894,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 self.ui_queue.put(("task", {**d, "session": self.session_id}))
                             elif etype == "mode.made":
                                 self.ui_queue.put(("ui_callback", lambda made=d["mode"]: self._mode_made(**made)))
+                            elif etype == "agents.working":
+                                helpers = [{**h, "task_id": _session_task_id({**h, "session": self.session_id})} for h in d["helpers"]]
+                                self.ui_queue.put(("ui_callback", lambda helpers=helpers: self._show_helpers(helpers)))
                             elif etype == "confirm.request":
                                 self.ui_queue.put(("ui_callback", lambda d=d: self._ask_question(d)))
                             elif etype == "confirm.closed":

@@ -7,6 +7,7 @@ import io
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image, ImageDraw
@@ -570,6 +571,8 @@ def test_the_manager_can_be_another_agent_and_choose_one_for_each_task(tmp_path,
         assert choice[0].startswith("choice") and first[0].startswith("manager") and first[1] == "quick"
         models = {t.title: t.lead.runtime.llm.model for t in world.crew._tasks}
         assert models["오목"] == "clever" and models["스네이크"] == world.runtime.cfg.llm.model
+        names = {d["title"]: d["agent"] for k, d in world.sent if k == "task.updated"}
+        assert (names["오목"], names["스네이크"], names[TRAVEL]) == ("오목 기사", "나", "나")
 
         def shown():
             return [d["mode"]["mode_name"] for k, d in world.sent if k == "mode.made"]
@@ -1837,6 +1840,34 @@ def test_only_the_default_agent_is_told_of_handing_over_and_only_where_it_can(tm
         world.runtime.cfg.agent.device_target = "android"
         world.runtime.sync_target_prompt()
         assert "SEVERAL TASKS" not in world.runtime.memory.system_prompt
+        await world.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("most, by", [(8, "helper"), (1, "helper"), (1, "task")])
+def test_stopping_the_only_helper_of_a_task_ends_the_task_and_nothing_else(tmp_path, monkeypatch, most, by):
+    async def run():
+        world = _World(tmp_path, monkeypatch, [ModeProfile("반장", "normal", "x", chosen=True)])
+        world.runtime.cfg.agent.max_tasks = most
+        helpers = lambda: next(([*d["helpers"]] for k, d in reversed(world.sent) if k == "agents.working"), [])  # noqa: E731
+        await world.say(TRAVEL)
+        await world.until(lambda: "조사를 맡겼어요" in world.said() and world._active_task_id is None and helpers())
+        (card,) = (tid for tid, rec in world._tasks.items() if rec["title"] == TRAVEL)
+        assert {h["task_id"] for h in helpers()} == {card} and world.cards()[TRAVEL] == ("active" if most > 1 else "done")
+
+        world.runtime.stop_current = stop = AsyncMock()  # what the default agent does now belongs to another request
+        world._active_task_id = "99"
+        if by == "task":
+            await world.handle_json(json.dumps({"type": "task.dismiss", "data": {"task_id": card}}))
+        else:
+            for h in helpers():
+                await world.handle_json(json.dumps({"type": "agents.stop", "data": {"id": h["id"]}}))
+        del world.runtime.stop_current
+        assert not stop.called and not helpers() and not world.runtime.agents.busy and world.cards()[TRAVEL] == "stopped"
+        cards = [d for k, d in world.sent if k == "task.updated"]
+        assert cards[-1]["state"] == "stopped" and {d["agent"] for d in cards} == {"반장"}
+        assert not any("REPORTS FROM" in text for _, text in world.asked)
         await world.close()
 
     asyncio.run(run())

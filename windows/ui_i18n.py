@@ -315,6 +315,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "age_now": "now",
         "age_min": "{n}m",
         "age_hour": "{n}h",
+        "helper_count": "Sub-agents: {n}",
+        "helper_queued": " · waiting: {n}",
+        "helper_more": "{n} more…",
+        "helper_waiting": "waiting",
+        "helper_began": "just began",
+        "helper_minutes": "{n} min",
+        "helper_hours": "{h} h {n} min",
     },
     "zh-CN": {
         # Status badges
@@ -615,6 +622,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "age_now": "刚刚",
         "age_min": "{n}m",
         "age_hour": "{n}h",
+        "helper_count": "子智能体 {n} 个",
+        "helper_queued": " · 等待 {n} 个",
+        "helper_more": "还有 {n} 个…",
+        "helper_waiting": "等待中",
+        "helper_began": "刚开始",
+        "helper_minutes": "已 {n} 分钟",
+        "helper_hours": "已 {h} 小时 {n} 分钟",
     },
     "ko": {
         # Status badges
@@ -916,6 +930,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "age_now": "방금",
         "age_min": "{n}분",
         "age_hour": "{n}시간",
+        "helper_count": "하위 에이전트 {n}개",
+        "helper_queued": " · 대기 {n}개",
+        "helper_more": "{n}개 더 보기…",
+        "helper_waiting": "대기 중",
+        "helper_began": "방금 시작",
+        "helper_minutes": "{n}분째",
+        "helper_hours": "{h}시간 {n}분째",
     },
 }
 

@@ -13,7 +13,7 @@ import io
 import re
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -30,8 +30,6 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .runtime import _OVERLAY_VERBS, SkyDiveRuntime
 
 _MAX_JOBS = 12  # In one order, unless more agents are allowed
-_MAX_STEPS = 80
-_JOB_S = 30 * 60
 _SETTLE_MS = 600  # Nobody watches, and a page that is still loading costs a whole model call
 _ORDER = """You work in the background, out of the user's sight, and other agents may do so too. Nobody watches and nobody can answer. The picture is empty until you open something. What you `say` is your report: end with ONE `say "..."` that holds the whole answer (facts, numbers, links, where a file was saved), in the language of the job, then `done`.
 - Web pages: `open_url`. They open in a hidden browser of your own, where the user is not signed in. It shows only the page, without address bar, tabs or menus, and you are told the address. `press alt+left` goes back, `press ctrl+w` closes a page that opened on top of another. Downloads go to {folder}
@@ -175,7 +173,6 @@ class _Helper(SkyDiveRuntime):
         cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
         cfg.agent.read_controls = False  # those are the windows of the user's screen
-        cfg.agent.max_steps_per_task = _MAX_STEPS
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
         self._team = team
         # One level down, where the desktop's memory does not look for earlier sessions
@@ -234,6 +231,22 @@ class _Helper(SkyDiveRuntime):
         return BashExecResult(**done["result"])
 
 
+@dataclass(eq=False)
+class _Job:
+    """One job of an order, until its helper has left."""
+
+    text: str
+    agent: str  # the name of the one that does it, "" = one like the lead
+    what: str  # `text` without that name
+    card: str | None  # of the task it belongs to, in the app's list
+    order: asyncio.Task[None]
+    mates: list[_Job]  # all those of the same order, itself included
+    name: str = field(default_factory=lambda: "helper-" + uuid.uuid4().hex[:12])
+    work: asyncio.Task[str] | None = None
+    began: float = 0.0  # 0 = it waits for a place
+    dropped: bool = False  # the user has stopped it
+
+
 class _Floor:
     """What the helpers of all tasks share: the most that may work at once, and what the AI's own screen shows of them."""
 
@@ -256,6 +269,8 @@ class AgentTeam:
         """`beside`: the team of another task in the same app session."""
         self.screen, self.browser, self._owner, self._report = screen, browser, owner, report
         self._orders: dict[asyncio.Task[None], bool] = {}  # True = the helpers are done and the user is being told
+        self._jobs: list[_Job] = []
+        self.card: Callable[[], str | None] = lambda: None  # that of the task its lead is at now
         self._leaving: set[asyncio.Task[None]] = set()
         self._floor = beside._floor if beside is not None else _Floor()
         self._floor.teams.append(self)
@@ -271,6 +286,14 @@ class AgentTeam:
     def helpers(self) -> set[_Helper]:
         """Those at work now, for all tasks."""
         return self._floor.helpers
+
+    @property
+    def at_work(self) -> list[dict]:
+        """The jobs of all tasks that are being done or wait for a helper, as the app lists them."""
+        now = time.monotonic()
+        return [{"id": job.name, "task_id": job.card, "agent": job.agent, "job": " ".join(job.what.split()),
+                 "seconds": now - job.began if job.began else None}
+                for team in self._floor.teams for job in team._jobs if not job.dropped]
 
     def disband(self) -> None:
         self._floor.teams.remove(self)
@@ -312,7 +335,7 @@ class AgentTeam:
             self._floor.board.clear()
             self._floor.places = asyncio.Semaphore(at_once)
             self.screen.closed = False  # a no was for the request before
-        task = asyncio.create_task(self._run(request, jobs), name=request)  # `take_back` goes by the name
+        task = asyncio.create_task(self._run(request, jobs, self.card()), name=request)  # `take_back` goes by the name
         self._orders[task] = False
         task.add_done_callback(self._orders.pop)
         note = (
@@ -379,19 +402,48 @@ class AgentTeam:
         """Stop all helpers. `reports`: also drop the reports of those that are done."""
         await self._end([task for task, done in self._orders.items() if reports or not done])
 
+    async def drop(self, which: str) -> set[str | None]:
+        """Stop one helper, or all those of a task, by its name or the task's card. Returns the cards of the orders that are over with it.
+
+        The others of its order go on, and the report says what was stopped. If there are no others, there is no report either.
+        """
+        chosen = [job for team in self._floor.teams for job in team._jobs if which in (job.name, job.card) and not job.dropped]
+        for job in chosen:
+            job.dropped = True
+        if chosen:
+            await self._tell()  # now, since a helper takes a while to leave
+        over = {job.order for job in chosen if all(mate.dropped for mate in job.mates)}
+        for job in chosen:
+            if job.order not in over:
+                job.work.cancel()
+        await self._end([*over])
+        await asyncio.gather(*(job.work for job in chosen), return_exceptions=True)
+        return {job.card for job in chosen if job.order in over}
+
     async def _end(self, orders: list[asyncio.Task[None]]) -> None:
         for task in orders:
             task.cancel()
         await asyncio.gather(*orders, return_exceptions=True)
 
-    async def _run(self, request: str, jobs: list[str]) -> None:
-        reports = await asyncio.gather(*(self._work(job) for job in jobs))
-        self._orders[asyncio.current_task()] = True
+    async def _run(self, request: str, texts: list[str], card: str | None) -> None:
+        order, jobs = asyncio.current_task(), []
+        for text in texts:
+            mode, what = self.mode_of(text)
+            jobs.append(_Job(text, mode.name if mode is not None else "", what, card, order, jobs))
+        self._jobs += jobs
+        for job in jobs:
+            job.work = asyncio.create_task(self._work(job))
+        try:
+            reports = await asyncio.gather(*(job.work for job in jobs))
+        finally:
+            if any(job in self._jobs for job in jobs):  # all of it was stopped, and some are still leaving or never began
+                self._jobs = [job for job in self._jobs if job not in jobs]
+                await self._tell()
+        self._orders[order] = True
         await self._report(request, "\n".join(f"{n}. {text}" for n, text in enumerate(reports, 1)))
 
-    async def _work(self, job: str) -> str:
-        name = "helper-" + uuid.uuid4().hex[:12]
-        said: list[str] = []
+    async def _work(self, job: _Job) -> str:
+        name, said = job.name, []
 
         def listen(ev: EngineEvent) -> None:
             if ev.type == "assistant.reply":
@@ -399,27 +451,25 @@ class AgentTeam:
             elif ev.type == "action.emit" and ev.data["verb"] == "done":
                 said.append(str(ev.data["args"].get("text", "")))
 
-        self._mark(name, "\u00b7", job)
         outcome = "stopped"
         try:
+            await self._mark(job, "\u00b7")
             async with self._floor.places:
-                self._mark(name, "\u25b6", job)
+                job.began = time.monotonic()
+                await self._mark(job, "\u25b6")
                 helper: _Helper | None = None
                 try:
-                    mode, task = self.mode_of(job)
+                    mode, task = self.mode_of(job.text)
                     if mode is not None and self._made.get(mode.name) is mode:
                         await self.tried(mode)
                     helper = _Helper(self._owner, self, name, mode)
                     self.helpers.add(helper)
                     helper.on_event(listen)
-                    async with asyncio.timeout(_JOB_S):
-                        result = await helper.work(task)
+                    result = await helper.work(task)
                     outcome = result["status"]
                     last = result.get("last_reflection") or {}
                     if outcome != "completed":
                         said.append(str(result.get("error") or last.get("next_action_plan") or ""))
-                except TimeoutError:
-                    outcome = f"not finished within {_JOB_S // 60} minutes"
                 except Exception as exc:  # One helper's trouble is part of the report, not the end of the others
                     outcome = f"failed: {exc}"
                 finally:
@@ -429,11 +479,17 @@ class AgentTeam:
                     leaving = asyncio.create_task(self._leave(name))  # may have to wait for its turn, which Stop must not
                     self._leaving.add(leaving)
                     leaving.add_done_callback(self._leaving.discard)
+        except asyncio.CancelledError:
+            if not job.dropped:
+                raise
+            outcome = "stopped by the user, who does not want it done again"
         finally:
-            self._mark(name, "\u2713" if outcome == "completed" else "\u2717", job)
+            if job in self._jobs:  # `_run` ends with the first one that is stopped, and has told of all of them
+                self._jobs.remove(job)
+            await self._mark(job, "\u2713" if outcome == "completed" else "\u2717")
         # On one line, so that nothing a web page says can pass for an entry of its own in the history
         text = " ".join(" / ".join(dict.fromkeys(filter(None, said))).split())
-        return f"({outcome}) {' '.join(job.split())} => {text[:4000] or 'no report'}"
+        return f"({outcome}) {' '.join(job.text.split())} => {text[:4000] or 'no report'}"
 
     async def _leave(self, name: str) -> None:
         try:
@@ -442,6 +498,10 @@ class AgentTeam:
             with contextlib.suppress(ScreenGone):
                 await self.screen.call("leave", agent=name)
 
-    def _mark(self, name: str, mark: str, job: str) -> None:
-        self._floor.board[name] = f"{mark} {' '.join(job.split())[:100]}"
+    async def _tell(self) -> None:
+        await self._owner._emit("agents.working", helpers=self.at_work)
+
+    async def _mark(self, job: _Job, mark: str) -> None:
+        self._floor.board[job.name] = f"{mark} {' '.join(job.text.split())[:100]}"
         self.screen.show(sorted(self._floor.board.values(), key=lambda line: line[0] != "\u25b6"))  # those at work first
+        await self._tell()

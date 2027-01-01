@@ -106,6 +106,7 @@ class EngineEvent:
         "task.completed",
         "task.stopped",
         "mode.made",
+        "agents.working",
         "error",
     ]
     data: dict[str, Any]

@@ -50,6 +50,7 @@ class Lead:
     name: str
     runtime: SkyDiveRuntime
     working: bool = False
+    agent: str = ""  # its name in the settings; for the default agent see `SkydiveAppSession.agent_name`
 
 
 @dataclass(eq=False)
@@ -244,7 +245,7 @@ class TaskCrew:
         # It may recall what was done before, and keep notes, just like the default agent
         history.include_legacy_sessions = owner.history.include_legacy_sessions
         history._entry_cache = owner.history._entry_cache
-        lead = Lead(name, None)  # type: ignore[arg-type]
+        lead = Lead(name, None, agent=mode.name if mode is not None else s.agent_name)  # type: ignore[arg-type]
 
         async def look(seq: int) -> ScreenFrame | None:
             return await self.look(lead, seq)
@@ -260,6 +261,7 @@ class TaskCrew:
         )
         rt.share_budget(owner.budget)
         rt.agents = AgentTeam(team.screen, team.browser, rt, functools.partial(s._agents_done, lead=lead), beside=team)
+        rt.agents.card = lambda: (task := self.task_of(lead)) and task.id
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
         rt.own_window, rt.is_own = functools.partial(self.window_of, lead), functools.partial(self.owns, lead)
@@ -276,7 +278,7 @@ class TaskCrew:
             while not lead.runtime.is_idle:  # it has just ended its last run
                 await asyncio.sleep(0.02)
             task.outcome, lead.working = "", True  # from here on it can be stopped like any other
-            await s.open_card(task.id, task.title, source)
+            await s.open_card(task.id, task.title, source, lead.agent)
             self.room.join(lead.name)
         try:
             if self.shares():  # or its first click goes to where its window was in an older screenshot
@@ -298,8 +300,8 @@ class TaskCrew:
             s.undo.heard(ev, lead)
             if ev.type == "action.result" and ev.data["verb"] in _NOTE_VERBS:
                 self.notes_changed()
-            elif ev.type == "mode.made":
-                await s.emit("mode.made", **ev.data)
+            elif ev.type in ("mode.made", "agents.working"):
+                await s.emit(ev.type, **ev.data)
             elif task is None:
                 return
             elif ev.type == "action.emit":
@@ -394,6 +396,12 @@ class TaskCrew:
         await self.pause(reason)
         for task in [t for t in self._tasks if not t.outcome and t.lead is not self.default]:
             await self._stop(task, reason)
+
+    async def helpers_left(self, task_id: str | None) -> None:
+        """The user has stopped helpers of this task. If it only waited for them, it is over."""
+        task = next((t for t in self._tasks if t.id == task_id), None)
+        if task is not None and not task.outcome and not self._runs(task):
+            await self.session.close_card(task.id, "stopped", "cancelled", "task_stopped")
 
     async def _stop(self, task: Task, reason: str) -> None:
         if task.lead.runtime.agents is not None:
