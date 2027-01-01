@@ -389,6 +389,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return _parse_rhythm(parts[1] if len(parts) == 2 else "", line)
         except (ValueError, IndexError, OverflowError):
             return None
+    if first_verb in ("track", "bridge"):  # Alone in its line: "Track the cup" is a sentence. They play by themselves, as `rhythm` does
+        return None if _strip_inline_comment(parts[1] if len(parts) == 2 else "") else ActionCommand(verb="rhythm", args={first_verb: True}, raw=line)
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:
         try:
             if (sampled := _sample_overlay_shape(first_verb, parts[1], line)) is not None:
@@ -613,7 +615,7 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         return f"wait {val}"
     if v == "monitor" and params:
         return f"monitor {next(iter(params.values()))}"
-    if v in ("clear", "standby", "hand_over"):
+    if v in ("clear", "standby", "hand_over", "track", "bridge"):
         return v
     return None
 

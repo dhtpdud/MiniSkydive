@@ -1,6 +1,8 @@
-"""Eyes and hands for `rhythm.py` and `osu.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
+"""Eyes and hands for `rhythm.py`, `osu.py`, `track.py` and `bridge.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
 
-It reads one line of JSON from stdin, plays until the song is over or stdin is closed, and prints `done` or what went wrong.
+It reads one line of JSON from stdin, plays until the song or game is over or stdin is closed, and prints `done` or what went wrong.
+By hand: `python -m skydive_agent.actions.windows_rhythm bridge "PART OF THE WINDOW'S TITLE"`, or `track`. It waits until that
+window is in front, and stops as soon as another one is.
 """
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ import json
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from ctypes import wintypes
@@ -16,10 +19,14 @@ from typing import Any
 
 import numpy as np
 
+from .bridge import Player
 from .osu import find_beatmap, play_osu, read_beatmap
 from .rhythm import play_lanes
+from .track import WIDTH, Box, play_shells
 from .windows_executor import (
     MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE,
     MOUSEEVENTF_VIRTUALDESK,
     _BITMAPINFO,
@@ -80,7 +87,7 @@ def play(song: dict[str, Any], stop: threading.Event) -> None:
     def alive() -> bool:
         return not stop.is_set() and user32.GetForegroundWindow() == song["game"]  # or it would type elsewhere
 
-    (_play_circles if "map" in song else _play_lanes)(song, alive)
+    (_play_circles if "map" in song else _play_shells if "track" in song else _play_bridges if "bridge" in song else _play_lanes)(song, alive)
     if not stop.is_set() and user32.GetForegroundWindow() != song["game"]:
         raise RuntimeError("stopped playing: another window came to the front")
 
@@ -113,15 +120,80 @@ def _play_lanes(song: dict[str, Any], alive: Callable[[], bool]) -> None:
         region.close()
 
 
+def _inside(window: int) -> tuple[wintypes.POINT, tuple[int, int]]:
+    """Corner and size of what a window shows."""
+    inside, corner = wintypes.RECT(), wintypes.POINT()
+    ctypes.windll.user32.GetClientRect(wintypes.HWND(window), ctypes.byref(inside))  # type: ignore[attr-defined]
+    ctypes.windll.user32.ClientToScreen(wintypes.HWND(window), ctypes.byref(corner))  # type: ignore[attr-defined]
+    if min(inside.right, inside.bottom) < 200:
+        raise RuntimeError("the window in front is too small to be the game")
+    return corner, (inside.right, inside.bottom)
+
+
+class _Window:
+    """What a window shows, or a part of it that is looked at again and again. Places are pixels in it."""
+
+    def __init__(self, window: int) -> None:
+        self.corner, self.size = _inside(window)
+        self._box: Box | None = None
+        self._region: ScreenRegion | None = None
+
+    def look(self, box: Box | None, step: int) -> np.ndarray:
+        box = box or (0, 0, *self.size)
+        if self._region is None or box != self._box:
+            self.close()
+            left, top, right, bottom = self._box = box
+            self._region = ScreenRegion(self.corner.x + left, self.corner.y + top, right - left, bottom - top)
+        return self._region.read()[::step, ::step, :3]
+
+    def close(self) -> None:
+        if self._region is not None:
+            self._region.close()
+            self._region = None
+
+
+def _play_shells(song: dict[str, Any], alive: Callable[[], bool]) -> None:
+    hands, window = WindowsExecutor(), _Window(song["game"])
+    corner, step = window.corner, max(1, round(window.size[0] / WIDTH))
+
+    def click(spot: tuple[int, int]) -> None:
+        hands._move_abs(corner.x + spot[0] * step, corner.y + spot[1] * step)
+        time.sleep(0.01)
+        hands._send_inputs([hands._mouse_input(MOUSEEVENTF_LEFTDOWN), hands._mouse_input(MOUSEEVENTF_LEFTUP)])
+
+    try:
+        play_shells(lambda box: window.look(tuple(n * step for n in box) if box else None, step), click, alive)  # type: ignore[arg-type]
+    finally:
+        window.close()
+
+
+class _Pen:
+    def __init__(self, corner: wintypes.POINT) -> None:
+        self._hands, self._corner = WindowsExecutor(), corner
+
+    def move(self, x: float, y: float) -> None:
+        self._hands._move_abs(self._corner.x + round(x), self._corner.y + round(y))
+
+    def down(self, x: float, y: float) -> None:
+        self.move(x, y)
+        self._hands._send_inputs([self._hands._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+
+    def up(self) -> None:
+        self._hands._send_inputs([self._hands._mouse_input(MOUSEEVENTF_LEFTUP)])
+
+
+def _play_bridges(song: dict[str, Any], alive: Callable[[], bool]) -> None:
+    window = _Window(song["game"])
+    try:
+        Player(window.look, _Pen(window.corner), alive).play()
+    finally:
+        window.close()
+
+
 def _play_circles(song: dict[str, Any], alive: Callable[[], bool]) -> None:
     beatmap = read_beatmap(find_beatmap(song["map"]).read_text("utf-8-sig", "replace"))
     hands, screens = WindowsExecutor(), get_windows_virtual_bounds()
-    inside, corner = wintypes.RECT(), wintypes.POINT()
-    ctypes.windll.user32.GetClientRect(wintypes.HWND(song["game"]), ctypes.byref(inside))  # type: ignore[attr-defined]
-    ctypes.windll.user32.ClientToScreen(wintypes.HWND(song["game"]), ctypes.byref(corner))  # type: ignore[attr-defined]
-    size = (inside.right, inside.bottom)
-    if min(size) < 200:
-        raise RuntimeError("the window in front is too small to be osu!")
+    corner, size = _inside(song["game"])
 
     def send(spot: tuple[float, float] | None, keys: list[tuple[int, bool]]) -> None:
         inputs = []
@@ -139,8 +211,25 @@ def _play_circles(song: dict[str, Any], alive: Callable[[], bool]) -> None:
         region.close()
 
 
+def _by_hand(what: str, title: str) -> None:
+    user32, said = ctypes.windll.user32, ctypes.create_unicode_buffer(300)  # type: ignore[attr-defined]
+    print(f"waiting for a window with {title!r} in its title to come to the front")
+    while user32.GetWindowTextW(front := user32.GetForegroundWindow(), said, 300) == 0 or title.lower() not in said.value.lower():
+        time.sleep(0.05)
+    print("playing until the last level is over. Click another window to stop it")
+    try:
+        play({"game": front, "offset": 0.0, what: True}, threading.Event())
+        print("done")
+    except RuntimeError as exc:
+        print(exc)
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+    if len(sys.argv) == 3 and sys.argv[1] in ("track", "bridge"):
+        with suppress(KeyboardInterrupt):
+            _by_hand(*sys.argv[1:])
+        return
     song = json.loads(sys.stdin.readline())
     stop = threading.Event()
 
