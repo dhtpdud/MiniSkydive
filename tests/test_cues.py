@@ -100,6 +100,25 @@ def test_scenery_that_is_much_like_a_bar_is_told_by_its_colour():
     assert bars_found(draw, 12) == pytest.approx([1, 3, 5, 7, 9, 11], abs=0.05)
 
 
+def test_the_progress_of_the_game_is_no_bar_although_it_has_their_colour():
+    """As in real games of 2027-01-02: a dot for each result cut it in two, each time it counted as full, and a wrong key was pressed."""
+    wrong = blocked = 0
+    for seed in range(8):
+        bars, rare, until = Bars(), random.Random(seed), 0.0
+        for t in np.arange(0, 20, 1 / FPS):
+            if t >= until:
+                until = t + rare.choice((0.01, 0.02, 0.05, 0.2, 0.25))  # a busy PC
+                picture = np.full((200, 420, 3), 30, np.uint8)
+                picture[180:182, 40:40 + round(15 * t)] = (90, 220, 250)
+                for at in range(4, int(t) + 1, 2):  # the results
+                    picture[178:184, 36 + 15 * at:42 + 15 * at] = (60, 60, 220)
+                if t > 2 and t % 2 < 1:
+                    picture[30:33, 50:50 + round(104 * (t % 2))] = (90, 220, 250)
+            wrong += sum(bar.row > 100 for bar in bars.look(t, picture))
+            blocked += t > 9 and any(bar.row > 100 for bar in bars.bars)
+    assert wrong <= 1 and blocked == 0  # before the first real bar, nothing tells that it is none
+
+
 def test_a_bar_that_is_taken_away_before_its_time_is_no_moment():
     def draw(picture, t):
         now = t % 2

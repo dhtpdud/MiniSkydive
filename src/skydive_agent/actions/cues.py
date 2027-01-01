@@ -32,6 +32,7 @@ _STOPPED_S = 0.15  # not longer since, so it is full
 _FROZEN_S = 0.3  # a busy PC shows the same picture for so long, without anything having stopped
 _GONE = 2  # looks without it, before a bar counts as gone
 _NEARLY = 0.8  # of its full length
+_SLOW = 0.4  # of the usual speed: what grows slower than that is no bar for one moment, but for instance the progress of the game
 
 # --- what happens. Times are seconds from the moment
 _BEFORE = (-0.4, -0.03)
@@ -101,7 +102,8 @@ class Bars:
     def __init__(self) -> None:
         self._all: list[Bar] = []
         self._colours: deque[np.ndarray] = deque(maxlen=8)  # of the last ones that became full
-        self._rows: deque[int] = deque(maxlen=8)
+        self._speeds: deque[float] = deque(maxlen=8)
+        self._rows: deque[int] = deque(maxlen=8)  # of those that were bars for a moment
         self._lengths: deque[float] = deque(maxlen=5)  # at which the last ones were gone
         self._before: deque[tuple[float, np.ndarray]] = deque()
         self._maybe: dict[tuple[int, int], tuple[float, int]] = {}  # row and left end: when, and how long
@@ -112,8 +114,10 @@ class Bars:
         return [bar for bar in self._all if not self._odd(bar)]
 
     def _odd(self, bar: Bar) -> bool:
-        """Whether it looks unlike those before. Scenery that goes by can be much like a bar, but it has not their colour."""
-        return len(self._colours) > 1 and not self._usual(bar.colour)
+        """Whether it looks or grows unlike the others. Scenery that goes by can be much like a bar, but it has not their colour."""
+        # The faster ones, as slow ones may have come first
+        usual = np.percentile(self._speeds, 75) if len(self._speeds) > 2 else max([*self._speeds, *(b.speed for b in self._all)], default=0.0)
+        return bar.speed < _SLOW * usual or len(self._colours) > 1 and not self._usual(bar.colour)
 
     def _usual(self, colour: np.ndarray) -> bool:
         return sum((np.abs(c - colour) < _SAME).all() for c in self._colours) * 3 >= len(self._colours)
@@ -170,16 +174,17 @@ class Bars:
                 length = (bar.length + bar.due(bar.full_at)) / 2  # it became full at some time between the two pictures
                 if ends and bar.at < ends:
                     bar.full_at = min(bar.full_at, ends)
+            odd = self._odd(bar)
             self._all.remove(bar)
             if bar.length < 1.3 * bar.first:
                 continue  # something that only came into view
-            odd = self._odd(bar)
+            self._speeds.append(bar.speed)
             self._colours.append(bar.colour)
             if odd:
                 continue
-            self._rows.append(bar.row)
             self._lengths.append(length)
             if length >= _NEARLY * self.full:  # or it was taken away before its time
+                self._rows.append(bar.row)
                 full.append(bar)
         return full
 
