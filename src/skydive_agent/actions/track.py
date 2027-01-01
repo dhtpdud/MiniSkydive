@@ -161,8 +161,8 @@ class Finder:
         return None
 
 
-def blobs(mask: np.ndarray) -> list[Box]:
-    """Where `mask` is set, piece by piece."""
+def blobs(mask: np.ndarray, solid: float = 0.0) -> list[Box]:
+    """Where `mask` is set, piece by piece. `solid`: only pieces that fill so much of their box, so not what goes around something."""
     h, w = (n // _CELL for n in mask.shape)
     cells = mask[:h * _CELL, :w * _CELL].reshape(h, _CELL, w, _CELL).mean(axis=(1, 3)) > 0.25
     left = {(int(y), int(x)) for y, x in np.argwhere(cells)}
@@ -177,7 +177,9 @@ def blobs(mask: np.ndarray) -> list[Box]:
             todo += near
             piece += near
         ys, xs = zip(*piece)
-        boxes.append((min(xs) * _CELL, min(ys) * _CELL, (max(xs) + 1) * _CELL, (max(ys) + 1) * _CELL))
+        x, y, to_x, to_y = min(xs), min(ys), max(xs) + 1, max(ys) + 1
+        if len(piece) >= solid * (to_x - x) * (to_y - y):
+            boxes.append((x * _CELL, y * _CELL, to_x * _CELL, to_y * _CELL))
     return boxes
 
 

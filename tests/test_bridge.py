@@ -196,6 +196,9 @@ class Game:
         left = max(0.0, 1 - self.used / max(1, self.level.ink))
         game[24:36, 55:206] = (90, 50, 50)
         game[24:36, 55:55 + int(151 * left)] = (255, 235, 170)
+        done = np.clip((self.x - 116) / (self.level.banks[-1][1] - 216), 0, 1)
+        game[27:31, 328:520] = (110, 80, 80)
+        game[27:31, 328:328 + int(192 * done)] = WHITE
         for x in (702, 761):
             game[404:446, x - 21:x + 21] = (120, 80, 60)
         game = (game * (1 - min(0.5, paused))).astype(np.uint8)
@@ -297,6 +300,56 @@ def test_ice_that_goes_up_and_down_in_a_gap_is_neither_ground_nor_a_reason_to_be
     game = Game([level(90, [(0, 300, 320), (600, 950, 310)], lift=410)])
     game.play(monkeypatch)
     assert game.results[0].falls == 0 and game.results[0].ink < 1.25 * gaps(game.level)
+
+
+@pytest.mark.parametrize("gray", [56, 148])
+def test_the_bars_of_a_browser_around_the_page_are_not_the_game(gray):
+    """They are as bright as the game and hang together: tabs on the left, an address bar above and a status bar below."""
+    window = np.full((PAGE_H + 200, PAGE_W + 320, 3), PAGE, np.uint8)
+    window[:120] = window[-50:] = window[:, :300] = gray
+    window[120:-80, 310:-10] = Game(ladder(1)).picture()
+    box = np.multiply(bridge.find_game(window[::4, ::4]), 4)
+    edges = np.array([310 + LEFT, 120 + TOP, 310 + LEFT + W, 120 + TOP + H])
+    assert (abs(box - edges) <= 4).all()  # its own bars are thin, so a few pixels more would miss them
+
+
+def test_a_line_that_is_hidden_for_a_moment_is_not_drawn_again(monkeypatch):
+    class Flickers(Game):
+        def picture(self):
+            line = self.drawn
+            if int(self.now * 20) % 10 == 0:
+                self.drawn = np.zeros_like(line)
+            try:
+                return super().picture()
+            finally:
+                self.drawn = line
+
+    still, flickering = (kind([level(80, [(0, 300, 320), (450, 800, 320)])]) for kind in (Game, Flickers))
+    for game in (still, flickering):
+        game.play(monkeypatch)
+        assert game.results[0].falls == 0
+    assert abs(flickering.results[0].ink - still.results[0].ink) < 15
+
+
+def test_a_steep_line_before_a_blue_mountain_is_a_line(monkeypatch):
+    """Ice that goes up and down has blue below its white too, but it is level."""
+    picture = Game([level(80, [(0, 300, 320), (600, 950, 320)])]).picture()[TOP:TOP + H, LEFT:LEFT + W]
+    picture[200:340, 310:590] = (130, 85, 40)
+    for x in range(300, 400):
+        y = int(315 - 0.8 * (x - 300))
+        picture[y:y + 5, x] = WHITE
+    scene = bridge.see(picture)
+    assert scene.lifts == [] and scene.lines[:, 315:395].any(axis=0).mean() > 0.95
+
+
+def test_fish_wait_when_the_ink_is_needed_for_the_rest_of_the_way(monkeypatch):
+    banks = [(0, 300, 320), (420, 650, 320), (790, 1020, 320), (1160, 1390, 320), (1530, 1900, 320)]
+    fish = [(a[1] + (b[0] - a[1]) // 2 + at, 255) for a, b in zip(banks, banks[1:]) for at in (-18, 0, 18)]
+    scarce, plenty = (Game([level(80, banks, fish, ink=ink)]) for ink in (800, 1600))
+    for game in (scarce, plenty):
+        game.play(monkeypatch)
+        assert game.results[0].falls == 0 and game.results[0].ink < game.level.ink
+    assert 0 < scarce.results[0].fish < plenty.results[0].fish == len(fish)
 
 
 def test_nothing_is_touched_between_two_levels(monkeypatch):
