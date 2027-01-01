@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import threading
 import time
 from types import SimpleNamespace
@@ -166,6 +167,21 @@ def test_it_asks_about_what_is_new_and_presses_at_once_what_it_knows():
     assert len(before) <= len(game.moments) and max(after) < game.moments[9][0]  # then it knows them all
 
 
+def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
+    """As in a real game of 2027-01-02, where such gaps hid every third bar, or showed its end 0.1 s late and more."""
+    off = []
+    for seed in range(6):
+        game, rare, bars, found = Shop("abcdbacdbcad"), random.Random(seed), Bars(), []
+        shown, until = game.show(0.0), 0.0
+        for n in range(round(game.ends * FPS)):
+            if n / FPS >= until:
+                shown, until = game.show(n / FPS), n / FPS + rare.choice((0.02, 0.03, 0.05, 0.1, 0.2, 0.25))
+            found += [bar.full_at for bar in bars.look(n / FPS, shown)]
+        assert len(found) <= len(game.moments)
+        off += [min(abs(at - moment) for at in found) for moment, _ in game.moments[4:]]  # by then it knows how long they get
+    assert sum(seconds > 0.06 for seconds in off) <= 2  # of 48
+
+
 def test_what_is_only_a_bit_like_something_known_waits_for_the_model():
     pressed = []
     player = Player(["a", "b"], lambda: None, pressed.append, lambda pictures: lambda: None, lambda: True)
@@ -174,9 +190,9 @@ def test_what_is_only_a_bit_like_something_known_waits_for_the_model():
     weak, strong = (Moment(0.0, 1.0, early=lambda: None, guess="a", alike=alike) for alike in (0.3, 0.6))
     player._decide(strong, None, 0.1)
     assert pressed == ["a"]
-    player._decide(weak, None, 0.5)
+    player._decide(weak, None, 0.4)
     assert pressed == ["a"]
-    player._decide(weak, "b", 0.6)
+    player._decide(weak, "b", 0.5)
     assert pressed == ["a", "b"]
     unanswered = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3)
     player._decide(unanswered, None, 0.75)  # better than nothing

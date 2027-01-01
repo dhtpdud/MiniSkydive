@@ -45,9 +45,9 @@ _VERY_LIKE = 0.7  # ... but so much while some keys have not been needed yet, as
 _KEEPS = 6  # of each kind, the last ones
 _SURE = 2  # times that a kind was seen, before nobody is asked about it any more
 MAX_QUESTIONS = 100  # in one game: one or two for each moment
-_EARLY = 0.3  # of the time a bar takes: then the model is asked what is about to happen
+_EARLY = 0.15  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
 _LATE = 0.8  # of the same time: what is pressed later than that after the moment would count for nothing, or for something else
-_WAITS = 0.7  # of the same time: so long the model may still answer, when it is not sure here. A late key is worth more than a wrong one
+_WAITS = 0.55  # of the same time: so long the model may still answer, when it is not sure here. A late key is worth more than a wrong one
 _AROUND = (-0.3, -0.03, 0.25)  # the pictures from which the model tells what has happened
 
 
@@ -56,18 +56,35 @@ class Bar:
     row: int
     left: int
     colour: np.ndarray
-    began: float
+    seen: list[tuple[float, float]]  # when it was how long
     at: float
     length: float
-    speed: float
-    grew_at: float
     first: float  # the length at which it was found
+    began: float = 0.0
+    speed: float = 0.0
     missing: int = 0
     full_at: float = 0.0
     asked: bool = False
 
+    def __post_init__(self) -> None:
+        self._fit()
+
+    def grows(self, now: float, length: float) -> None:
+        self.at = now
+        if length > self.length:
+            self.length = length
+            self.seen.append((now, length))
+            self._fit()
+
+    def _fit(self) -> None:
+        """It grows evenly, so all pictures together tell its speed, also if single ones came late."""
+        at, length = np.array(self.seen).T
+        middle = at.mean()
+        self.speed = float(((at - middle) * length).sum() / ((at - middle) ** 2).sum())
+        self.began = float(middle - length.mean() / self.speed)
+
     def due(self, now: float) -> float:
-        return self.length + self.speed * (now - self.at)
+        return self.speed * (now - self.began)
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -84,6 +101,7 @@ class Bars:
     def __init__(self) -> None:
         self._all: list[Bar] = []
         self._colours: deque[np.ndarray] = deque(maxlen=8)  # of the last ones that became full
+        self._rows: deque[int] = deque(maxlen=8)
         self._lengths: deque[float] = deque(maxlen=5)  # at which the last ones were gone
         self._before: deque[tuple[float, np.ndarray]] = deque()
         self._maybe: dict[tuple[int, int], tuple[float, int]] = {}  # row and left end: when, and how long
@@ -95,7 +113,14 @@ class Bars:
 
     def _odd(self, bar: Bar) -> bool:
         """Whether it looks unlike those before. Scenery that goes by can be much like a bar, but it has not their colour."""
-        return len(self._colours) > 1 and sum((np.abs(c - bar.colour) < _SAME).all() for c in self._colours) * 3 < len(self._colours)
+        return len(self._colours) > 1 and not self._usual(bar.colour)
+
+    def _usual(self, colour: np.ndarray) -> bool:
+        return sum((np.abs(c - colour) < _SAME).all() for c in self._colours) * 3 >= len(self._colours)
+
+    def _known(self, row: int, colour: np.ndarray, length: float) -> bool:
+        """Whether several before had its place and colour. Then it is a bar at first sight, and needs not be watched for a while."""
+        return sum(abs(r - row) <= 2 for r in self._rows) > 1 and self._usual(colour) and length < _NEARLY * self.full
 
     @property
     def full(self) -> float:
@@ -120,6 +145,7 @@ class Bars:
                 line = picture[bar.row].astype(np.int16)
                 rows[key] = [run for run in _runs((np.abs(line - bar.colour) < _SAME).all(axis=1)) if run[1] - run[0] >= _SHORTEST]
         for bar in sorted(self._all, key=lambda b: -b.length):
+            ends = bar.began + self.full / bar.speed if self._lengths else 0.0
             there, due = rows[bar.row, bar.colour.tobytes()], bar.due(now)
             # Pictures may come late. A bar may also jump to another place when a second one comes, but its length goes on
             late = _LATE_S * bar.speed
@@ -130,17 +156,20 @@ class Bars:
                 there.remove(best)
                 if frozen:
                     continue
-                length = best[1] - best[0]
-                bar.missing, bar.left, bar.at, bar.grew_at = 0, best[0], now, now if length > bar.length else bar.grew_at
-                bar.length, bar.speed = max(length, bar.length), length / (now - bar.began)
-                if now - bar.grew_at < max(_STOPPED_S, 4 / bar.speed):
+                bar.missing, bar.left = 0, best[0]
+                bar.grows(now, best[1] - best[0])
+                if now - bar.seen[-1][0] < max(_STOPPED_S, 4 / bar.speed):
                     continue
-                bar.full_at = bar.grew_at  # it stays there, but does not grow any more
+                bar.full_at, length = bar.seen[-1][0], bar.length  # it stays there, but does not grow any more
             else:
+                if not bar.missing:
+                    bar.full_at = now
                 bar.missing += 1
-                bar.full_at = bar.full_at if bar.missing > 1 else now
-                if bar.missing < _GONE:
+                if bar.missing < _GONE and not (ends and now >= ends):
                     continue
+                length = (bar.length + bar.due(bar.full_at)) / 2  # it became full at some time between the two pictures
+                if ends and bar.at < ends:
+                    bar.full_at = min(bar.full_at, ends)
             self._all.remove(bar)
             if bar.length < 1.3 * bar.first:
                 continue  # something that only came into view
@@ -148,8 +177,9 @@ class Bars:
             self._colours.append(bar.colour)
             if odd:
                 continue
-            self._lengths.append(bar.length)
-            if bar.length >= _NEARLY * self.full:  # or it was taken away before its time
+            self._rows.append(bar.row)
+            self._lengths.append(length)
+            if length >= _NEARLY * self.full:  # or it was taken away before its time
                 full.append(bar)
         return full
 
@@ -158,13 +188,15 @@ class Bars:
             if any(abs(bar.row - row) <= _THICK and abs(bar.due(now) - length) < 6 + 0.08 * self.full for bar in self._all):
                 continue
             was = next((v for k, v in self._maybe.items() if abs(k[0] - row) <= 2 and abs(k[1] - left) <= 2), None)
-            if was is None:
+            if length - grown >= 2 and self._known(row, colour, length):
+                self._all.append(Bar(row, left, colour, [(then, length - grown), (now, length)], now, length, length))
+            elif was is None:
                 self._maybe[row, left] = now, length
             elif now - was[0] >= _PAIR_S:
                 # It grows as fast as before, and began only now: it was not there all the time
                 speed, lately = (length - was[1]) / (now - was[0]), grown / (now - then)
                 if 0.6 * lately < speed < 1.8 * lately and length < 6 * _PAIR_S * speed:
-                    self._all.append(Bar(row, left, colour, now - length / speed, now, length, speed, now, length))
+                    self._all.append(Bar(row, left, colour, [was, (now, length)], now, length, length))
                 self._maybe = {k: v for k, v in self._maybe.items() if abs(k[0] - row) > _THICK}
         self._maybe = {k: v for k, v in self._maybe.items() if now - v[0] < 4 * _PAIR_S}
 
@@ -284,6 +316,7 @@ class Player:
         self._bars, self._kinds = Bars(), Kinds()
         self._small: deque[tuple[float, np.ndarray]] = deque()
         self._shown: deque[tuple[float, np.ndarray]] = deque()  # some whole pictures, for the questions
+        self._picture: np.ndarray | None = None
         self._moments: list[Moment] = []
         self._early: list[tuple[Bar, Callable[[], str | None]]] = []
         self._questions = 0
@@ -305,17 +338,19 @@ class Player:
 
     def see(self, now: float, shown: np.ndarray) -> None:
         picture = shown[::_STEP, ::_STEP].copy()
-        pool = max(1, round(picture.shape[1] / _ACROSS))
-        rows, columns = picture.shape[0] // pool, picture.shape[1] // pool
-        part = picture[: rows * pool, : columns * pool]
-        self._small.append((now, part.reshape(rows, pool, columns, pool, 3).mean(axis=(1, 3), dtype=np.float32)))
-        while now - self._small[0][0] > 1.0:
-            self._small.popleft()
-        if not self._shown or now - self._shown[-1][0] > 0.04:
-            thin = -(-shown.shape[1] // _SHARP)
-            self._shown.append((now, shown[::thin, ::thin].copy()))
-            while now - self._shown[0][0] > 0.6:
-                self._shown.popleft()
+        # On a busy PC the same picture is there again, and says nothing about this moment
+        if self._picture is None or not np.array_equal(picture, self._picture):
+            self._picture = picture
+            pool = max(1, round(picture.shape[1] / _ACROSS))
+            rows, columns = picture.shape[0] // pool, picture.shape[1] // pool
+            part = picture[: rows * pool, : columns * pool]
+            self._small.append((now, part.reshape(rows, pool, columns, pool, 3).mean(axis=(1, 3), dtype=np.float32)))
+            if not self._shown or now - self._shown[-1][0] > 0.04:
+                thin = -(-shown.shape[1] // _SHARP)
+                self._shown.append((now, shown[::thin, ::thin].copy()))
+        for kept in (self._small, self._shown):
+            while len(kept) > 1 and now - kept[1][0] > 1.0:
+                kept.popleft()
         for bar in self._bars.look(now, picture):
             early = next((answer for b, answer in self._early if b is bar), None)
             self._early = [e for e in self._early if e[0] is not bar]
@@ -326,13 +361,17 @@ class Player:
             self._step(moment, now)
         self._moments = [m for m in self._moments if not m.done]
 
-    def _mean(self, since: float, until: float) -> np.ndarray | None:
-        there = [p for at, p in self._small if since <= at <= until]
-        return np.mean(there, axis=0) if there else None
-
-    def _change(self, at: float) -> np.ndarray | None:
-        before, after = self._mean(at + _BEFORE[0], at + _BEFORE[1]), self._mean(at + _AFTER[0], at + _AFTER[1] + 0.02)
-        return None if before is None or after is None else after - before
+    def _change(self, at: float, now: float) -> np.ndarray | None:
+        """What a moment has changed. None as long as no picture shows it."""
+        before = [(t, p) for t, p in self._small if t <= at + _BEFORE[1]]
+        after = [(t, p) for t, p in self._small if t >= at + _AFTER[0]]
+        if not after and now - at > _FROZEN_S:  # nothing moves there
+            after = [self._small[-1]]
+        if not before or not after:
+            return None
+        before = [p for t, p in before if t >= at + _BEFORE[0]] or [before[-1][1]]
+        after = [p for t, p in after if t <= at + _AFTER[1] + 0.02] or [after[0][1]]
+        return np.mean(after, axis=0) - np.mean(before, axis=0)
 
     def _learn_noise(self, now: float) -> None:
         at = now - _AFTER[1]
@@ -341,7 +380,7 @@ class Player:
             return
         if any(b.due(now) > 0.7 * self._bars.full or b.missing for b in self._bars.bars) or any(at - m.at < 0.3 for m in self._moments):
             return
-        if (change := self._change(at)) is not None:
+        if (change := self._change(at, now)) is not None:
             self._kinds.quiet(change)
             self._quiet_at = now
 
@@ -366,19 +405,21 @@ class Player:
                 self._early.append((bar, answer))
 
     def _step(self, moment: Moment, now: float) -> None:
+        since = now - moment.at
+        if since < _AFTER[1]:
+            return
         if moment.change is None:
-            if now - moment.at < _AFTER[1]:
-                return
-            moment.change = self._change(moment.at)
-            if moment.change is None:  # nothing was seen around it
-                moment.done = True
-                return
-            self._compare(moment)
+            moment.change = self._change(moment.at, now)
+            if moment.change is not None:
+                self._compare(moment)
         early = moment.early() if moment.early else None
         if moment.pressed is None:
-            self._decide(moment, early, (now - moment.at) / moment.took)
+            self._decide(moment, early, since / moment.took)
+        if moment.change is None:
+            moment.done = since > moment.took
+            return
         if moment.after is None:
-            if now - moment.at < _AROUND[-1]:
+            if since < _AROUND[-1] or self._shown[-1][0] < moment.at + _AROUND[-1] / 2 and since < _AROUND[-1] + _FROZEN_S:
                 return
             sure = moment.alike >= _RATHER_LIKE and moment.guess and self._kinds.times(moment.guess) >= _SURE and not self._unknown()
             if moment.guess is not None and (moment.guess == early or sure and early not in self._keys):
