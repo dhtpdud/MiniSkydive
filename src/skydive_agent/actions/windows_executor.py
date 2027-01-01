@@ -1489,13 +1489,15 @@ class WindowsExecutor:
             pause = KEY_REPEAT_EVERY_S
 
     def _play_rhythm(self, args: dict[str, Any], point: Callable[[Any, Any], tuple[int, int]], let_go: threading.Event) -> None:
-        """Play a song in a process of its own: next to the app's drawing and listening the keys would come too late."""
+        """Play a song or a game in a process of its own: next to the app's drawing and listening the keys would come too late."""
         song: dict[str, Any] = {
             "offset": float(args.get("offset") or 0),
             "game": ctypes.windll.user32.GetForegroundWindow(),  # type: ignore[attr-defined]
         }
         if "map" in args:
             song["map"] = args["map"]
+        elif "track" in args or "bridge" in args:
+            song |= args
         else:
             vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
             if None in vks:
