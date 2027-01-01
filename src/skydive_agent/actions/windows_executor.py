@@ -1505,24 +1505,26 @@ class WindowsExecutor:
             song["map"] = args["map"]
         elif "track" in args or "bridge" in args:
             song |= args
-        elif "tune" in args:
-            if (vk := resolve_windows_vk(args["tune"], in_combo=True)) is None:
-                raise RuntimeError(f"unknown key {args['tune']!r}")
-            song["tune"] = vk
-            if "x" in args:
-                song["start"] = x, y = point(args["x"], args["y"])
-                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-                song["game"] = user32.GetAncestor(user32.WindowFromPoint(_POINT(x, y)), GA_ROOT)  # the click brings it to the front
         else:
-            vks = [resolve_windows_vk(str(key), in_combo=True) for key, _ in args["lanes"]]
+            names = [args["tune"]] if "tune" in args else [str(key) for key, _ in args["cues" if "cues" in args else "lanes"]]
+            vks = [resolve_windows_vk(key, in_combo=True) for key in names]
             if None in vks:
-                raise RuntimeError(f"unknown key {args['lanes'][vks.index(None)][0]!r}")
+                raise RuntimeError(f"unknown key {names[vks.index(None)]!r}")
+        if "tune" in args:
+            song["tune"] = vks[0]
+        elif "cues" in args:
+            song |= {"cues": dict(zip(names, vks)), "ask": args["ask"]}
+        elif "lanes" in args:
             song |= {
                 "xs": [point(x, args["from"])[0] for _, x in args["lanes"]],
                 "from": point(0, args["from"])[1],
                 "line": point(0, args["line"])[1],
                 "vks": vks,
             }
+        if "x" in args:
+            song["start"] = x, y = point(args["x"], args["y"])
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            song["game"] = user32.GetAncestor(user32.WindowFromPoint(_POINT(x, y)), GA_ROOT)  # the click brings it to the front
         if getattr(sys, "frozen", False):  # A one-file build has no Python to start
             from .windows_rhythm import play
 

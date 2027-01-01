@@ -1,4 +1,4 @@
-"""Eyes, ears and hands for `rhythm.py`, `osu.py`, `track.py`, `bridge.py` and `tune.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
+"""Eyes, ears and hands for `rhythm.py`, `osu.py`, `track.py`, `bridge.py`, `tune.py` and `cues.py` on Windows. `WindowsExecutor` runs this file as a process of its own.
 
 It reads one line of JSON from stdin, plays until the song or game is over or stdin is closed, and prints `done` or what went wrong.
 By hand: `python -m skydive_agent.actions.windows_rhythm bridge "PART OF THE WINDOW'S TITLE"`, or `track`. It waits until that
@@ -22,6 +22,8 @@ from typing import Any
 import numpy as np
 
 from .bridge import Player
+from .cue_questions import Asker
+from .cues import Player as CuePlayer
 from .osu import find_beatmap, play_osu, read_beatmap
 from .rhythm import play_lanes
 from .track import WIDTH, Box, play_shells
@@ -91,7 +93,7 @@ def play(song: dict[str, Any], stop: threading.Event) -> None:
         return not stop.is_set() and user32.GetForegroundWindow() == song["game"]  # or it would type elsewhere
 
     (_play_circles if "map" in song else _play_shells if "track" in song else _play_bridges if "bridge" in song
-     else _play_tune if "tune" in song else _play_lanes)(song, alive)
+     else _play_tune if "tune" in song else _play_cues if "cues" in song else _play_lanes)(song, alive)
     if not stop.is_set() and user32.GetForegroundWindow() != song["game"]:
         raise RuntimeError("stopped playing: another window came to the front")
 
@@ -233,16 +235,41 @@ def _play_tune(song: dict[str, Any], alive: Callable[[], bool]) -> None:
     try:
         if not sound.open.wait(3.0):
             raise RuntimeError("what this PC plays cannot be heard now")
-        if "start" in song:  # only now, as the first note may follow at once
-            hands._move_abs(*song["start"])
-            time.sleep(0.01)
-            hands._send_inputs([hands._mouse_input(MOUSEEVENTF_LEFTDOWN), hands._mouse_input(MOUSEEVENTF_LEFTUP)])
-            until = time.monotonic() + 1.0
-            while not alive() and time.monotonic() < until:
-                time.sleep(0.01)
+        _start(hands, song, alive)  # only now, as the first note may follow at once
         play_tune(read, press, alive)
     finally:
         sound.close()
+
+
+def _start(hands: WindowsExecutor, song: dict[str, Any], alive: Callable[[], bool]) -> None:
+    """The click that starts the game, if the command has one."""
+    if "start" not in song:
+        return
+    hands._move_abs(*song["start"])
+    time.sleep(0.01)
+    hands._send_inputs([hands._mouse_input(MOUSEEVENTF_LEFTDOWN), hands._mouse_input(MOUSEEVENTF_LEFTUP)])
+    until = time.monotonic() + 1.0
+    while not alive() and time.monotonic() < until:
+        time.sleep(0.01)
+
+
+def _play_cues(song: dict[str, Any], alive: Callable[[], bool]) -> None:
+    hands, window, ask = WindowsExecutor(), _Window(song["game"]), Asker(song["ask"])
+
+    def press(key: str) -> None:
+        vk = song["cues"][key]
+        hands._send_inputs([hands._vk_input(vk)])
+        threading.Timer(0.035, hands._send_inputs, ([hands._vk_input(vk, up=True)],)).start()  # the next moment may come meanwhile
+
+    player = CuePlayer(list(song["cues"]), lambda: window.look(None, 1), press, ask, alive)
+    try:
+        _start(hands, song, alive)
+        player.play()
+    finally:
+        window.close()
+        time.sleep(0.05)  # until the last key is up
+    if ask.error and not player.presses:
+        raise RuntimeError(f"no key was pressed: {ask.error}")
 
 
 def _by_hand(what: str, title: str) -> None:

@@ -25,6 +25,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 from ..actions import quick_actions, risky, uia
 from ..actions.bash_tool import BashExecResult, check_bash_safety, parse_bash_directive, run_safe_bash
+from ..actions.cue_questions import Questions
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -1596,6 +1597,14 @@ class SkyDiveRuntime:
         """What the user is saying asks for `cmd`, and it needs no opening any more."""
         self._early_instant_history.add(cmd.raw.lower())
 
+    async def _carry_out(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if "cues" not in cmd.args:
+            return await self.executor.execute(cmd, frame)
+        # Who plays knows the moments, but must ask the model what happens in them. A client of its own, as the step that sent this may not be over
+        llm = self.llm.for_session(f"{self.llm.session_id}-cues") if hasattr(self.llm, "for_session") else self.llm
+        async with Questions(llm, cmd.args["cues"]) as address:
+            return replace(await self.executor.execute(replace(cmd, args=cmd.args | {"ask": address}), frame), command=cmd)
+
     async def _open_early(self, cmd: ActionCommand) -> ActionResult:
         what = self._what_opens(cmd)
         self._opened_early[what] = time.monotonic()  # beforehand: a step stopped midway may have opened it all the same
@@ -2471,7 +2480,7 @@ class SkyDiveRuntime:
                         else:
                             if cmd.verb in ("click", "type") or typed_there:
                                 before_click = self._at_click(self._looked if there or typed_there else None)
-                            res = await self.executor.execute(cmd, frame)
+                            res = await self._carry_out(cmd, frame)
                             if res.error == risky.GONE:  # so it is looked for as after a click that changes much
                                 cmd, why = await self._point_at(
                                     written, control, frame, unseen=True, changed=True, fresh=False, seen=seen, there=None)  # type: ignore[arg-type]

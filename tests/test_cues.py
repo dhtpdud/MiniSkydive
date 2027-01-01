@@ -1,0 +1,344 @@
+"""`cues`: a bar fills up before each moment, and the key depends on what happens then (`actions/cues.py`). All games are drawn here."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from skydive_agent.actions import cues, risky, windows_executor, windows_rhythm
+from skydive_agent.actions.cue_questions import Asker, Questions, key_in
+from skydive_agent.actions.cues import NOBODY_KNOWS, Bars, Moment, Player
+from skydive_agent.actions.parser import command_lines, parse_action_line
+from skydive_agent.agent.prompts import build_system_prompt
+from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.api.skydive_session import translate_command_to_skydive
+from skydive_agent.types import ActionResult, ScreenFrame
+
+FPS = 40
+
+
+def bars_found(draw, seconds, size=(200, 320), old=lambda t: 0.0):
+    """`draw(picture, t)` paints one look, which comes `old(t)` seconds late. Returns when each bar was full."""
+    bars, full = Bars(), []
+    for n in range(round(seconds * FPS)):
+        picture = np.full((*size, 3), 30, np.uint8)
+        draw(picture, n / FPS - old(n / FPS))
+        full += [round(bar.full_at, 2) for bar in bars.look(n / FPS, picture)]
+    return full
+
+
+@pytest.mark.parametrize("colour, back, thick, length, takes", [
+    ((90, 220, 250), 30, 2, 104, 0.8), ((90, 220, 250), 30, 1, 60, 0.9), ((160, 60, 20), 240, 6, 200, 2.5), ((255, 255, 255), 90, 3, 150, 1.4),
+])
+@pytest.mark.parametrize("then", ["gone", "stays", "drains in another colour"])
+def test_a_bar_is_full_at_the_right_time_however_it_looks(colour, back, thick, length, takes, then):
+    def draw(picture, t):
+        picture[:] = back
+        if 1 <= t < 1 + takes or then == "stays" and 1 <= t < 3 + takes:
+            picture[40:40 + thick, 70:70 + round(length * min(1, (t - 1) / takes))] = colour
+        elif then.startswith("drains") and 0 <= t - 1 - takes < 1:
+            picture[40:40 + thick, 70:70 + round(length * (2 + takes - t))] = (40, 130, 60)
+
+    full = bars_found(draw, 4 + takes)
+    assert len(full) == 1 and abs(full[0] - 1 - takes) <= 0.06
+
+
+def test_two_bars_at_once_are_told_apart_when_they_change_places():
+    def draw(picture, t):
+        a, b = (t - 1) / 1.2, (t - 1.5) / 1.2
+        both = 0 <= b and a < 1
+        for done, left in ((a, 20 if both else 100), (b, 180 if both else 100)):
+            if 0 <= done < 1:
+                picture[30:33, left:left + round(104 * done)] = (90, 220, 250)
+
+    assert bars_found(draw, 4) == pytest.approx([2.2, 2.7], abs=0.05)
+
+
+def test_a_busy_pc_hides_no_bar():
+    new = np.cumsum(np.random.default_rng(2).choice([0.01, 0.03, 0.09, 0.16], 300))  # when it shows a new picture
+
+    def draw(picture, t):
+        now = t % 2
+        if now < 1.0:
+            picture[30:33, 50:50 + round(104 * now)] = (90, 220, 250)
+        picture[100:120, round(50 * t) % 250:][:, :40] = 200  # something else goes on
+
+    full = bars_found(draw, 12, old=lambda t: t - max([0.0, *new[new <= t]]))
+    assert len(full) == 6 and all(0.9 < at % 2 < 1.3 for at in full)
+
+
+def test_what_else_moves_is_no_bar():
+    rng = np.random.default_rng(1)
+
+    def draw(picture, t):
+        picture[150:153, 10:10 + round(8 * t)] = (90, 220, 250)  # how far the film is
+        at = round(60 * t)
+        picture[20:60, max(0, 300 - at):max(0, 340 - at)] = (200, 180, 40)  # goes by to the left
+        picture[80:83, at:at + 50] = (200, 180, 40)  # ... and to the right
+        picture[100:140:8, 200:300:10] = rng.integers(0, 255, (5, 10, 3))  # flickers
+        if t > 2:
+            picture[170:173, 60:60 + min(120, round(900 * (t - 2)))] = (240, 240, 240)  # only comes into view
+        if 3 < t < 4:
+            picture[180:182, 60:60 + round(120 * (4 - t))] = (240, 90, 90)  # runs empty
+
+    assert bars_found(draw, 5) == []
+
+
+def test_scenery_that_is_much_like_a_bar_is_told_by_its_colour():
+    def draw(picture, t):
+        if t % 2 < 1:
+            picture[30:33, 50:50 + round(104 * (t % 2))] = (90, 220, 250)
+        if t > 4 and t % 3 < 1.5:
+            picture[120:124, 90:90 + round(80 * (t % 3))] = (20, 110, 20)
+
+    assert bars_found(draw, 12) == pytest.approx([1, 3, 5, 7, 9, 11], abs=0.05)
+
+
+def test_a_bar_that_is_taken_away_before_its_time_is_no_moment():
+    def draw(picture, t):
+        now = t % 2
+        if now < (0.6 if 6 < t < 8 else 1.2):
+            picture[30:33, 50:50 + round(104 * now / 1.2)] = (90, 220, 250)
+
+    assert bars_found(draw, 10) == pytest.approx([1.2, 3.2, 5.2, 9.2], abs=0.05)
+
+
+class Shop:
+    """A made-up game: a blue bar below on white, and a door, a lamp, a falling box or a cat behind a window, while a belt runs and lights flicker."""
+
+    TAKES, LATE = 1.1, 1.0
+
+    def __init__(self, kinds: str, apart: float = 2.2) -> None:
+        self.moments = [(3 + n * apart - (0.4 * apart if n % 5 == 4 else 0), kind) for n, kind in enumerate(kinds)]
+        self.ends = self.moments[-1][0] + 1.5
+        self._rng = np.random.default_rng(3)
+
+    def show(self, t: float) -> np.ndarray:
+        picture = np.full((360, 640, 3), 225, np.uint8)
+        picture[300:330] = 120
+        picture[300:330, [(x + int(90 * t)) % 640 for x in range(0, 640, 16)]] = 60  # the belt
+        picture[20:120:10, 20:160:10] = self._rng.integers(120, 255, (10, 14, 1))
+        kinds = {kind: t - at for at, kind in self.moments if 0 <= t - at < 0.7}
+        picture[150:290, 60:130] = (30, 30, 30) if "a" in kinds else (60, 110, 170)
+        picture[40:90, 300:350] = (80, 240, 255) if "b" in kinds else (170, 170, 170)
+        picture[150:210, 480:560] = (90, 90, 90)
+        if "d" in kinds:
+            picture[170:210, 500:540] = (10, 120, 230)
+        fallen = round(150 * min(1, kinds["c"] / 0.3)) if "c" in kinds else 0
+        picture[100 + fallen:140 + fallen, 380:430] = (20, 60, 110)
+        for n, (at, _) in enumerate(self.moments):
+            if -self.TAKES <= t - at < 0:
+                left = 60 if n % 5 != 4 else 340
+                picture[340:346, left:left + round(240 * (1 + (t - at) / self.TAKES))] = (190, 70, 20)
+        return picture
+
+
+def _played(game: Shop, knows, *, keys="abcd"):
+    """What was pressed in it, and what the model was asked. `knows(at, early)` is its answer, 1.3 s later."""
+    now, pressed, asked = [0.0], [], []
+
+    def ask(pictures):
+        begun = now[0]
+        asked.append((begun, len(pictures)))
+        early = len(pictures) == 1
+        right = next((k for at, k in game.moments if at > begun), "a") if early else [k for at, k in game.moments if at <= begun][-1]
+        return lambda: knows(right, early) if now[0] > begun + 1.3 else None
+
+    player = Player(list(keys), lambda: None, lambda key: pressed.append((now[0], key)), ask, lambda: True)
+    for n in range(round(game.ends * FPS)):
+        now[0] = n / FPS
+        player.see(now[0], game.show(now[0]))
+    return pressed, asked
+
+
+def test_it_asks_about_what_is_new_and_presses_at_once_what_it_knows():
+    game = Shop("abcdbacdbcadacbd")
+    pressed, asked = _played(game, lambda right, early: right)
+    assert [key for _, key in pressed] == [kind for _, kind in game.moments]
+    late = [at - moment for (at, _), (moment, _) in zip(pressed, game.moments)]
+    assert max(late) < 0.8 * game.TAKES and max(late[5:]) < 0.2
+    before, after = ([at for at, pictures in asked if pictures == n] for n in (1, 3))
+    assert len(before) <= len(game.moments) and max(after) < game.moments[9][0]  # then it knows them all
+
+
+def test_what_is_only_a_bit_like_something_known_waits_for_the_model():
+    pressed = []
+    player = Player(["a", "b"], lambda: None, pressed.append, lambda pictures: lambda: None, lambda: True)
+    for key in "ab":
+        player._kinds.learn(key, np.zeros((2, 2, 3), np.float32))
+    weak, strong = (Moment(0.0, 1.0, early=lambda: None, guess="a", alike=alike) for alike in (0.3, 0.6))
+    player._decide(strong, None, 0.1)
+    assert pressed == ["a"]
+    player._decide(weak, None, 0.5)
+    assert pressed == ["a"]
+    player._decide(weak, "b", 0.6)
+    assert pressed == ["a", "b"]
+    unanswered = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3)
+    player._decide(unanswered, None, 0.75)  # better than nothing
+    assert pressed == ["a", "b", "a"]
+    too_late = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.9)
+    player._decide(too_late, "a", 0.9)
+    assert pressed == ["a", "b", "a"]
+
+
+def test_a_model_that_is_wrong_about_the_future_spoils_nothing_for_later():
+    game = Shop("abcdbacdbcadacbd")
+    pressed, _ = _played(game, lambda right, early: {"a": "b"}.get(right, right) if early else right)
+    assert [key for at, key in pressed if at > game.moments[7][0]] == [kind for _, kind in game.moments[7:]]
+
+
+def test_nothing_is_pressed_while_nobody_knows():
+    assert _played(Shop("abcab"), lambda right, early: NOBODY_KNOWS)[0] == []
+
+
+def test_it_ends_when_no_more_bars_come_and_says_when_there_were_none(monkeypatch):
+    now = SimpleNamespace(at=1000.0)
+    monkeypatch.setattr(cues, "time", SimpleNamespace(time=lambda: now.at, sleep=lambda _s: setattr(now, "at", now.at + 0.03)))
+    game, pressed = Shop("abab"), []
+    Player(["a", "b"], lambda: game.show(now.at - 1000), pressed.append, lambda pictures: lambda: "a", lambda: True).play()
+    assert pressed and game.ends + 15 < now.at - 1000 < game.ends + 21
+    with pytest.raises(RuntimeError, match="no bar that fills up was seen"):
+        Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda _: None, lambda: True).play()
+    until = now.at + 3
+    Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda _: None, lambda: now.at < until).play()  # the user took over
+
+
+def test_which_key_a_model_meant():
+    keys = ["1", "10", "space"]
+    assert key_in(" 1", keys, over=False) is None and key_in("10", keys, over=False) == "10" and key_in("spa", keys, over=False) is None
+    assert [key_in(said, keys, over=True) for said in ("1", "`Space`.", "It is 10: a glass", "I cannot tell", "")] == ["1", "space", "10", NOBODY_KNOWS, NOBODY_KNOWS]
+
+
+class Model:
+    def __init__(self, *says) -> None:
+        self.says, self.asked = list(says), []
+
+    async def get_ready(self, messages) -> None:
+        self.ready = messages[0]
+
+    async def stream_fast_action(self, messages):
+        self.asked.append(messages)
+        said = self.says.pop(0)
+        if isinstance(said, Exception):
+            raise said
+        for part in said:
+            yield part
+
+
+def _wait(answer):
+    until = time.monotonic() + 5
+    while answer() is None and time.monotonic() < until:
+        time.sleep(0.01)
+    return answer()
+
+
+def test_the_player_asks_the_model_through_the_brain():
+    model, picture = Model(["spa", "ce", " never read"], RuntimeError("no credit")), np.zeros((90, 160, 3), np.uint8)
+
+    async def run():
+        async with Questions(model, [("space", "a door opens"), ("b", "a lamp")]) as address:
+            stranger = Asker(address.split(":")[0] + ":guess")
+            assert await asyncio.to_thread(_wait, stranger([picture])) == NOBODY_KNOWS and not model.asked
+            ask = Asker(address)
+            assert await asyncio.to_thread(_wait, ask([picture] * 3)) == "space" and not ask.error
+            assert await asyncio.to_thread(_wait, ask([picture])) == NOBODY_KNOWS and ask.error == "no credit"
+        return ask
+
+    ask = asyncio.run(run())
+    assert _wait(ask([picture])) == NOBODY_KNOWS  # it is over: nobody listens there any more
+    both, one = (messages[1]["content"] for messages in model.asked)
+    assert [part["type"] for part in both] == ["image_url"] * 3 + ["text"] and [part["type"] for part in one] == ["image_url", "text"]
+    assert "space: a door opens\nb: a lamp\n" in both[-1]["text"] and model.ready == model.asked[0][0]
+
+
+def test_cues_line_reaches_the_player(monkeypatch):
+    line = 'cues 1="the cat\'s jump" Space="a pot breaks, loudly" 640 500'
+    cmd = parse_action_line(line + "  # the start button")
+    assert cmd.verb == "rhythm" and cmd.args == {"cues": [["1", "the cat's jump"], ["space", "a pot breaks, loudly"]], "x": 640, "y": 500}
+    assert parse_action_line('cues a="x"').args == {"cues": [["a", "x"]]}
+    assert [parse_action_line(said) for said in ("Cues are shown above", "cues", 'cues a="x" 640', "cues a=x")] == [None] * 4
+    assert command_lines(line)[0].args == cmd.args
+    assert risky.matters(cmd) and not risky.matters(parse_action_line('cues a="x"'))  # the first one also clicks
+    assert '\n     cues KEY="WHAT IS SEEN"' in build_system_prompt("windows") and "cues KEY" not in build_system_prompt("macos")
+    # The app runs the same line, with the address at which the player may ask
+    frame = ScreenFrame(jpeg_bytes=b"", width=1000, height=500)
+    cmd.args["ask"] = "5000:ab12"
+    wire = translate_command_to_skydive(cmd, frame, coord_space="pixel")[0]
+    assert parse_action_line(wire).args == cmd.args | {"y": 499}
+
+    songs = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, *_args, **_kw):
+            self.stdin = self.stdout = self
+
+        write = staticmethod(lambda text: songs.append(json.loads(text)))
+        flush = close = wait = staticmethod(lambda *_a: None)
+        poll = staticmethod(lambda: 0)
+        read = staticmethod(lambda: "done\n")
+
+    monkeypatch.setattr(windows_executor.ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(
+        GetForegroundWindow=lambda: 77, WindowFromPoint=lambda point: point.x + point.y, GetAncestor=lambda window, _: window + 1)), raising=False)
+    monkeypatch.setattr(windows_executor.subprocess, "Popen", Process)
+    hands = windows_executor.WindowsExecutor()
+    hands._play_rhythm(cmd.args, lambda x, y: (2 * x, 2 * y), threading.Event())
+    assert songs == [{"offset": 0.0, "game": 2281, "cues": {"1": ord("1"), "space": 0x20}, "ask": "5000:ab12", "start": [1280, 1000]}]
+    with pytest.raises(RuntimeError, match="unknown key 'guitar'"):
+        hands._play_rhythm({"cues": [["a", "x"], ["guitar", "y"]], "ask": ""}, lambda x, y: (x, y), threading.Event())
+
+
+def test_the_runtime_answers_only_while_the_command_runs():
+    model, seen = Model(["b"]), []
+
+    class Hands:
+        async def execute(self, cmd, frame):
+            seen.append(cmd)
+            key = await asyncio.to_thread(_wait, Asker(cmd.args["ask"])([np.zeros((9, 16, 3), np.uint8)])) if "ask" in cmd.args else None
+            return ActionResult(command=cmd, error=key)
+
+    runtime = SimpleNamespace(llm=model, executor=Hands())
+    cmd = parse_action_line('cues a="x" b="y" 5 5')
+    done = asyncio.run(SkyDiveRuntime._carry_out(runtime, cmd, None))
+    assert done.error == "b" and done.command is cmd and "ask" not in cmd.args  # the address is nobody else's business
+    assert _wait(Asker(seen[0].args["ask"])([np.zeros((9, 16, 3), np.uint8)])) == NOBODY_KNOWS
+    assert asyncio.run(SkyDiveRuntime._carry_out(runtime, parse_action_line("track"), None)).error is None
+
+
+@pytest.mark.parametrize("error, presses", [("", 2), ("no credit", 2), ("no credit", 0)])
+def test_it_clicks_the_start_and_lets_go_of_every_key(monkeypatch, error, presses):
+    did = []
+
+    class Hands:
+        _move_abs = staticmethod(lambda x, y: did.append((x, y)))
+        _mouse_input = staticmethod(lambda flag: flag)
+        _vk_input = staticmethod(lambda vk, up=False: (vk, "up" if up else "down"))
+        _send_inputs = staticmethod(did.extend)
+
+    class Game:
+        def __init__(self, keys, look, press, ask, alive):
+            assert keys == ["a", "b"] and look() == "picture"
+            self.presses, self._press = presses, press
+
+        def play(self):
+            for key in "ab"[:self.presses]:  # the second one while the first is still down
+                self._press(key)
+
+    monkeypatch.setattr(windows_rhythm, "WindowsExecutor", Hands)
+    monkeypatch.setattr(windows_rhythm, "_Window", lambda window: SimpleNamespace(look=lambda box, step: "picture", close=lambda: did.append("closed")))
+    monkeypatch.setattr(windows_rhythm, "CuePlayer", Game)
+    monkeypatch.setattr(windows_rhythm, "Asker", lambda address: SimpleNamespace(error=error))
+    song = {"game": 7, "cues": {"a": 65, "b": 66}, "ask": "5000:ab12", "start": [3, 4]}
+    if error and not presses:
+        with pytest.raises(RuntimeError, match="no key was pressed: no credit"):
+            windows_rhythm._play_cues(song, lambda: True)
+        return
+    windows_rhythm._play_cues(song, lambda: True)
+    assert did[:6] == [(3, 4), windows_rhythm.MOUSEEVENTF_LEFTDOWN, windows_rhythm.MOUSEEVENTF_LEFTUP, (65, "down"), (66, "down"), "closed"]
+    assert sorted(did[6:]) == [(65, "up"), (66, "up")]
