@@ -184,9 +184,11 @@ using System.Runtime.InteropServices; using System.Text; using System.Windows.Fo
 public class Rdp : AxHost { public Rdp() : base("8B918B82-7985-4C24-89DF-C33AD2BBFBCD") { } }
 public class AgentScreen : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
   const int W = 1280, H = 720, BAR = 118;
   readonly string dir, helper; readonly int brain; readonly Dictionary<string, object> texts;
-  bool auto, connected, set; int tries;
+  bool auto, connected, set, large; int tries; Rectangle? home;  // home: where it was, while it is out of sight
   readonly Rdp rdp = new Rdp(); readonly Label words = new Label(); readonly Button again = new Button(); readonly Timer timer = new Timer();
   AgentScreen(string dir, int brain, string helper, Dictionary<string, object> texts) {
     this.dir = dir; this.brain = brain; this.helper = helper; this.texts = texts; auto = helper == "";
@@ -209,6 +211,22 @@ public class AgentScreen : Form {
   string P(string name) { return Path.Combine(dir, name); }
   void Log(string s) { try { File.AppendAllText(P("viewer.log"), DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8); } catch (IOException) { } }
   void Say(string s) { if (words.Text != s) words.Text = s; }
+  // While its window is minimized, the remote screen gives no pictures and takes no input. So that window is not left minimized: it
+  // lies out of sight, without the focus, until the user calls it up from the taskbar.
+  void OutOfSight() {
+    if (!connected || WindowState != FormWindowState.Minimized) return;
+    if (home == null) home = RestoreBounds;
+    ShowWindow(Handle, 4);  // SW_SHOWNOACTIVATE
+    large = WindowState == FormWindowState.Maximized;
+    SetWindowPos(Handle, (IntPtr)1, -32000, -32000, 0, 0, 0x11);  // behind all others, same size, without the focus
+  }
+  protected override void OnResize(EventArgs e) { base.OnResize(e); if (connected) BeginInvoke((MethodInvoker)OutOfSight); }
+  protected override void OnActivated(EventArgs e) {
+    base.OnActivated(e); if (home == null) return;
+    Rectangle back = home.Value; home = null;
+    if (large) WindowState = FormWindowState.Normal;
+    Bounds = back; if (large) WindowState = FormWindowState.Maximized;
+  }
   // What it is opened for
   string Work() {
     try { return "\r\n" + File.ReadAllText(P("status.txt"), Encoding.UTF8); } catch (IOException) { return ""; }
@@ -243,7 +261,7 @@ public class AgentScreen : Form {
         c.DesktopWidth = W; c.DesktopHeight = H; c.ColorDepth = 32;
         c.AdvancedSettings9.SmartSizing = true; c.AdvancedSettings9.EnableCredSspSupport = true;
         c.AdvancedSettings9.RedirectClipboard = false; c.AdvancedSettings9.RedirectDrives = false; c.AdvancedSettings9.RedirectPrinters = false;
-        c.SecuredSettings3.AudioRedirectionMode = 2;  // silent
+        c.SecuredSettings3.AudioRedirectionMode = 0;  // sound goes to this window, or the programs inside find no speaker at all and stay deaf
         prompt.AllowPromptingForCredentials = true; prompt.AllowCredentialSaving = false;
         object yes = true; ((IMsRdpExtendedSettings)c).set_Property("ConnectToChildSession", ref yes);
       }
@@ -252,6 +270,7 @@ public class AgentScreen : Form {
   }
   void Tick() {
     if (File.Exists(P("stop.flag"))) Quit("asked to", null);
+    OutOfSight();  // if it was minimized before the screen was on
     try { Process.GetProcessById(brain); } catch (ArgumentException) { Quit("MiniSkydive has ended", null); }
     try {
       if (File.Exists(P("failed.txt"))) Quit("helper failed", T("failed", "The AI's screen could not be turned on.") + " " + File.ReadAllText(P("failed.txt"), Encoding.UTF8).Trim());

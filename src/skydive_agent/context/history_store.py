@@ -543,6 +543,11 @@ class HistoryStore:
         self._append_line(f"[{format_ts(ts)}] [USER:{source}] {text}")
         self._append_event("user_input", ts=ts, source=source, text=text)
 
+    def log_played(self, text: str, began: float) -> None:
+        """What the computer itself has said, for example a game."""
+        self._append_line(f"[{format_ts(began)}] [PLAYED BY THE COMPUTER] {text}")
+        self._append_event("played", ts=began, text=text)
+
     def log_task_manager(self, results: str) -> None:
         """What it has done, and what became of it."""
         self._append_event("task_manager", text=results)

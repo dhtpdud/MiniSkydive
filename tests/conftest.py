@@ -19,7 +19,7 @@ import pytest  # noqa: E402
 from PIL import Image  # noqa: E402
 
 from skydive_agent.actions import quick_actions, uia, windows_executor  # noqa: E402
-from skydive_agent.agent_screen import AgentScreen, browser  # noqa: E402
+from skydive_agent.agent_screen import AgentScreen, browser, worker  # noqa: E402
 
 
 def pytest_configure(config):
@@ -51,6 +51,7 @@ def nothing_real(request, monkeypatch):
         raise AssertionError("a test must not turn on the AI's own screen")
 
     monkeypatch.setattr(AgentScreen, "start", no_screen)
+    monkeypatch.setattr(worker.Room, "listen", lambda *_: None)  # to what the developer's PC plays
     monkeypatch.setattr("skydive_agent.api.skydive_session.Alone", _Straight)
     monkeypatch.setattr("skydive_agent.api.skydive_session.UsersDesk", lambda: None)
     # Nor bring up or scroll the window the developer works in. tests/test_quick_actions.py has windows of its own

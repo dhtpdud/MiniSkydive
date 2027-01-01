@@ -42,6 +42,7 @@ from ..context.history_store import HistoryStore
 from ..llm import spending
 from ..llm.providers import EFFORTS, check_connection, list_models, url_origin
 from ..llm.realtime_bridge import resolve_realtime_provider
+from . import played_sound
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -746,6 +747,16 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         finally:
             sessions.unregister_app_session(session.session_id)
 
+    async def played_ws(ws: WebSocket) -> None:
+        """What the PC of an app plays. `pid`: of the app, as it has told its session."""
+        await ws.accept()
+        app = next((s for s in sessions.apps() if s.app_pid and str(s.app_pid) == ws.query_params.get("pid")), None)
+        if app is None:
+            await ws.close()  # its session has only just begun: the app comes again
+            return
+        with suppress(WebSocketDisconnect):
+            await played_sound.serve(ws, app)
+
     async def console_page(_req: Request) -> HTMLResponse:
         return HTMLResponse(CONSOLE_HTML)
 
@@ -881,6 +892,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/app", app_command, methods=["POST"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
+            WebSocketRoute("/v1/played", played_ws),
             WebSocketRoute("/v1/agent-screen/worker", agent_screen.serve),
         ],
         lifespan=lifespan,

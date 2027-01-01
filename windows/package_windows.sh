@@ -31,6 +31,7 @@ cp "$ROOT/windows/ui_glass.py" "$PKG/windows/ui_glass.py"
 cp "$ROOT/windows/ui_text.py" "$PKG/windows/ui_text.py"
 cp "$ROOT/windows/ui_ink.py" "$PKG/windows/ui_ink.py"
 cp "$ROOT/windows/echo_cancel.py" "$PKG/windows/echo_cancel.py"
+cp "$ROOT/windows/played_sound.py" "$PKG/windows/played_sound.py"
 cp "$ROOT/windows/ui_components.py" "$PKG/windows/ui_components.py"
 if [ -f "$ROOT/assets/logo.png" ]; then
   cp "$ROOT/assets/logo.png" "$PKG/assets/logo.png"

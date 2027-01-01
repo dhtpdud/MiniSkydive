@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from PIL import Image
@@ -28,6 +28,9 @@ from ..config import AppConfig, ModeProfile
 from ..context.history_store import HistoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .runtime import _OVERLAY_VERBS, SkyDiveRuntime
+
+if TYPE_CHECKING:
+    from ..api.played_sound import Words
 
 _MAX_JOBS = 12  # In one order, unless more agents are allowed
 _SETTLE_MS = 600  # Nobody watches, and a page that is still loading costs a whole model call
@@ -42,8 +45,9 @@ _APPS = (
     "`open_app`, which opens a window on a separate screen. If that screen is not on yet, the user is asked to approve it and to "
     "enter a password, so use it only for what cannot be done with web pages, files and commands. "
     "The agents share it and take turns on its mouse and keyboard. "
+    "What is said there, by a game or a video for example, is given to you in words, with the time it began and what was on the screen then. "
     "You see your own windows there; what belongs to the others is grey. It has an ordinary browser as well, for a page "
-    "that the job cannot do without and that does not work in the hidden one: `open_app \"browser\"`. From a web page, `open_app` brings you back to an app you "
+    "that the job cannot do without and that does not work in the hidden one, or whose sound you need, as the hidden one is deaf: `open_app \"browser\"`, then `hotkey ctrl+l`, `type` the address and `press enter` (`open_url` would take you back to the hidden one). From a web page, `open_app` brings you back to an app you "
     "had opened. What you copied in a web page cannot be pasted into an app, nor the other way round: type it."
 )
 _NO_APPS = "none. They need the AI's own screen, which the user does not allow. If the job cannot do without one, report that."
@@ -66,6 +70,8 @@ class _Hands:
         self._address = ""
         self.notes: list[str] = []  # what the next picture does not show
         self.job = ""
+        self.hear: Callable[[str, float, list[ScreenFrame]], None] = lambda *_: None  # what the programs there have said
+        self._listening: asyncio.Task[None] | None = None
 
     @property
     def asks_first(self) -> bool:
@@ -84,6 +90,27 @@ class _Hands:
             self.notes.append(f"Address of the page: {address[:500]}")
         return frame
 
+    async def _listen(self) -> None:
+        """Let the helper read what is said on the AI's own screen, as the app does for what the user's PC plays."""
+        from ..api.played_sound import PlayedSpeech, sentences  # not above: it imports this module
+
+        try:
+            speech = await asyncio.to_thread(PlayedSpeech, self._team._owner.cfg.vad)
+            async for kind, at, data in self._team.screen.listen(self._name, hide_secrets=self._team.hide_secrets):
+                if kind == "picture":
+                    speech.see(at, data)
+                    continue
+                async for heard in sentences(speech, self._team.words, at, data):
+                    if self._place == "screen":
+                        self.hear(*heard)
+        except Exception as exc:  # it works on without hearing anything
+            print(f"[PLAYED] {self._name} hears nothing: {exc}", flush=True)
+
+    async def close(self) -> None:
+        if self._listening is not None:
+            self._listening.cancel()
+            await asyncio.gather(self._listening, return_exceptions=True)
+
     async def _on_screen(self, cmd: ActionCommand, frame: ScreenFrame | None) -> str | None:
         if not self._team.screen_ready:
             if self._place == "screen":
@@ -100,6 +127,8 @@ class _Hands:
             if cmd.verb == "open_app" and app in self._apps and back:
                 return None  # it is still there, and opening it again would be a second one
             self._apps.add(app)
+            if self._listening is None:
+                self._listening = asyncio.create_task(self._listen())
         done = await self._team.screen.call(
             "act", agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
             width=frame.width if frame else 0, height=frame.height if frame else 0, job=self.job if self.asks_first else None,
@@ -188,6 +217,11 @@ class _Helper(SkyDiveRuntime):
             fresh_frame_provider=self._look,
         )
         self.share_budget(owner.budget)
+        self._hands.hear = self.hear_played
+
+    async def aclose(self) -> None:
+        await self._hands.close()
+        await super().aclose()
 
     async def _look(self, _seq: int = 0) -> ScreenFrame:
         frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
@@ -257,6 +291,7 @@ class _Floor:
         self.made: dict[str, ModeProfile] = {}  # modes of the planners' own, for this session
         self.shown: dict[str, ModeProfile] = {}  # those of them that the user has been shown
         self.helpers: set[_Helper] = set()  # at work now
+        self.words: Words | None = None  # recognizes what is said on the AI's own screen
 
 
 class AgentTeam:
@@ -294,6 +329,14 @@ class AgentTeam:
         return [{"id": job.name, "task_id": job.card, "agent": job.agent, "job": " ".join(job.what.split()),
                  "seconds": now - job.began if job.began else None}
                 for team in self._floor.teams for job in team._jobs if not job.dropped]
+
+    @property
+    def words(self) -> Words:
+        if self._floor.words is None:
+            from ..api.played_sound import Words
+
+            self._floor.words = Words(self._owner)
+        return self._floor.words
 
     def disband(self) -> None:
         self._floor.teams.remove(self)

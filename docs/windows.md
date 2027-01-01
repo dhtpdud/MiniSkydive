@@ -23,6 +23,7 @@ It draws on the screen with a full set of art tools: pen, marker, pencil, charco
    - Set **`Capture max edge`** (640–3840) and **`Capture JPEG quality`** (30–95) for screen frames — the same values live in `config.toml`'s `[agent] watch_max_edge` / `jpeg_quality`, and the client re-syncs them from `/v1/config` on every connect/reconnect.
    - Click **`Save & Apply`** — switches protocol/model live without restarting the app.
 4. Speak or type commands — hover the status pill while a task runs and click **Stop**, or press **`Esc`** anytime to interrupt, or **`Esc × 2`** to pause 7×24 listening. While no task runs, the same pill offers **Mute** (or **Unmute**) for the microphone.
+   - While a task runs, MiniSkydive also transcribes what your PC plays (a game, a video, a call; default output only) and gives the AI the words, the time each sentence began, and the screen at that moment. Both go to your AI model and into the records. It is not taken for your own voice. Muted, nothing is listened to.
 
 ## Option 2 · Run from Source on Windows
 
@@ -138,6 +139,7 @@ If an agent needs a mouse and keyboard, this screen opens for it, so that yours 
 
 - Windows and sign-ins that are open on your own screen do not exist there. Work on those is still done on your screen, with your mouse and keyboard.
 - If you say no or close the window, MiniSkydive tells you what it could not do, and does not ask again for the same request.
+- What a game or a video says on that screen is transcribed for the sub-agent at work there, with the time each sentence began and the screen at that moment. Both go to your AI model and into the records. You hear nothing of it, unless you turn the sound on in that screen's own taskbar.
 - Opening it asks for administrator approval and the password of your Windows account (with a Microsoft account, its password; a PIN does not work). MiniSkydive never sees or stores the password.
 - While it signs in (about 90 seconds), the programs that start with Windows are switched off, so that none of them runs twice. They are switched back on afterwards, or at the next start of Windows if the PC was turned off meanwhile.
 - The browser there is a separate one that is not signed in to your accounts.

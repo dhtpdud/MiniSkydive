@@ -122,6 +122,16 @@ class TaskCrew:
     def shares(self) -> bool:
         return self.room is not None and self.room.shared
 
+    @property
+    def reads_played(self) -> bool:
+        return any(rt.reads_played for rt in self.runtimes)
+
+    async def hear_played(self, said: str, began: float, pictures: list[ScreenFrame]) -> None:
+        """Let those at work read what the computer itself has said, each with its own part of the screen."""
+        for lead in (self.default, *self._leads):
+            if lead.runtime.reads_played:
+                lead.runtime.hear_played(said, began, [await asyncio.to_thread(self.see, lead, p) for p in pictures])  # type: ignore[misc]
+
     def knows(self, task_id: str) -> bool:
         return any(t.id == task_id for t in self._tasks)
 
