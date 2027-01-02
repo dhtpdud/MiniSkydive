@@ -162,7 +162,7 @@ def _played(game: Shop, knows, *, keys="abcd"):
     """What was pressed in it, and what the model was asked. `knows(at, early)` is its answer, 1.3 s later."""
     now, pressed, asked = [0.0], [], []
 
-    def ask(pictures):
+    def ask(pictures, keys):
         begun = now[0]
         asked.append((begun, len(pictures)))
         early = len(pictures) == 1
@@ -182,8 +182,7 @@ def test_it_asks_about_what_is_new_and_presses_at_once_what_it_knows():
     assert [key for _, key in pressed] == [kind for _, kind in game.moments]
     late = [at - moment for (at, _), (moment, _) in zip(pressed, game.moments)]
     assert max(late) < 0.8 * game.TAKES and max(late[5:]) < 0.3
-    before, after = ([at for at, pictures in asked if pictures == n] for n in (1, 3))
-    assert len(before) <= len(game.moments) and max(after) < game.moments[9][0]  # then it knows them all
+    assert {pictures for _, pictures in asked} == {1, 3} and max(at for at, _ in asked) < game.moments[9][0]  # then it knows them all
 
 
 def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
@@ -202,11 +201,11 @@ def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
 
 
 def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
-    def presses(since, like, *told):
-        pressed, player = [], Player(["a", "b", "c"], lambda: None, lambda key: pressed.append(key), lambda pictures: lambda: None, lambda: True)
+    def presses(since, like, *told, new=None, never="c"):
+        pressed, player = [], Player(["a", "b", *never], lambda: None, lambda key: pressed.append(key), lambda pictures, keys: lambda: None, lambda: True)
         for key in "ab":  # "c" was never needed yet
             player._kinds.learn(key, {})
-        player._decide(Moment(0.0, 1.0, told=[lambda key=key: key for key in told], like=like), since)
+        player._decide(Moment(0.0, 1.0, told=[lambda key=key: key for key in told], told_new=lambda: new, like=like), since)
         return "".join(pressed)
 
     assert presses(0.05, [(0.9, "a"), (-0.9, "b")], None, None) == "a"  # surely: at once
@@ -218,6 +217,9 @@ def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
     assert presses(0.16, unsure, "b", "b") == "b"
     assert presses(0.16, [(-0.4, "a"), (-0.9, "b")], "b", "b") == "a"  # the model often means what it has just seen
     assert presses(0.16, unsure, "a", "c") == "c"  # like nothing known
+    nothing = [(-0.9, "a"), (-0.95, "b")]  # the model names one that it is clearly not
+    assert presses(0.16, nothing, "b", "b", never="cd") == "" and presses(0.16, nothing, "b", "b", new="d", never="cd") == "d"
+    assert presses(0.6, nothing, "b", "b", never="cd") == "b"
     assert presses(0.6, [], None, None) == ""
 
 
@@ -235,12 +237,12 @@ def test_it_ends_when_no_more_bars_come_and_says_when_there_were_none(monkeypatc
     now = SimpleNamespace(at=1000.0)
     monkeypatch.setattr(cues, "time", SimpleNamespace(time=lambda: now.at, sleep=lambda _s: setattr(now, "at", now.at + 0.03)))
     game, pressed = Shop("abab"), []
-    Player(["a", "b"], lambda: game.show(now.at - 1000), pressed.append, lambda pictures: lambda: "a", lambda: True).play()
+    Player(["a", "b"], lambda: game.show(now.at - 1000), pressed.append, lambda pictures, keys: lambda: "a", lambda: True).play()
     assert pressed and game.ends + 15 < now.at - 1000 < game.ends + 21
     with pytest.raises(RuntimeError, match="no bar that fills up was seen"):
-        Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda _: None, lambda: True).play()
+        Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda *_: None, lambda: True).play()
     until = now.at + 3
-    Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda _: None, lambda: now.at < until).play()  # the user took over
+    Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda *_: None, lambda: now.at < until).play()  # the user took over
 
 
 def test_which_key_a_model_meant():
@@ -278,14 +280,14 @@ def test_the_player_asks_the_model_through_the_brain():
     async def run():
         async with Questions(model, [("space", "a door opens"), ("b", "a lamp")]) as address:
             stranger = Asker(address.split(":")[0] + ":guess")
-            assert await asyncio.to_thread(_wait, stranger([picture])) == NOBODY_KNOWS and not model.asked
+            assert await asyncio.to_thread(_wait, stranger([picture], ["b"])) == NOBODY_KNOWS and not model.asked
             ask = Asker(address)
-            assert await asyncio.to_thread(_wait, ask([picture] * 3)) == "space" and not ask.error
-            assert await asyncio.to_thread(_wait, ask([picture])) == NOBODY_KNOWS and ask.error == "no credit"
+            assert await asyncio.to_thread(_wait, ask([picture] * 3, ["space", "b"])) == "space" and not ask.error
+            assert await asyncio.to_thread(_wait, ask([picture], ["space"])) == NOBODY_KNOWS and ask.error == "no credit"
         return ask
 
     ask = asyncio.run(run())
-    assert _wait(ask([picture])) == NOBODY_KNOWS  # it is over: nobody listens there any more
+    assert _wait(ask([picture], ["space"])) == NOBODY_KNOWS  # it is over: nobody listens there any more
     both, one = (messages[1]["content"] for messages in model.asked)
     assert [part["type"] for part in both] == ["image_url"] * 3 + ["text"] and [part["type"] for part in one] == ["image_url", "text"]
     assert "space: a door opens\nb: a lamp\n" in both[-1]["text"] and model.ready == model.asked[0][0]
@@ -335,14 +337,14 @@ def test_the_runtime_answers_only_while_the_command_runs():
     class Hands:
         async def execute(self, cmd, frame):
             seen.append(cmd)
-            key = await asyncio.to_thread(_wait, Asker(cmd.args["ask"])([np.zeros((9, 16, 3), np.uint8)])) if "ask" in cmd.args else None
+            key = await asyncio.to_thread(_wait, Asker(cmd.args["ask"])([np.zeros((9, 16, 3), np.uint8)], ["b"])) if "ask" in cmd.args else None
             return ActionResult(command=cmd, error=key)
 
     runtime = SimpleNamespace(llm=model, executor=Hands())
     cmd = parse_action_line('cues a="x" b="y" 5 5')
     done = asyncio.run(SkyDiveRuntime._carry_out(runtime, cmd, None))
     assert done.error == "b" and done.command is cmd and "ask" not in cmd.args  # the address is nobody else's business
-    assert _wait(Asker(seen[0].args["ask"])([np.zeros((9, 16, 3), np.uint8)])) == NOBODY_KNOWS
+    assert _wait(Asker(seen[0].args["ask"])([np.zeros((9, 16, 3), np.uint8)], ["b"])) == NOBODY_KNOWS
     assert asyncio.run(SkyDiveRuntime._carry_out(runtime, parse_action_line("track"), None)).error is None
 
 

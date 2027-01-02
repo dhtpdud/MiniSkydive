@@ -56,6 +56,7 @@ _SURE = (0.5, 0.3)  # so much alike, and so much more than any other: pressed at
 _RATHER = (-0.1, 0.3)  # ... and this after a closer look. What was never seen before is mostly at -0.9
 _LOOKS_S = 0.15  # so long after the moment it is looked at more closely before a key is pressed that is not sure
 _PATIENCE = 0.55  # of the time a bar takes: so long after the moment the better one of two answers is waited for
+_NOT_IT = -0.7  # less alike than that it is none of the known ones
 _SAID = 0.2  # how much more alike a kind is taken to be because the model names it
 _OFTEN = 2  # times a key was needed: then the picture alone tells it
 _LATE = 0.8  # of the time a bar takes: what is pressed later than that after the moment would count for nothing, or for something else
@@ -79,6 +80,7 @@ class Bar:
     full_at: float = 0.0
     asked: int = 0  # times
     told: list[Callable[[], str | None]] = field(default_factory=list)
+    told_new: Callable[[], str | None] = lambda: None
 
     def __post_init__(self) -> None:
         self._fit()
@@ -362,6 +364,7 @@ class Moment:
     at: float
     took: float  # how long its bar took to fill up
     told: list[Callable[[], str | None]] = field(default_factory=list)  # what the model says was about to happen. The later one saw more
+    told_new: Callable[[], str | None] = lambda: None  # ... and which one of those that were never needed yet
     after: Callable[[], str | None] | None = None
     like: list[tuple[float, str]] = field(default_factory=list)
     compared: float = 0.0  # when
@@ -370,9 +373,9 @@ class Moment:
     done: bool = False
 
 
-# Asks the model about one picture, which key is about to fit, or about three, which one has just fitted. What it returns tells the key
-# once it is known, and until then None
-Ask = Callable[[list[np.ndarray]], Callable[[], "str | None"]]
+# Asks the model about one picture, which of these keys is about to fit, or about three, which one has just fitted. What it returns
+# tells the key once it is known, and until then None
+Ask = Callable[[list[np.ndarray], list[str]], Callable[[], "str | None"]]
 
 
 class Player:
@@ -418,7 +421,7 @@ class Player:
             while len(kept) > 1 and now - kept[1][0] > 1.2:
                 kept.popleft()
         for bar in self._bars.look(now, picture):
-            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.told))
+            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.told, bar.told_new))
             self._last_at = bar.full_at
         self._ask_early(now)
         self._learn_usual(now)
@@ -444,23 +447,26 @@ class Player:
         self._kinds.quiet(self._changes(now - _AFTER[1][1]))
         self._quiet_at = now
 
-    def _question(self, pictures: list[np.ndarray]) -> Callable[[], str | None] | None:
+    def _question(self, pictures: list[np.ndarray], keys: list[str]) -> Callable[[], str | None] | None:
         if self._questions >= MAX_QUESTIONS:
             return None
         self._questions += 1
-        return self._ask(pictures)
+        return self._ask(pictures, keys)
 
-    def _learning(self) -> bool:
-        return any(self._kinds.times(key) < _OFTEN for key in self._keys)
+    def _never_needed(self) -> list[str]:
+        return [key for key in self._keys if not self._kinds.times(key)]
 
     def _ask_early(self, now: float) -> None:
-        if not self._learning():
+        if all(self._kinds.times(key) >= _OFTEN for key in self._keys):
             return
         for bar in self._bars.bars:
             if bar.asked < len(_ASK_AT) and (not self._bars.full or bar.due(now) >= _ASK_AT[bar.asked] * self._bars.full):
                 bar.asked += 1
-                if (answer := self._question([self._shown[-1][1]])) is not None:
+                if (answer := self._question([self._shown[-1][1]], self._keys)) is not None:
                     bar.told.append(answer)
+                new = self._never_needed()
+                if bar.asked == len(_ASK_AT) and 1 < len(new) < len(self._keys):
+                    bar.told_new = self._question([self._shown[-1][1]], new) or bar.told_new
 
     def _step(self, moment: Moment, now: float) -> None:
         since = now - moment.at
@@ -477,7 +483,7 @@ class Player:
             if alike >= _SURE[0] and alike - other >= _SURE[1] and self._kinds.times(key) >= _OFTEN:
                 self._learn(moment, key)
                 return
-            moment.after = self._question([min(self._shown, key=lambda p: abs(p[0] - moment.at - at))[1] for at in _AROUND])
+            moment.after = self._question([min(self._shown, key=lambda p: abs(p[0] - moment.at - at))[1] for at in _AROUND], self._keys)
             if moment.after is None:
                 moment.done = True
             return
@@ -507,11 +513,18 @@ class Player:
             if not late and (told and told[-1] is None or self._kinds.known and not moment.like) or since < _AFTER[-2][1] and not told:
                 return
             said = next((answer for answer in reversed(told) if answer in self._keys), "")
+            new = self._never_needed()
+            best, closest = max(((alike + _SAID * (key == said), key) for alike, key in moment.like), default=(0.0, ""))
+            if said not in new and told_apart and len(new) > 1 and best < _NOT_IT:
+                # Not even what the model says is like it, so it is something new
+                other = moment.told_new()
+                if other is None and not late:
+                    return
+                said = other if other in new else said
             if said and not (moment.like and self._kinds.times(said)):
                 self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
             elif moment.like:
-                alike, key = max((alike + _SAID * (key == said), key) for alike, key in moment.like)
-                self._hit(moment, key, f"most like {alike:.2f}, told {said}")
+                self._hit(moment, closest, f"most like {best:.2f}, told {said}")
 
     def _hit(self, moment: Moment, key: str, why: str) -> None:
         self._press(key)

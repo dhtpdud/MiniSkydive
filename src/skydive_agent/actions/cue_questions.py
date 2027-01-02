@@ -76,7 +76,7 @@ class Questions:
                 return
             self._left -= 1
             try:
-                answer = {"key": await asyncio.wait_for(self._answer([str(p) for p in asked["pictures"]][:3]), _PATIENCE_S)}
+                answer = {"key": await asyncio.wait_for(self._answer([str(p) for p in asked["pictures"]][:3], asked["keys"]), _PATIENCE_S)}
             except Exception as exc:
                 answer = {"key": NOBODY_KNOWS, "error": str(exc) or type(exc).__name__}
             writer.write(json.dumps(answer).encode() + b"\n")
@@ -86,9 +86,10 @@ class Questions:
         finally:
             writer.close()
 
-    async def _answer(self, pictures: list[str]) -> str:
-        said, keys = "", [key for key, _ in self._keys]
-        async for part in self._llm.stream_fast_action(_messages(self._keys, pictures)):
+    async def _answer(self, pictures: list[str], of: list[str]) -> str:
+        meant = [(key, what) for key, what in self._keys if key in of]
+        said, keys = "", [key for key, _ in meant]
+        async for part in self._llm.stream_fast_action(_messages(meant, pictures)):
             said += part
             if (key := key_in(said, keys, over=False)) is not None:
                 return key
@@ -96,21 +97,24 @@ class Questions:
 
 
 class Asker:
-    """The side of who plays. Called with one picture from before a moment or three from around it (BGR), it returns what tells the answer once it is there."""
+    """The side of who plays. Called with one picture from before a moment or three from around it (BGR), and the keys that it can be.
+
+    It returns what tells the answer once it is there.
+    """
 
     def __init__(self, address: str) -> None:
         port, _, self._token = address.partition(":")
         self._port = int(port)
         self.error = ""  # what the last question failed with
 
-    def __call__(self, pictures: list[np.ndarray]) -> Callable[[], str | None]:
+    def __call__(self, pictures: list[np.ndarray], keys: list[str]) -> Callable[[], str | None]:
         answer: list[str] = []
-        threading.Thread(target=lambda: answer.append(self._ask(pictures)), daemon=True).start()
+        threading.Thread(target=lambda: answer.append(self._ask(pictures, keys)), daemon=True).start()
         return lambda: answer[0] if answer else None
 
-    def _ask(self, pictures: list[np.ndarray]) -> str:
+    def _ask(self, pictures: list[np.ndarray], keys: list[str]) -> str:
         try:
-            line = json.dumps({"token": self._token, "pictures": [_jpeg(picture) for picture in pictures]}).encode() + b"\n"
+            line = json.dumps({"token": self._token, "keys": keys, "pictures": [_jpeg(picture) for picture in pictures]}).encode() + b"\n"
             with socket.create_connection(("127.0.0.1", self._port), timeout=_PATIENCE_S + 1) as brain:
                 brain.sendall(line)
                 with brain.makefile("rb") as reply:
