@@ -529,12 +529,14 @@ class UnifiedDualModeLLM:
     def _acting_effort(self) -> str:
         return self.cfg.fast.reflect_reasoning_effort if self.cfg.fast else "none"
 
-    async def get_ready(self, messages: list[dict[str, Any]], *, deep: bool = False) -> None:
-        """The user is about to ask for something: have Claude Code start already, which takes it a second."""
+    async def get_ready(self, messages: list[dict[str, Any]], *, deep: bool = False, spares: int = 1) -> None:
+        """The user is about to ask for something: have Claude Code start already, which takes it a second.
+
+        `spares`: so many questions may come at once. 0: no more will come."""
         actor, effort = (self, self.cfg.reflect_reasoning_effort) if deep else (self.clients()[-1], self._acting_effort())
         if is_claude_code(actor.cfg.base_url):
             payload = actor._adapt(actor.build_fast_action_payload(messages, effort))
-            await self._client.post(actor._endpoint().replace("/messages", "/ready"), json=actor._body(payload))
+            await self._client.post(actor._endpoint().replace("/messages", "/ready"), json=actor._body(payload) | {"spares": spares})
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         actor = self.clients()[-1]

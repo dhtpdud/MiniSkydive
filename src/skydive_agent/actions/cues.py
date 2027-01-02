@@ -55,14 +55,13 @@ _OTHERS = 2.0  # what also changes at the moments of other kinds counts so much 
 _SURE = (0.5, 0.3)  # so much alike, and so much more than any other: pressed at once
 _RATHER = (-0.1, 0.3)  # ... and this after a closer look. What was never seen before is mostly at -0.9
 _LOOKS_S = 0.15  # so long after the moment it is looked at more closely before a key is pressed that is not sure
-_PATIENCE = 0.55  # of the time a bar takes: so long after the moment the better one of two answers is waited for
-_NOT_IT = -0.7  # less alike than that it is none of the known ones
+_PATIENCE = 0.72  # of the time a bar takes: so long after the moment the later answer is waited for
+_NEW = -0.65  # less alike than that it is none of the known ones
 _SAID = 0.2  # how much more alike a kind is taken to be because the model names it
 _OFTEN = 2  # times a key was needed: then the picture alone tells it
-_LAST = 0.7  # ... and so long when it is like nothing known and there is no answer at all
 _LATE = 0.8  # of the time a bar takes: what is pressed later than that after the moment would count for nothing, or for something else
 MAX_QUESTIONS = 100  # in one game
-_ASK_AT = (0.15, 0.45)  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
+_ASK_AT = (0.3, 0.45)  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
 _AROUND = (-0.3, -0.03, 0.25)  # the pictures from which the model tells what has happened
 
 
@@ -396,6 +395,7 @@ class Player:
         self._picture: np.ndarray | None = None
         self._moments: list[Moment] = []
         self._questions = 0
+        self._unsure: set[str] = set()  # those that were not recognised when they came last
         self._quiet_at = 0.0
         self._last_at = 0.0  # when the last moment was
         self.presses = 0
@@ -464,7 +464,7 @@ class Player:
         return [key for key in self._keys if not self._kinds.times(key)]
 
     def _ask_early(self, now: float) -> None:
-        if all(self._kinds.times(key) >= _OFTEN for key in self._keys):
+        if all(self._kinds.times(key) >= _OFTEN for key in self._keys) and not self._unsure:
             return
         for bar in self._bars.bars:
             asked = bar.asked
@@ -523,19 +523,14 @@ class Player:
                 return
             said = next((answer for answer in reversed(told) if answer in self._keys), "")
             new = self._never_needed()
+            if told_apart and alike < _NEW and new and said not in new:
+                # Not even what the model says is like it. Then it is the one that the model says when it may only choose from the new ones
+                other = moment.asked.told_new() if len(new) > 1 else said or new[0]
+                if other is None and not late:
+                    return
+                said = other if other in self._keys else said
             best, closest = max(((alike + _SAID * (key == said), key) for alike, key in moment.like), default=(0.0, ""))
-            if new and said not in new and told_apart and best < _NOT_IT:
-                # Not even what the model says is like it, so it is something new
-                if len(new) > 1:
-                    other = moment.asked.told_new()
-                else:
-                    other = said or None
-                if other is None and since < _LAST * moment.took:
-                    return
-                said = other or said or (new[0] if len(new) == 1 else "")
-                if not said:
-                    return
-            if said and not (moment.like and self._kinds.times(said)):
+            if said and not (moment.like and self._kinds.times(said) and alike >= _NEW):
                 self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
             elif moment.like:
                 self._hit(moment, closest, f"most like {best:.2f}, told {said}")
@@ -547,7 +542,9 @@ class Player:
         self.log.append((moment.at, key, why))
 
     def _learn(self, moment: Moment, key: str) -> None:
+        recognised = moment.like and moment.like[0][1] == key and moment.like[0][0] >= _RATHER[0]
         self._kinds.learn(key, moment.changes)
+        (self._unsure.discard if recognised else self._unsure.add)(key)
         if moment.pressed != key:
             self.log.append((moment.at, None, f"it was {key}"))
         moment.done = True

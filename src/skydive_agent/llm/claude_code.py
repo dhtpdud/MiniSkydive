@@ -133,7 +133,8 @@ def _error_text(result: dict[str, Any]) -> str:
 
 class ClaudeCodeTransport(httpx.AsyncBaseTransport):
     def __init__(self) -> None:
-        self._spares: dict[Key, asyncio.subprocess.Process] = {}
+        self._spares: dict[Key, list[asyncio.subprocess.Process]] = {}
+        self._wanted: dict[Key, int] = {}  # so many spares, if not one; none once nobody will ask that any more
         self._starting: set[Key] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._dir: tempfile.TemporaryDirectory[str] | None = None
@@ -155,6 +156,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
             system += _NO_TOOLS
         key = (body["model"], (body.get("output_config") or {}).get("effort", ""), system)
         if request.url.path == "/ready":
+            self._wanted[key] = body.get("spares", 1)
             self._background(self._keep_spare(key))
             return httpx.Response(200)
         read_s = request.extensions.get("timeout", {}).get("read")
@@ -218,31 +220,39 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         )
 
     async def _take(self, key: Key) -> asyncio.subprocess.Process:
-        proc = self._spares.pop(key, None)
-        if proc is None or proc.returncode is not None:
-            proc = await self._start(key)
+        spares = self._alive(key)
+        proc = spares.pop(0) if spares else await self._start(key)
         self._background(self._keep_spare(key))
         return proc
 
+    def _alive(self, key: Key) -> list[asyncio.subprocess.Process]:
+        self._spares[key] = spares = [proc for proc in self._spares.pop(key, []) if proc.returncode is None]
+        return spares
+
     async def _keep_spare(self, key: Key) -> None:
-        spare = self._spares.get(key)
-        if key in self._starting or spare is not None and spare.returncode is None:
+        if key in self._starting:
             return
-        self._spares.pop(key, None)
         self._starting.add(key)
         try:
-            self._spares[key] = proc = await self._start(key)
-            asyncio.get_running_loop().call_later(_SPARE_S, self._expire, key, proc)
-            while len(self._spares) > _SPARES:
-                self.finish(self._spares.pop(next(iter(self._spares))))
+            # Counted once: others may take their place meanwhile, and would be replaced for ever
+            for _ in range(self._wanted.get(key, 1) - len(self._alive(key))):
+                proc = await self._start(key)
+                self._spares.setdefault(key, []).append(proc)
+                asyncio.get_running_loop().call_later(_SPARE_S, self._expire, key, proc)
+                while len(self._spares) > _SPARES:  # kinds of them
+                    for proc in self._spares.pop(next(iter(self._spares))):
+                        self.finish(proc)
+            for proc in self._alive(key)[self._wanted.get(key, 1):]:
+                self._expire(key, proc)
         except (OSError, httpx.ConnectError):
             pass  # the next request will say what is wrong
         finally:
             self._starting.discard(key)
 
     def _expire(self, key: Key, proc: asyncio.subprocess.Process) -> None:
-        if self._spares.get(key) is proc:
-            self.finish(self._spares.pop(key))
+        if proc in (spares := self._spares.get(key, [])):
+            spares.remove(proc)
+            self.finish(proc)
 
     def finish(self, proc: asyncio.subprocess.Process, *, kill: bool = False) -> None:
         """A process ends by itself once its input closes; only a reply that nobody wants any more is cut off."""
@@ -272,7 +282,8 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         while self._spares or self._tasks:  # a spare may still be starting
             for key in list(self._spares):
-                self.finish(self._spares.pop(key))
+                for proc in self._spares.pop(key):
+                    self.finish(proc)
             await asyncio.gather(*self._tasks, return_exceptions=True)
         if self._dir is not None:
             self._dir.cleanup()

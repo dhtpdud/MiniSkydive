@@ -215,16 +215,18 @@ def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
     assert presses(0.16, [(0.3, "a"), (-0.9, "b")], "b", "b") == "a"  # after a closer look
     unsure = [(-0.4, "a"), (-0.5, "b")]
     assert presses(0.16, unsure, "b", None) == ""  # the later answer saw more
-    assert presses(0.6, unsure, "b", None) == "b"
+    assert presses(0.73, unsure, "b", None) == "b"
     assert presses(0.16, unsure, "b", "b") == "b"
     assert presses(0.16, [(-0.4, "a"), (-0.9, "b")], "b", "b") == "a"  # the model often means what it has just seen
     assert presses(0.16, unsure, "a", "c") == "c"  # like nothing known
-    nothing = [(-0.9, "a"), (-0.95, "b")]  # the model names one that it is clearly not
-    assert presses(0.16, nothing, "b", "b", never="cd") == "" and presses(0.16, nothing, "b", "b", new="d", never="cd") == "d"
-    assert presses(0.6, nothing, "b", "b", never="cd") == "" and presses(0.72, nothing, "b", "b", never="cd") == "b"
-    assert presses(0.6, nothing, None, None) == "" and presses(0.72, nothing, None, None) == "c"  # only that is left
-    assert presses(0.72, nothing, None, None, never="cd") == ""  # nobody knows
-    assert presses(0.6, [], None, None) == ""
+    nothing = [(-0.9, "a"), (-0.95, "b")]
+    assert presses(0.16, nothing, "b", "b", new="d", never="cd") == "d"  # the model names one that it is clearly not
+    assert presses(0.16, unsure, "b", "b", new="d", never="cd") == "b"
+    assert presses(0.16, nothing, "b", "b", new=NOBODY_KNOWS, never="cd") == "b"
+    assert presses(0.6, nothing, "b", "b", never="cd") == "" and presses(0.73, nothing, "b", "b", never="cd") == "b"  # its answer may still come
+    assert presses(0.16, nothing, "b", "b") == "b"
+    assert presses(0.6, nothing, None, None) == "" and presses(0.73, nothing, None, None) == "c"  # only that is left
+    assert presses(0.73, [], None, None) == ""
 
 
 def test_a_model_that_is_wrong_about_the_future_spoils_nothing_for_later():
@@ -259,8 +261,9 @@ class Model:
     def __init__(self, *says) -> None:
         self.says, self.asked = list(says), []
 
-    async def get_ready(self, messages) -> None:
+    async def get_ready(self, messages, spares) -> None:
         self.ready = messages[0]
+        self.spares = spares
 
     async def stream_fast_action(self, messages):
         self.asked.append(messages)
@@ -283,6 +286,7 @@ def test_the_player_asks_the_model_through_the_brain():
 
     async def run():
         async with Questions(model, [("space", "a door opens"), ("b", "a lamp")]) as address:
+            assert model.spares > 1
             stranger = Asker(address.split(":")[0] + ":guess")
             assert await asyncio.to_thread(_wait, stranger([picture], ["b"])) == NOBODY_KNOWS and not model.asked
             ask = Asker(address)
@@ -291,7 +295,7 @@ def test_the_player_asks_the_model_through_the_brain():
         return ask
 
     ask = asyncio.run(run())
-    assert _wait(ask([picture], ["space"])) == NOBODY_KNOWS  # it is over: nobody listens there any more
+    assert model.spares == 0 and _wait(ask([picture], ["space"])) == NOBODY_KNOWS  # it is over: nobody listens there any more
     both, one = (messages[1]["content"] for messages in model.asked)
     assert [part["type"] for part in both] == ["image_url"] * 3 + ["text"] and [part["type"] for part in one] == ["image_url", "text"]
     assert "space: a door opens\nb: a lamp\n" in both[-1]["text"] and model.ready == model.asked[0][0]

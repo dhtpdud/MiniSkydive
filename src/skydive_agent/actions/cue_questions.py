@@ -24,6 +24,7 @@ from .cues import MAX_QUESTIONS, NOBODY_KNOWS
 _WIDEST = 1280  # pixels of a picture
 _LONGEST = 8 << 20  # bytes of a question
 _PATIENCE_S = 15.0
+_AT_ONCE = 3  # questions
 _SYSTEM = (
     "You are the eyes of a program that plays a game. The program presses a key for each thing that happens, and asks you which one it is. "
     "Reply with that key alone and nothing else."
@@ -62,12 +63,14 @@ class Questions:
 
     async def __aenter__(self) -> str:
         with suppress(Exception):  # the first question will say what is wrong
-            await self._llm.get_ready(_messages(self._keys, []))
+            await self._llm.get_ready(_messages(self._keys, []), spares=_AT_ONCE)
         self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0, limit=_LONGEST)
         return f"{self._server.sockets[0].getsockname()[1]}:{self._token}"
 
     async def __aexit__(self, *_: object) -> None:
         self._server.close()
+        with suppress(Exception):
+            await self._llm.get_ready(_messages(self._keys, []), spares=0)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
