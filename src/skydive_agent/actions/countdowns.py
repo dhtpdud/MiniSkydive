@@ -69,6 +69,7 @@ class Bar:
     speed: float = 0.0
     missing: int = 0
     full_at: float = 0.0
+    beside: list[tuple[int, int]] = field(default_factory=list)  # what else of its colour was there last: from, to
     asked: Any = None  # for the player
 
     def __post_init__(self) -> None:
@@ -173,12 +174,15 @@ class Bars:
             late = _LATE_S * bar.speed
             done = {run: bar.base - (run[1] - run[0]) if self.empties else run[1] - run[0] for run in there}
             near = [r for r in there if abs(r[0] - bar.left) <= 2 and bar.length - 3 <= done[r] <= due + late + 3]
-            if not near and not frozen and whole and due < 0.9 * whole and self._turned(bar, picture[bar.row], now):
-                continue
-            near = near or [r for r in there if max(bar.length, due - late) - 2 <= done[r] <= due + late / 2 + 3]
+            if not near:
+                near = [r for r in there if max(bar.length, due - late) - 2 <= done[r] <= due + late / 2 + 3
+                        and not any(abs(r[0] - b[0]) <= 2 and abs(r[1] - b[1]) <= 2 for b in bar.beside)]
+                if not near and not frozen and whole and due < 0.9 * whole and self._turned(bar, picture[bar.row], now):
+                    continue
             if near:
                 best = min(near, key=lambda r: abs(done[r] - due))
                 there.remove(best)
+                bar.beside = list(there)
                 if frozen:
                     continue
                 bar.missing, bar.left = 0, best[0]
@@ -461,7 +465,7 @@ class Rings(Bars):
         thick = [int(np.flatnonzero(~np.append(of[e:, w], False))[0]) for w, e in enumerate(end.tolist()) if ways[w]]
         thick = float(np.median(thick))
         # Some games let the outer edges meet, others the middle of the lines, so it is taken to be between the two
-        return float(np.median(last[ways])) + 0.5 - (min(thick, line) + line) / 4 if thick <= _LINE else float(np.median(last[ways])) + 0.5 - line / 4
+        return float(np.median(last[ways])) + 0.5 - ((min(thick, line) + line) / 4 if thick <= _LINE else line / 4)
 
     def _circles(self, now: float, picture: np.ndarray, new: np.ndarray) -> list[tuple[float, float, float, float, np.ndarray]]:
         """Each thin circle of one colour that was not there before: centre, radius, how thick its line is, and its colour."""
@@ -573,6 +577,9 @@ class Countdowns:
             (finder, times), = self._told.most_common(1)
             if times >= _SETTLED and 3 * times >= 2 * self._told.total():
                 self._only = [finder]
+                for other in self._finders:
+                    if other is not finder:
+                        other.all.clear()  # nobody follows them any more
         return full
 
     def _find(self, now: float, picture: np.ndarray, then: float, before: np.ndarray) -> None:

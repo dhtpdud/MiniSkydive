@@ -67,6 +67,32 @@ def test_a_bar_that_runs_empty_is_done_when_nothing_is_left_of_it(thick, length,
     assert bars_found(draw, 10, way=way) == pytest.approx([takes + 2.5 * n for n in range(4)], abs=0.07)
 
 
+def test_a_bar_that_moves_aside_for_a_second_one_goes_on_there():
+    """From a real game of 2027-01-02: the second bar began just where the first one would have ended if it had only changed its colour."""
+    def draw(picture, t):
+        now = t % 3
+        second = t > 6 and now >= 0.7
+        if now < 1:
+            left = 45 if second else 120
+            picture[40:44, left:left + round(100 * now)] = (90, 220, 250)
+        if second and now < 1.7:
+            picture[40:44, 191:191 + round(100 * (now - 0.7))] = (90, 220, 250)
+
+    assert bars_found(draw, 12) == pytest.approx([1, 4, 7, 7.7, 10, 10.7], abs=0.05)
+
+
+def test_once_it_is_known_what_counts_nothing_else_is_in_its_way():
+    bars, full = Countdowns(), []
+    other = bars._finders[4]
+    for n in range(12 * FPS):
+        picture, t = np.full((200, 320, 3), 30, np.uint8), n / FPS
+        picture[40:44, 70:70 + round(120 * max(0, 1 - abs(t % 2 - 1)))] = (90, 220, 250)
+        if len(full) == 2 and not other.all and not bars._only:  # something of another kind is still followed at the same place
+            other.all.append(countdowns.Bar(42, 70, np.zeros(3, np.int16), [(t - 0.2, 10.0), (t, 20.0)], other, 90.0))
+        full += bars.look(t, picture)
+    assert len([bar for bar in full if bar.of is not other]) == 6
+
+
 def ring(picture, row, column, radius, thick=2.0, colour=(90, 220, 250), clear=1.0):
     """Painted with soft edges, as games do it."""
     rows, columns = np.ogrid[: picture.shape[0], : picture.shape[1]]
