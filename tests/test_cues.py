@@ -67,6 +67,54 @@ def test_a_bar_that_runs_empty_is_done_when_nothing_is_left_of_it(thick, length,
     assert bars_found(draw, 10, way=way) == pytest.approx([takes + 2.5 * n for n in range(4)], abs=0.07)
 
 
+def ring(picture, row, column, radius, thick=2.0, colour=(90, 220, 250), clear=1.0):
+    """Painted with soft edges, as games do it."""
+    rows, columns = np.ogrid[: picture.shape[0], : picture.shape[1]]
+    much = np.clip(thick / 2 + 0.5 - np.abs(np.hypot(rows - row, columns - column) - radius), 0, 1)[..., None] * clear
+    picture[:] = picture + much * (np.array(colour) - picture)
+
+
+@pytest.mark.parametrize("inside", ["nothing", "a line", "a disc"])
+@pytest.mark.parametrize("thick, from_, to, takes, then", [(1.5, 45, 15, 1.3, "gone"), (3, 50, 12, 1.0, "stays"), (2, 40, 14, 1.2, "goes on")])
+def test_a_ring_is_done_when_it_meets_what_it_closes_around(thick, from_, to, takes, then, inside):
+    def draw(picture, t):
+        since = t % 2.5 / takes  # 1 = the moment
+        picture[60:90, 100:130] = (90, 60, 120)  # the ring goes over it
+        row, column = ((70, 80), (120, 240))[int(t / 2.5) % 2]
+        if inside == "a line":
+            ring(picture, row, column, to, colour=(200, 200, 200))
+        elif inside == "a disc":
+            picture[np.hypot(*np.ogrid[-row : 200 - row, -column : 320 - column]) <= to] = (150, 90, 60)
+        now = from_ + (to - from_) * (since if then == "goes on" else min(1, since))
+        if now > 2 and (since < 1 or then != "gone"):
+            ring(picture, row, column, now, thick, clear=min(1, 0.2 + 3 * since))
+
+    if inside == "nothing" and then == "goes on":
+        pytest.skip("nobody could tell the moment")
+    assert bars_found(draw, 10) == pytest.approx([takes + 2.5 * n for n in range(4)], abs=0.07)
+
+
+def test_two_rings_at_once_and_what_opens_is_no_cue():
+    def draw(picture, t):
+        for after, row, column in ((0, 60, 70), (0.4, 120, 220), (0.8, 90, 130)):
+            since = (t - after) % 3
+            if t > after and since < 1.2:
+                ring(picture, row, column, 45 - 30 * since / 1.2)
+        ring(picture, 150, 60, 5 + 40 * (t % 1))  # a wave that goes out
+
+    assert bars_found(draw, 8.5) == pytest.approx([n + at for n in (0, 3, 6) for at in (1.2, 1.6, 2)], abs=0.07)
+
+
+def test_what_happens_in_a_ring_is_seen():
+    of = countdowns.Rings()
+    closing = countdowns.Ring(100, 150, np.zeros(3, np.int16), [(0.0, 0.0), (1.0, 20.0)], of, 50.0)
+    kinds = cues.Kinds()
+    for part in closing.parts:
+        kinds.bar(part, 200, 300)
+    free = kinds._free(50, 80)[..., 0]
+    assert free[25, 40] and free[25, 5] and not free[25, 49] and not free[16, 40]
+
+
 def test_of_a_bar_with_its_rest_only_one_counts_and_what_goes_back_is_no_new_one():
     """Its rest runs empty while it fills up, and after that it drains, as in the real game of 2027-01-02."""
     def draw(picture, t):

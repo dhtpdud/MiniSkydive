@@ -1,7 +1,7 @@
-"""Finds what counts down to a moment on the screen: bars that fill up or run empty, in any direction.
+"""Finds what counts down to a moment on the screen: bars that fill up or run empty, in any direction, and rings that close.
 
-Nothing is known beforehand of how they look. `Bars` finds those that go one way, by comparing two pictures. `Countdowns` looks for
-all ways at once until one of them has told a few moments, and then only for that one.
+Nothing is known beforehand of how they look. `Bars` finds those that go one way, by comparing two pictures, and `Rings` the rings.
+`Countdowns` looks for all of them at once until one of them has told a few moments, and then only for that one.
 """
 from __future__ import annotations
 
@@ -30,6 +30,19 @@ _SOONEST_S = 0.6
 _WIDE = 0.8  # of the picture: so long is a bar that begins at the very edge of it. What is shorter there comes into view or leaves it
 _SETTLED = 3  # moments, and then the other ways are not looked for any more
 _UNSETTLED_S = 12.0  # ... unless nothing came for so long
+
+# --- rings
+_SMALLEST, _LARGEST = 8, 0.5  # radius, the larger one as a share of the picture's shorter side
+_CLOSES = 8  # at least so much smaller in a second
+_LEAST_CLOSED = 8  # by so much, or it was none
+_LINE = 4  # so far the points of a ring may be from its middle line
+_RAYS = 48  # ways from the centre in which it is looked at
+_MOST = 0.7  # of these it must be seen, as something may be in front of it
+_ROUND_S = 0.2  # so long it is watched before it counts
+_CIRCLES_S = 0.03  # not in every picture, as it takes the longest
+_BESIDE = 6  # so far from a line its surroundings begin
+_TRIES = 300  # circles through three points taken at random
+_POINTS = 20000  # of the picture at most, for that
 
 Box = tuple[int, int, int, int]  # left, top, right, bottom
 
@@ -92,6 +105,11 @@ class Bar:
         if self.of.way in ("left", "up"):
             start, end = columns - end, columns - start
         return (start, self.row, end, self.row) if self.of.way in ("left", "right") else (self.row, start, self.row, end)
+
+    @property
+    def parts(self) -> list[Box]:
+        """Where it was seen to change shortly before its end."""
+        return [self.box]
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -180,19 +198,22 @@ class Bars:
                 length = (bar.length + bar.due(bar.full_at)) / 2  # it became full at some time between the two pictures
                 if ends:
                     bar.full_at = min(bar.full_at, max(ends, bar.at))
-            odd = self._odd(bar)
-            self.all.remove(bar)
-            if bar.length < max(_LEAST, 1.3 * bar.first) or bar.full_at - bar.began < _SOONEST_S or self._passes(bar):
-                continue  # something that only came into view
-            self._speeds.append(bar.speed)
-            self._colours.append(bar.looks)
-            if odd:
-                continue
-            self._lengths.append(length / (bar.base or 1))
-            if length >= _NEARLY * self.whole(bar):  # or it was taken away before its time
-                self._rows.append((bar.row, bar.base))
-                full.append(bar)
+            if self._counts(bar, max(_LEAST, 1.3 * bar.first)):
+                self._lengths.append(length / (bar.base or 1))
+                if length >= _NEARLY * self.whole(bar):  # or it was taken away before its time
+                    self._rows.append((bar.row, bar.base))
+                    full.append(bar)
         return full
+
+    def _counts(self, bar: Bar, least: float) -> bool:
+        """It is over. Whether it was one of those that tell the moments of the game."""
+        odd = self._odd(bar)
+        self.all.remove(bar)
+        if bar.length < least or bar.full_at - bar.began < _SOONEST_S or self._passes(bar):
+            return False  # something that only came into view
+        self._speeds.append(bar.speed)
+        self._colours.append(bar.looks)
+        return not odd
 
     def _turned(self, bar: Bar, line: np.ndarray, now: float) -> bool:
         """Whether it goes on in another colour, as many do shortly before the end."""
@@ -283,6 +304,227 @@ def _left_end(line: np.ndarray, colour: np.ndarray, at: int) -> int:
     return int(other[-1]) + 1 if len(other) else 0
 
 
+class Ring(Bar):
+    """`row` and `left` are its centre, `base` is its radius at first, and `length` how much of that has gone."""
+
+    target: float = 0.0  # the radius of what it closes around, if that is seen
+
+    @property
+    def box(self) -> Box:
+        far = int(self.base)
+        return self.left - far, self.row - far, self.left + far, self.row + far
+
+    @property
+    def parts(self) -> list[Box]:
+        """Not what is in it: that may be just what the game is about."""
+        inner = self.base - self.length
+        found = []
+        for way in np.arange(_RAYS) * (2 * np.pi / _RAYS):
+            (top, bottom), (left, right) = (sorted(at + r * to for r in (inner, inner + self.speed / 2)) for at, to in ((self.row, np.sin(way)), (self.left, np.cos(way))))
+            found.append((int(left), int(top), int(right), int(bottom)))
+        return found
+
+
+class Rings(Bars):
+    """Rings that become smaller around a place that stays. The moment is when they meet what they close around, or are gone."""
+
+    # shortcut: a ring or disc that fills up like the hand of a clock goes round is not seen. Unroll it around its centre, and it is a bar
+
+    def __init__(self) -> None:
+        super().__init__("ring", True)
+        self._watched: list[list[tuple[float, ...]]] = []  # when, centre, radius, and how thick the line is
+        self._looked = 0.0
+        self._closed: deque[Bar] = deque(maxlen=4)
+        self._met = 0  # how many closed around something that was seen. Then it tells the end of the others as well
+
+    def _passes(self, bar: Bar) -> bool:
+        return False
+
+    def _odd(self, bar: Bar) -> bool:
+        return False  # nothing else closes evenly around a place, and in many games their colours change
+
+    def whole(self, bar: Bar) -> float:
+        ends = bar.target or (float(np.median(self._lengths)) if self._lengths else 0.0)
+        return bar.base - ends if ends else 0.0
+
+    def follow(self, now: float, picture: np.ndarray, *, frozen: bool) -> list[Bar]:
+        full = []
+        self.size = picture.shape[:2]
+        for ring in list(self.all):
+            whole = self.whole(ring)
+            ends = ring.began + whole / ring.speed if whole else 0.0
+            meets = ends and (ring.target or self._met > 1)
+            if meets and whole - _LINE < ring.due(now) and now < ends and not ring.missing:
+                continue  # so near to what it closes around that the two lines cannot be told apart. Its speed is known by now
+            if frozen and not (meets and now >= ends):
+                continue
+            radius = self._radius(ring, picture, ring.base - ring.due(now))
+            if radius is not None and not (meets and now >= ends):
+                ring.missing = 0
+                ring.grows(now, max(ring.base - radius, ring.length if ring.base - radius < ring.length + 0.5 else 0.0))
+                if now - ring.seen[-1][0] < max(_STOPPED_S, 4 / ring.speed):
+                    continue
+                ring.full_at = ring.seen[-1][0]  # it stays there, but does not close any more
+            else:
+                if not ring.missing:
+                    ring.full_at = now
+                ring.missing += 1
+                if ring.missing < _GONE and not (ends and now >= ends):
+                    continue
+                if ends:
+                    ring.full_at = ends if meets else min(ring.full_at, max(ends, ring.seen[-1][0]))
+            length = min(ring.due(ring.full_at), whole or ring.base)
+            if self._counts(ring, _LEAST_CLOSED):
+                self._lengths.append(ring.base - length)
+                self._met += bool(ring.target)
+                if length >= _NEARLY * self.whole(ring):  # or it was only lost from sight, and will be found again
+                    self._closed.append(ring)
+                    full.append(ring)
+        return full
+
+    @staticmethod
+    def _around(picture: np.ndarray, row: float, column: float, radii: np.ndarray) -> np.ndarray:
+        """The colours at these distances from the centre: for each of them, those in all ways. Outside of the picture it is its edge."""
+        way = np.arange(_RAYS) * (2 * np.pi / _RAYS)
+        rows = np.clip(np.rint(row + radii[:, None] * np.sin(way)).astype(int), 0, picture.shape[0] - 1)
+        columns = np.clip(np.rint(column + radii[:, None] * np.cos(way)).astype(int), 0, picture.shape[1] - 1)
+        return picture[rows, columns].astype(np.int16)
+
+    def _radius(self, ring: Bar, picture: np.ndarray, due: float) -> float | None:
+        """Where a line goes round now, None if there is none near `due`. Its colour does not matter, as many fade in."""
+        late = 2 + int(_LATE_S * ring.speed)
+        radii = np.arange(max(1, int(due) - 2 - late // 2), max(int(due) + late, int(ring.base - ring.length)) + 3)  # it may have stopped
+        if not len(radii):
+            return None
+        seen = self._around(picture, ring.row, ring.left, np.arange(radii[0] - _BESIDE, radii[-1] + _BESIDE + 1))
+        here = seen[_BESIDE:-_BESIDE]
+        line = np.minimum(np.abs(here - seen[: -2 * _BESIDE]).max(axis=2), np.abs(here - seen[2 * _BESIDE :]).max(axis=2))
+        # The gap between it and what it closes around is a thin line as well, but more like its surroundings than like the ring
+        line = np.where(1.25 * np.abs(here - ring.colour).max(axis=2) < line, line, 0)
+        clear = np.where((line >= _SAME) & (line >= line.max(axis=0) / 2), line, 0)
+        ways = clear.any(axis=0)
+        if ways.mean() < _MOST:
+            return None
+        at = (radii[:, None] * clear).sum(axis=0)[ways] / clear.sum(axis=0)[ways]
+        radius = float(np.median(at))
+        if (np.abs(at - radius) <= 2).sum() < _MOST * _RAYS:
+            return None
+        ring.colour = np.median(here[line.argmax(axis=0), np.arange(_RAYS)][ways], axis=0).astype(np.int16)  # many become clearer
+        return radius
+
+    def find(self, now: float, picture: np.ndarray, then: float, before: np.ndarray, new: np.ndarray) -> list[Bar]:
+        found = []
+        if now - self._looked < _CIRCLES_S:
+            return found
+        self._looked = now
+        for row, column, radius, line, colour in self._circles(now, picture, new):
+            of = next((w for w in self._watched if abs(w[-1][1] - row) <= 2 and abs(w[-1][2] - column) <= 2 and abs(w[-1][3] - radius) <= 12), None)
+            if of is None:
+                self._watched.append(of := [])
+            of.append((now, row, column, radius, line))
+            at, radii = np.array([w[0] for w in of]), np.array([w[3] for w in of])
+            if at[-1] - at[0] < _ROUND_S or len(of) < 4:
+                continue
+            speed, start = np.polyfit(at - at[0], radii, 1)
+            if speed > -_CLOSES or np.abs(radii - start - speed * (at - at[0])).max() > 1.5:
+                del of[0]
+                continue
+            self._watched.remove(of)
+            row, column, line = (float(np.median([w[n] for w in of])) for n in (1, 2, 4))
+            base = float(max(start, radii[0]))
+            ring = Ring(round(row), round(column), colour, [(t, base - r) for t, r in zip(at.tolist(), radii.tolist())], self, base)
+            ring.target = self._target(picture, row, column, radius, line)
+            found.append(ring)
+        self._watched = [w for w in self._watched if now - w[-1][0] < 2 * _PAIR_S]
+        return found
+
+    def _target(self, picture: np.ndarray, row: float, column: float, radius: float, line: float) -> float:
+        """How large it is when it meets the disc or ring in the middle, 0 if there is none."""
+        radii = np.arange(3, int(radius) - _LINE)
+        if len(radii) < _LINE:
+            return 0.0
+        seen = self._around(picture, row, column, radii)
+        # All around, something of about one colour ends at once. A thin line may be a little off the circle, so three radii are looked at
+        three = np.stack([seen[n : n + len(radii) - 3] for n in range(3)])
+        edge = np.abs(three - seen[3:]).max(axis=3)
+        best = np.take_along_axis(three, edge.argmax(axis=0)[None, :, :, None], axis=0)[0]
+        colour = np.median(best, axis=1).astype(np.int16)
+        share = ((np.abs(best - colour[:, None]) < 2 * _SAME).all(axis=2) & (edge.max(axis=0) >= _SAME)).mean(axis=1)
+        if share.max() < _MOST:
+            return 0.0
+        at = int(np.flatnonzero(share >= _MOST)[-1])
+        at = max(range(max(0, at - 2), at + 1), key=lambda n: share[n])
+        of = (np.abs(seen[: at + 3] - colour[at]) < 2 * _SAME).all(axis=2)[::-1]
+        ways = of.any(axis=0)
+        end = of.argmax(axis=0)
+        last = radii[at + 2] - end  # the outermost one of its colour in each way
+        thick = [int(np.flatnonzero(~np.append(of[e:, w], False))[0]) for w, e in enumerate(end.tolist()) if ways[w]]
+        thick = float(np.median(thick))
+        # Some games let the outer edges meet, others the middle of the lines, so it is taken to be between the two
+        return float(np.median(last[ways])) + 0.5 - (min(thick, line) + line) / 4 if thick <= _LINE else float(np.median(last[ways])) + 0.5 - line / 4
+
+    def _circles(self, now: float, picture: np.ndarray, new: np.ndarray) -> list[tuple[float, float, float, float, np.ndarray]]:
+        """Each thin circle of one colour that was not there before: centre, radius, how thick its line is, and its colour."""
+        rows, columns = np.nonzero(new)
+        for ring in [*self.all, *(r for r in self._closed if now - r.full_at < r.full_at - r.began)]:  # these are known
+            away = np.hypot(rows - ring.row, columns - ring.left)
+            far = ring.base - (ring.length if ring.full_at else ring.due(now - 2 * _PAIR_S)) + _LINE
+            kept = (away > far) | (not ring.full_at) & (away < ring.base - ring.due(now) - _LINE)
+            rows, columns = rows[kept], columns[kept]
+        if len(rows) > _POINTS:
+            rows, columns = (x[:: len(x) // _POINTS + 1] for x in (rows, columns))
+        # Of what has changed only thin lines are of interest: what is beside them, on both sides, looks different
+        here = picture[rows, columns].astype(np.int16)
+
+        def other(down: int, right: int) -> np.ndarray:
+            there = picture[np.clip(rows + down, 0, picture.shape[0] - 1), np.clip(columns + right, 0, picture.shape[1] - 1)]
+            return (np.abs(here - there) >= _SAME).any(axis=1)
+
+        thin = other(-_BESIDE, 0) & other(_BESIDE, 0) | other(0, -_BESIDE) & other(0, _BESIDE)
+        y, x, found = rows[thin].astype(float), columns[thin].astype(float), []
+        while len(found) < 3 and (circle := _circle(y, x, _LARGEST * min(picture.shape[:2]))):
+            off = np.abs(np.hypot(y - circle[0], x - circle[1]) - circle[2])
+            found.append((*circle, np.median(here[thin][off <= 2], axis=0).astype(np.int16)))
+            here, thin = here[thin][off > _LINE], slice(None)
+            y, x = y[off > _LINE], x[off > _LINE]
+        return found
+
+
+def _circle(y: np.ndarray, x: np.ndarray, largest: float) -> tuple[float, float, float, float] | None:
+    """Centre, radius and thickness of the circle on which the most of these points are, if it goes nearly all the way round."""
+    if len(y) < 3 * _SMALLEST:
+        return None
+    (y1, y2, y3), (x1, x2, x3) = (v[np.random.default_rng(0).integers(len(y), size=(3, _TRIES))] for v in (y, x))
+    a, b, c = y1**2 + x1**2, y2**2 + x2**2, y3**2 + x3**2
+    twice = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    some = np.abs(twice) > 1
+    column = (a * (y2 - y3) + b * (y3 - y1) + c * (y1 - y2))[some] / twice[some]
+    row = (a * (x3 - x2) + b * (x1 - x3) + c * (x2 - x1))[some] / twice[some]
+    radius = np.hypot(y1[some] - row, x1[some] - column)
+    fits = (radius >= _SMALLEST) & (radius <= largest)
+    if not fits.any():
+        return None
+    row, column, radius = row[fits], column[fits], radius[fits]
+    few = slice(None, None, len(y) // 500 + 1)
+    off = np.abs(np.hypot(y[few] - row[:, None], x[few] - column[:, None]) - radius[:, None])
+    # A line has nothing beside it, while in a crowd of points some are at any distance
+    best = int((2 * (off <= 1.5).sum(axis=1) - (off <= 6).sum(axis=1)).argmax())
+    row, column, radius = row[best], column[best], radius[best]
+    for _ in range(3):
+        on = np.abs(np.hypot(y - row, x - column) - radius) <= 2.5
+        if on.sum() < 3 * _SMALLEST:
+            return None
+        down, right = y[on] - row, x[on] - column
+        (p, q, rest), *_ = np.linalg.lstsq(np.stack([2 * down, 2 * right, np.ones_like(down)], axis=1), down**2 + right**2, rcond=None)
+        row, column, radius = row + p, column + q, float(np.sqrt(max(0.0, rest + p**2 + q**2)))
+    off = np.hypot(y - row, x - column) - radius
+    on = np.abs(off) <= 2.5
+    ways = np.bincount(((np.arctan2(y[on] - row, x[on] - column) / (2 * np.pi) + 1) * 24).astype(int) % 24, minlength=24)
+    if (ways > 0).mean() < _MOST or 2 * on.sum() < (np.abs(off) <= 6).sum():
+        return None
+    return float(row), float(column), radius, float(off[on].std()) * 12**0.5
+
+
 def _touch(one: Box, other: Box) -> bool:
     return all(one[n] <= other[n + 2] + _THICK and other[n] <= one[n + 2] + _THICK for n in (0, 1))
 
@@ -300,7 +542,7 @@ class Countdowns:
     """`look` returns what has just come to its end, each with the time of it. `bars` are those that are still under way."""
 
     def __init__(self) -> None:
-        self._finders = [Bars(way, empties) for empties in (False, True) for way in _WAYS]
+        self._finders = [Bars(way, empties) for empties in (False, True) for way in _WAYS] + [Rings()]
         self._only: list[Bars] = []  # the one that tells the moments of this game, once it is known
         self._told: Counter[Bars] = Counter()
         self._last = 0.0  # when anything was under way
@@ -342,6 +584,11 @@ class Countdowns:
         # And what has just filled up often goes back again: that is no new one either
         for finder in sorted(self._only or self._finders, key=lambda f: -self._told[f]):
             for bar in finder.find(now, picture, then, before, new):
+                if isinstance(bar, Ring):  # nothing else looks like that, but parts of it look like bars
+                    for other in self._finders[:-1]:
+                        other.all = [b for b in other.all if not _touch(b.box, bar.box)]
+                    finder.all.append(bar)
+                    continue
                 twin = any(other.of is not finder and _touch(bar.box, other.box) for other in self._all())
                 if not twin and not any(_goes_back(bar, done) for done in self._done):
                     finder.all.append(bar)

@@ -1,7 +1,7 @@
-"""Plays games in which a bar fills up before each moment that counts, and which key is right depends on what happens then.
+"""Plays games in which something counts down to each moment that counts, and which key is right depends on what happens then.
 
-A model sees what happens, but answers a second or more too late. So the moments are found here, from the bars alone: `Bars` tells
-when one is full. What happens then is recognised by `Kinds`, which compares it with what happened at earlier moments. The model is
+A model sees what happens, but answers a second or more too late. So the moments are found here, from the bars and rings alone:
+`Countdowns` tells when one is done. What happens then is recognised by `Kinds`, which compares it with what happened at earlier moments. The model is
 asked during each bar what it leads up to, for what is not surely recognised, and afterwards for what is still to be learned.
 """
 from __future__ import annotations
@@ -213,7 +213,7 @@ class Player:
                 last, any_bar = now, True
             time.sleep(max(0.001, 0.012 - (time.time() - now)))
         if self._alive() and not any_bar:
-            raise RuntimeError("no bar that fills up was seen: this works only where one shows when each moment comes")
+            raise RuntimeError("no bar that fills up or runs empty and no closing ring was seen: this works only where one shows when each moment comes")
 
     def see(self, now: float, shown: np.ndarray) -> None:
         picture = shown[::_STEP, ::_STEP].copy()
@@ -232,7 +232,8 @@ class Player:
         for bar in self._bars.look(now, picture):
             self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked or Asked()))
             self._last_at = bar.full_at
-            self._kinds.bar(bar.box, *picture.shape[:2])
+            for box in bar.parts:
+                self._kinds.bar(box, *picture.shape[:2])
         self._ask_early(now)
         self._learn_usual(now)
         for moment in self._moments:
