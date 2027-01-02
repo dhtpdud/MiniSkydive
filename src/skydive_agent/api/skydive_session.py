@@ -347,6 +347,9 @@ def translate_command_to_skydive(
         return "track" if "track" in args else "bridge", None
     if verb == "rhythm" and "tune" in args:
         return " ".join(map(str, ("tune", args["tune"], *(_px(args["x"], args["y"]) if "x" in args else ())))), None
+    if verb == "rhythm" and "cues" in args:
+        return " ".join(("cues", *(f'{key}="{what}"' for key, what in args["cues"]), *(map(str, _px(args["x"], args["y"])) if "x" in args else ()),
+                         *((f"ask={args['ask']}",) if "ask" in args else ()))), None
     if verb == "rhythm":
         (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
         lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])

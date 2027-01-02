@@ -359,6 +359,27 @@ def test_the_next_request_finds_a_process_waiting(started, monkeypatch):
     assert all(p.returncode is not None for p in started)
 
 
+def test_several_wait_for_quick_questions_until_no_more_will_come(started):
+    async def run():
+        llm, alive = _llm(), lambda: [p for p in started if p.returncode is None]
+        await llm.get_ready(_ask("")[:1], spares=3)
+        while len(started) < 3:
+            await asyncio.sleep(0.05)
+        waiting = alive()
+        await asyncio.gather(*(_act(llm, _ask("go")) for _ in range(3)))
+        await asyncio.gather(*(asyncio.wait_for(p.wait(), 5) for p in waiting))  # each has answered one
+        while len(started) < 6:
+            await asyncio.sleep(0.05)
+        await llm.get_ready(_ask("")[:1], spares=0)
+        async with asyncio.timeout(10):
+            while alive():
+                await asyncio.sleep(0.05)
+        assert len(started) == 6
+        await llm.aclose()
+
+    asyncio.run(run())
+
+
 def test_a_process_starts_before_the_first_request(started):
     async def run():
         llm = _llm(reflect_reasoning_effort="high", fast=LLMConfig(

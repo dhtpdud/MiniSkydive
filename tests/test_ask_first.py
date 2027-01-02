@@ -613,9 +613,10 @@ def test_no_click_goes_to_the_picture_of_the_ais_own_screen(app, pc, monkeypatch
     asyncio.run(run())
 
 
-def test_the_click_that_starts_a_game_is_asked_about_like_any_other(app, pc):
+@pytest.mark.parametrize("game", ["tune space 5 5", 'cues a="a door opens" b="a lamp goes on" 5 5'], ids=["tune", "cues"])
+def test_the_click_that_starts_a_game_is_asked_about_like_any_other(app, pc, game):
     async def run():
-        task, question = await asked(app, "tune space 5 5")
+        task, question = await asked(app, game)
         assert app.carried == []
         await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
         assert not (await task).ok and app.carried == []

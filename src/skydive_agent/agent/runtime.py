@@ -25,6 +25,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
 from ..actions import quick_actions, risky, uia
 from ..actions.bash_tool import BashExecResult, check_bash_safety, parse_bash_directive, run_safe_bash
+from ..actions.cue_questions import Questions
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -1689,7 +1690,7 @@ class SkyDiveRuntime:
             if acted is not None and self.standing.acted != acted and cmd.verb not in _NON_GUI_VERBS:
                 return ActionResult(command=cmd, ok=False, error=f"not done: {standing.OVERTAKEN}{self._unasked()}")
             self._follows = self._follows or cmd.verb == "follow"
-            result = await self.executor.execute(cmd, frame)
+            result = await self._execute(cmd, frame)
             self._follows = self._follows and not (cmd.verb == "follow" and not cmd.args and result.ok)
             if cmd.verb not in _NON_GUI_VERBS:
                 self._hand_at = time.monotonic()
@@ -2014,6 +2015,14 @@ class SkyDiveRuntime:
     def opened_already(self, cmd: ActionCommand) -> None:
         """What the user is saying asks for `cmd`, and it needs no opening any more."""
         self._early_instant_history.add(cmd.raw.lower())
+
+    async def _execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if "cues" not in cmd.args:
+            return await self.executor.execute(cmd, frame)
+        # Who plays knows the moments, but must ask the model what happens in them. A client of its own, as the step that sent this may not be over
+        llm = self.llm.for_session(f"{self.llm.session_id}-cues") if hasattr(self.llm, "for_session") else self.llm
+        async with Questions(llm, cmd.args["cues"]) as address:
+            return replace(await self.executor.execute(replace(cmd, args=cmd.args | {"ask": address}), frame), command=cmd)
 
     async def _open_early(self, cmd: ActionCommand) -> ActionResult:
         what = self._what_opens(cmd)

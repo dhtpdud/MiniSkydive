@@ -2,9 +2,11 @@
 import asyncio
 import ctypes
 import json
+import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -412,3 +414,15 @@ def test_the_player_process_starts_and_reports_what_is_wrong(tmp_path, monkeypat
     lanes = {"from": 5, "line": 50, "lanes": [["d", 10]], "offset": 0}  # refused before it looks or types
     with pytest.raises(RuntimeError, match="too close together"):
         WindowsExecutor()._play_rhythm(lanes, lambda x, y: (x, y), threading.Event())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 only")
+def test_the_player_itself_gets_its_turn_before_other_programs():
+    code = (
+        "import ctypes; from ctypes import wintypes; from skydive_agent.actions import windows_rhythm as player\n"
+        "player.play = lambda song, stop: print(hex(ctypes.windll.kernel32.GetPriorityClass(wintypes.HANDLE(-1))))\n"
+        "player.main()"
+    )
+    src = Path(windows_executor.__file__).parents[2]
+    played = subprocess.run([sys.executable, "-c", code], cwd=src, input="{}\n", capture_output=True, text=True, timeout=60, creationflags=0x08000000)
+    assert played.stdout.split() == ["0x8000", "done"], played.stderr
