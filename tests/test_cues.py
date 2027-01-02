@@ -218,7 +218,7 @@ def test_that_a_second_bar_was_there_too_tells_nothing():
             change[row : row + 4, column : column + 4] = 60
         return {pair: change for pair in cues._PAIRS}
 
-    bars, splash, pot = [(2, 20), (2, 30), (2, 40), (2, 50)], (35, 20), (20, 40)
+    bars, splash, pot = [(0, 20), (0, 30), (0, 40), (0, 50)], (35, 20), (20, 40)
 
     def like_a_splash(known_bars):
         kinds = cues.Kinds()
@@ -230,7 +230,7 @@ def test_that_a_second_bar_was_there_too_tells_nothing():
         return {key: alike for alike, key in kinds.like(changes(pot, *bars))}["splash"]
 
     assert like_a_splash([]) > 0.5
-    assert like_a_splash([(0.2, 0.0, 0.7, 0.1)]) < -0.9
+    assert like_a_splash([(0.25, 0.65, 0.04)]) < -0.9
 
 
 def test_how_it_decides_between_what_it_sees_and_what_the_model_says():

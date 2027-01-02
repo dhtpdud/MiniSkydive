@@ -49,7 +49,6 @@ _CLEARLY = 3.0  # times more than usual
 _ENOUGH = 4.0  # one place alone may not decide more than this
 _USUAL_OF = 120  # quiet times, each 0.1 s apart
 _BESIDE = 12  # what changes often at one place may do so this many places beside it: what goes on in a picture mostly moves sideways
-_FRAME = 0.3  # of a full bar's length: so far around a bar its label and its frame reach, which say as little as the bar itself
 _OTHERS = 2.0  # what also changes at the moments of other kinds counts so much more than what changes anyway
 
 # --- which key. How much alike: 1 is just like the known ones, 0 and less like none of them
@@ -321,18 +320,18 @@ class Kinds:
         self._usual: dict[tuple[int, int], list] = {}  # how often it was seen, and the mean of its squares
         self._seen: dict[str, dict[tuple[int, int], list]] = {}  # of each kind: how often, the sum, and the sum of the squares
         self._times: dict[str, int] = {}
-        self._bars: set[tuple[float, float, float, float]] = set()
+        self._bars: set[tuple[float, float, float]] = set()
 
-    def bar(self, left: float, top: float, right: float, bottom: float) -> None:
+    def bar(self, left: float, right: float, row: float) -> None:
         """Here was a bar, in shares of the picture. What changes there says nothing: a second bar comes along with whatever happens then."""
-        self._bars.add((round(left, 2), round(top, 2), round(right, 2), round(bottom, 2)))
+        self._bars.add((round(left, 2), round(right, 2), round(row, 2)))
 
     def _free(self, rows: int, columns: int) -> np.ndarray:
         """The places where no bar was."""
         free = np.ones((rows, columns, 1), bool)
-        edge = max(_MIXED) // 2  # so far it is mixed with the places around it
-        for left, top, right, bottom in self._bars:
-            free[max(0, int(top * rows) - edge) : max(0, int(bottom * rows) + edge + 1), max(0, int(left * columns) - edge) : max(0, int(right * columns) + edge + 1)] = False
+        edge = max(_MIXED) // 2  # so far it is mixed with the places around it. Further around it may be what the game is about
+        for left, right, row in self._bars:
+            free[max(0, int(row * rows) - edge) : int(row * rows) + edge + 1, max(0, int(left * columns) - edge) : int(right * columns) + edge + 1] = False
         return free
 
     def quiet(self, changes: Changes) -> None:
@@ -445,8 +444,7 @@ class Player:
         for bar in self._bars.look(now, picture):
             self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked))
             self._last_at = bar.full_at
-            (height, width), around = picture.shape[:2], _FRAME * bar.length
-            self._kinds.bar((bar.left - around) / width, (bar.row - around) / height, (bar.left + bar.length + around) / width, (bar.row + around) / height)
+            self._kinds.bar(bar.left / picture.shape[1], (bar.left + bar.length) / picture.shape[1], bar.row / picture.shape[0])
         self._ask_early(now)
         self._learn_usual(now)
         for moment in self._moments:
