@@ -59,10 +59,20 @@ _PATIENCE = 0.55  # of the time a bar takes: so long after the moment the better
 _NOT_IT = -0.7  # less alike than that it is none of the known ones
 _SAID = 0.2  # how much more alike a kind is taken to be because the model names it
 _OFTEN = 2  # times a key was needed: then the picture alone tells it
+_LAST = 0.7  # ... and so long when it is like nothing known and there is no answer at all
 _LATE = 0.8  # of the time a bar takes: what is pressed later than that after the moment would count for nothing, or for something else
 MAX_QUESTIONS = 100  # in one game
 _ASK_AT = (0.15, 0.45)  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
 _AROUND = (-0.3, -0.03, 0.25)  # the pictures from which the model tells what has happened
+
+
+@dataclass
+class Asked:
+    """What the model says is about to happen when a bar is full."""
+
+    times: int = 0
+    told: list[Callable[[], str | None]] = field(default_factory=list)  # the later one saw more
+    told_new: Callable[[], str | None] = lambda: None  # which one of those that were never needed yet
 
 
 @dataclass
@@ -78,9 +88,7 @@ class Bar:
     speed: float = 0.0
     missing: int = 0
     full_at: float = 0.0
-    asked: int = 0  # times
-    told: list[Callable[[], str | None]] = field(default_factory=list)
-    told_new: Callable[[], str | None] = lambda: None
+    asked: Asked = field(default_factory=Asked)
 
     def __post_init__(self) -> None:
         self._fit()
@@ -363,8 +371,7 @@ class Kinds:
 class Moment:
     at: float
     took: float  # how long its bar took to fill up
-    told: list[Callable[[], str | None]] = field(default_factory=list)  # what the model says was about to happen. The later one saw more
-    told_new: Callable[[], str | None] = lambda: None  # ... and which one of those that were never needed yet
+    asked: Asked
     after: Callable[[], str | None] | None = None
     like: list[tuple[float, str]] = field(default_factory=list)
     compared: float = 0.0  # when
@@ -421,7 +428,7 @@ class Player:
             while len(kept) > 1 and now - kept[1][0] > 1.2:
                 kept.popleft()
         for bar in self._bars.look(now, picture):
-            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.told, bar.told_new))
+            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked))
             self._last_at = bar.full_at
         self._ask_early(now)
         self._learn_usual(now)
@@ -460,13 +467,15 @@ class Player:
         if all(self._kinds.times(key) >= _OFTEN for key in self._keys):
             return
         for bar in self._bars.bars:
-            if bar.asked < len(_ASK_AT) and (not self._bars.full or bar.due(now) >= _ASK_AT[bar.asked] * self._bars.full):
-                bar.asked += 1
-                if (answer := self._question([self._shown[-1][1]], self._keys)) is not None:
-                    bar.told.append(answer)
-                new = self._never_needed()
-                if bar.asked == len(_ASK_AT) and 1 < len(new) < len(self._keys):
-                    bar.told_new = self._question([self._shown[-1][1]], new) or bar.told_new
+            asked = bar.asked
+            if asked.times == len(_ASK_AT) or self._bars.full and bar.due(now) < _ASK_AT[asked.times] * self._bars.full:
+                continue
+            asked.times = asked.times + 1 if self._bars.full else len(_ASK_AT)  # how long the first one takes is not known yet
+            if (answer := self._question([self._shown[-1][1]], self._keys)) is not None:
+                asked.told.append(answer)
+            new = self._never_needed()
+            if asked.times == len(_ASK_AT) and 1 < len(new) < len(self._keys):
+                asked.told_new = self._question([self._shown[-1][1]], new) or asked.told_new
 
     def _step(self, moment: Moment, now: float) -> None:
         since = now - moment.at
@@ -508,19 +517,24 @@ class Player:
         elif told_apart and alike >= _RATHER[0] and alike - other >= _RATHER[1]:
             self._hit(moment, key, f"rather like {alike:.2f}")
         else:
-            told = [answer() for answer in moment.told]
+            told = [answer() for answer in moment.asked.told]
             late = since >= _PATIENCE * moment.took
             if not late and (told and told[-1] is None or self._kinds.known and not moment.like) or since < _AFTER[-2][1] and not told:
                 return
             said = next((answer for answer in reversed(told) if answer in self._keys), "")
             new = self._never_needed()
             best, closest = max(((alike + _SAID * (key == said), key) for alike, key in moment.like), default=(0.0, ""))
-            if said not in new and told_apart and len(new) > 1 and best < _NOT_IT:
+            if new and said not in new and told_apart and best < _NOT_IT:
                 # Not even what the model says is like it, so it is something new
-                other = moment.told_new()
-                if other is None and not late:
+                if len(new) > 1:
+                    other = moment.asked.told_new()
+                else:
+                    other = said or None
+                if other is None and since < _LAST * moment.took:
                     return
-                said = other if other in new else said
+                said = other or said or (new[0] if len(new) == 1 else "")
+                if not said:
+                    return
             if said and not (moment.like and self._kinds.times(said)):
                 self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
             elif moment.like:

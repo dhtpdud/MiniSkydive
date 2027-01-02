@@ -13,7 +13,7 @@ import pytest
 
 from skydive_agent.actions import cues, risky, windows_executor, windows_rhythm
 from skydive_agent.actions.cue_questions import Asker, Questions, key_in
-from skydive_agent.actions.cues import NOBODY_KNOWS, Bars, Moment, Player
+from skydive_agent.actions.cues import NOBODY_KNOWS, Asked, Bars, Moment, Player
 from skydive_agent.actions.parser import command_lines, parse_action_line
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import SkyDiveRuntime
@@ -182,6 +182,7 @@ def test_it_asks_about_what_is_new_and_presses_at_once_what_it_knows():
     assert [key for _, key in pressed] == [kind for _, kind in game.moments]
     late = [at - moment for (at, _), (moment, _) in zip(pressed, game.moments)]
     assert max(late) < 0.8 * game.TAKES and max(late[5:]) < 0.3
+    assert sum(at < game.moments[0][0] for at, _ in asked) == 1  # about the first bar only once, as nothing tells how far it is
     assert {pictures for _, pictures in asked} == {1, 3} and max(at for at, _ in asked) < game.moments[9][0]  # then it knows them all
 
 
@@ -205,7 +206,8 @@ def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
         pressed, player = [], Player(["a", "b", *never], lambda: None, lambda key: pressed.append(key), lambda pictures, keys: lambda: None, lambda: True)
         for key in "ab":  # "c" was never needed yet
             player._kinds.learn(key, {})
-        player._decide(Moment(0.0, 1.0, told=[lambda key=key: key for key in told], told_new=lambda: new, like=like), since)
+        asked = Asked(told=[lambda key=key: key for key in told], told_new=lambda: new)
+        player._decide(Moment(0.0, 1.0, asked, like=like), since)
         return "".join(pressed)
 
     assert presses(0.05, [(0.9, "a"), (-0.9, "b")], None, None) == "a"  # surely: at once
@@ -219,7 +221,9 @@ def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
     assert presses(0.16, unsure, "a", "c") == "c"  # like nothing known
     nothing = [(-0.9, "a"), (-0.95, "b")]  # the model names one that it is clearly not
     assert presses(0.16, nothing, "b", "b", never="cd") == "" and presses(0.16, nothing, "b", "b", new="d", never="cd") == "d"
-    assert presses(0.6, nothing, "b", "b", never="cd") == "b"
+    assert presses(0.6, nothing, "b", "b", never="cd") == "" and presses(0.72, nothing, "b", "b", never="cd") == "b"
+    assert presses(0.6, nothing, None, None) == "" and presses(0.72, nothing, None, None) == "c"  # only that is left
+    assert presses(0.72, nothing, None, None, never="cd") == ""  # nobody knows
     assert presses(0.6, [], None, None) == ""
 
 
