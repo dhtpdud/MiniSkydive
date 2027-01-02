@@ -75,7 +75,7 @@ class Asked:
     told_new: Callable[[], str | None] = lambda: None  # which one of those that were never needed yet
 
 
-@dataclass
+@dataclass(eq=False)  # each is itself: two may be at the same place for a moment, and their colours cannot be compared with ==
 class Bar:
     row: int
     left: int

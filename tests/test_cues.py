@@ -60,6 +60,15 @@ def test_two_bars_at_once_are_told_apart_when_they_change_places():
     assert bars_found(draw, 4) == pytest.approx([2.2, 2.7], abs=0.05)
 
 
+def test_two_bars_at_the_same_place_end_without_an_error():
+    """As in a real game of 2027-01-02: one had just jumped to where the other one was last seen, and the whole game was lost."""
+    bars, colour = cues.Bars(), np.array((90, 220, 250), np.int16)
+    bars._all = [cues.Bar(30, 50, colour.copy(), [(0.0, 10.0), (0.2, length)], 0.2, length, 10.0) for length in (30.0, 40.0)]
+    for t in (0.3, 0.35, 0.4):
+        bars.look(t, np.full((200, 320, 3), round(100 * t), np.uint8))
+    assert bars._all == []
+
+
 def test_a_busy_pc_hides_no_bar():
     new = np.cumsum(np.random.default_rng(2).choice([0.01, 0.03, 0.09, 0.16], 300))  # when it shows a new picture
 
