@@ -13,26 +13,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .countdowns import _FROZEN_S, Box, Countdowns
 from .rhythm import MAX_PLAY_S
 
 IDLE_S = 20.0  # no bar for this long: the game is over
 _START_S = 40.0  # ... or has not begun
-_STEP = 2  # every so many pixels of the window are looked at for bars
+_STEP = 2  # every so many pixels of the window are looked at for what counts down
 _SHARP = 1920  # so wide are the pictures for the model at most
 NOBODY_KNOWS = "?"
-
-# --- bars. Lengths are in looked-at pixels
-_PAIR_S = 0.12  # what has changed in this time shows which bars grow
-_GROWS = 3  # at least so much in that time, or it is no bar that fills up for one moment, but for instance the progress of a film
-_THICK = 8
-_SHORTEST = 3
-_SAME = 40  # of 255: so much may a colour differ
-_LATE_S = 0.1  # so much later than another one a picture may come
-_STOPPED_S = 0.15  # not longer since, so it is full
-_FROZEN_S = 0.3  # a busy PC shows the same picture for so long, without anything having stopped
-_GONE = 2  # looks without it, before a bar counts as gone
-_NEARLY = 0.8  # of its full length
-_SLOW = 0.4  # of the usual speed: what grows slower than that is no bar for one moment, but for instance the progress of the game
 
 # --- what happens. Times are seconds from the moment
 _BEFORE = ((-0.5, -0.35), (-0.33, -0.18), (-0.14, -0.02))
@@ -72,206 +60,6 @@ class Asked:
     times: int = 0
     told: list[Callable[[], str | None]] = field(default_factory=list)  # the later one saw more
     told_new: Callable[[], str | None] = lambda: None  # which one of those that were never needed yet
-
-
-@dataclass(eq=False)  # each is itself: two may be at the same place for a moment, and their colours cannot be compared with ==
-class Bar:
-    row: int
-    left: int
-    colour: np.ndarray
-    seen: list[tuple[float, float]]  # when it was how long
-    at: float
-    length: float
-    first: float  # the length at which it was found
-    began: float = 0.0
-    speed: float = 0.0
-    missing: int = 0
-    full_at: float = 0.0
-    asked: Asked = field(default_factory=Asked)
-
-    def __post_init__(self) -> None:
-        self._fit()
-
-    def grows(self, now: float, length: float) -> None:
-        self.at = now
-        if length > self.length:
-            self.length = length
-            self.seen.append((now, length))
-            self._fit()
-
-    def _fit(self) -> None:
-        """It grows evenly, so all pictures together tell its speed, also if single ones came late."""
-        at, length = np.array(self.seen).T
-        middle = at.mean()
-        self.speed = float(((at - middle) * length).sum() / ((at - middle) ** 2).sum())
-        self.began = float(middle - length.mean() / self.speed)
-
-    def due(self, now: float) -> float:
-        return self.speed * (now - self.began)
-
-
-def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Where a row of it is True: from, to."""
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], mask.view(np.int8), [0]))))
-    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
-
-
-class Bars:
-    """Finds thin bars that grow to the right. `look` returns those that have just become full, each with the time of it."""
-
-    # shortcut: bars that grow in another direction, and rings, are not seen. Turn the picture around for them when a game has such ones
-
-    def __init__(self) -> None:
-        self._all: list[Bar] = []
-        self._colours: deque[np.ndarray] = deque(maxlen=8)  # of the last ones that became full
-        self._speeds: deque[float] = deque(maxlen=8)
-        self._rows: deque[int] = deque(maxlen=8)  # of those that were bars for a moment
-        self._lengths: deque[float] = deque(maxlen=5)  # at which the last ones were gone
-        self._before: deque[tuple[float, np.ndarray]] = deque()
-        self._maybe: dict[tuple[int, int], tuple[float, int]] = {}  # row and left end: when, and how long
-
-    @property
-    def bars(self) -> list[Bar]:
-        """Those that are growing now."""
-        return [bar for bar in self._all if not self._odd(bar)]
-
-    def _odd(self, bar: Bar) -> bool:
-        """Whether it looks or grows unlike the others. Scenery that goes by can be much like a bar, but it has not their colour."""
-        # The faster ones, as slow ones may have come first
-        usual = np.percentile(self._speeds, 75) if len(self._speeds) > 2 else max([*self._speeds, *(b.speed for b in self._all)], default=0.0)
-        return bar.speed < _SLOW * usual or len(self._colours) > 1 and not self._usual(bar.colour)
-
-    def _usual(self, colour: np.ndarray) -> bool:
-        return sum((np.abs(c - colour) < _SAME).all() for c in self._colours) * 3 >= len(self._colours)
-
-    def _known(self, row: int, colour: np.ndarray, length: float) -> bool:
-        """Whether several before had its place and colour. Then it is a bar at first sight, and needs not be watched for a while."""
-        return sum(abs(r - row) <= 2 for r in self._rows) > 1 and self._usual(colour) and length < _NEARLY * self.full
-
-    @property
-    def full(self) -> float:
-        return float(np.median(self._lengths)) if self._lengths else 0.0
-
-    def look(self, now: float, picture: np.ndarray) -> list[Bar]:
-        if self._before and np.array_equal(picture, self._before[-1][1]):
-            return self._follow(now, picture, frozen=now - self._before[-1][0] < _FROZEN_S)
-        full = self._follow(now, picture)
-        self._before.append((now, picture))
-        while len(self._before) > 1 and now - self._before[1][0] >= _PAIR_S:
-            self._before.popleft()
-        if _PAIR_S <= now - self._before[0][0] < 3 * _PAIR_S:
-            self._find(now, picture, *self._before[0])
-        return full
-
-    def _follow(self, now: float, picture: np.ndarray, *, frozen: bool = False) -> list[Bar]:
-        full, rows = [], {}
-        for bar in self._all:
-            key = bar.row, bar.colour.tobytes()
-            if key not in rows:
-                line = picture[bar.row].astype(np.int16)
-                rows[key] = [run for run in _runs((np.abs(line - bar.colour) < _SAME).all(axis=1)) if run[1] - run[0] >= _SHORTEST]
-        for bar in sorted(self._all, key=lambda b: -b.length):
-            ends = bar.began + self.full / bar.speed if self._lengths else 0.0
-            there, due = rows[bar.row, bar.colour.tobytes()], bar.due(now)
-            # Pictures may come late. A bar may also jump to another place when a second one comes, but its length goes on
-            late = _LATE_S * bar.speed
-            near = [r for r in there if abs(r[0] - bar.left) <= 2 and bar.length - 3 <= r[1] - r[0] <= due + late + 3]
-            near = near or [r for r in there if max(bar.length, due - late) - 2 <= r[1] - r[0] <= due + late / 2 + 3]
-            if near:
-                best = min(near, key=lambda r: abs(r[1] - r[0] - due))
-                there.remove(best)
-                if frozen:
-                    continue
-                bar.missing, bar.left = 0, best[0]
-                bar.grows(now, best[1] - best[0])
-                if now - bar.seen[-1][0] < max(_STOPPED_S, 4 / bar.speed):
-                    continue
-                bar.full_at, length = bar.seen[-1][0], bar.length  # it stays there, but does not grow any more
-            else:
-                if not bar.missing:
-                    bar.full_at = now
-                bar.missing += 1
-                if bar.missing < _GONE and not (ends and now >= ends):
-                    continue
-                length = (bar.length + bar.due(bar.full_at)) / 2  # it became full at some time between the two pictures
-                if ends:
-                    bar.full_at = min(bar.full_at, max(ends, bar.at))
-            odd = self._odd(bar)
-            self._all.remove(bar)
-            if bar.length < 1.3 * bar.first:
-                continue  # something that only came into view
-            self._speeds.append(bar.speed)
-            self._colours.append(bar.colour)
-            if odd:
-                continue
-            self._lengths.append(length)
-            if length >= _NEARLY * self.full:  # or it was taken away before its time
-                self._rows.append(bar.row)
-                full.append(bar)
-        return full
-
-    def _find(self, now: float, picture: np.ndarray, then: float, before: np.ndarray) -> None:
-        for (row, left), (length, grown, colour) in self._growing(picture, before).items():
-            if any(abs(bar.row - row) <= _THICK and abs(bar.due(now) - length) < 6 + 0.08 * self.full for bar in self._all):
-                continue
-            was = next((v for k, v in self._maybe.items() if abs(k[0] - row) <= 2 and abs(k[1] - left) <= 2), None)
-            if length - grown >= 2 and self._known(row, colour, length):
-                self._all.append(Bar(row, left, colour, [(then, length - grown), (now, length)], now, length, length))
-            elif was is None:
-                self._maybe[row, left] = now, length
-            elif now - was[0] >= _PAIR_S:
-                # It grows as fast as before, and began only now: it was not there all the time
-                speed, lately = (length - was[1]) / (now - was[0]), grown / (now - then)
-                if 0.6 * lately < speed < 1.8 * lately and length < 6 * _PAIR_S * speed:
-                    self._all.append(Bar(row, left, colour, [was, (now, length)], now, length, length))
-                self._maybe = {k: v for k, v in self._maybe.items() if abs(k[0] - row) > _THICK}
-        self._maybe = {k: v for k, v in self._maybe.items() if now - v[0] < 4 * _PAIR_S}
-
-    def _growing(self, picture: np.ndarray, before: np.ndarray) -> dict[tuple[int, int], tuple[int, int, np.ndarray]]:
-        """Each thin bar that is longer than before: its row and left end, and its length, how much of it is new, and its colour."""
-        new = np.zeros(picture.shape[:2], bool)
-        for c in range(3):
-            new |= np.maximum(picture[..., c], before[..., c]) - np.minimum(picture[..., c], before[..., c]) > _SAME
-        new[:, :_SHORTEST] = new[:, -2:] = False
-        x = np.arange(new.shape[1], dtype=np.int32)
-        since = np.maximum.accumulate(np.where(new, 0, x), axis=1)  # the last place to the left that is as before
-        rows, last = np.nonzero(new[:, :-1] & ~new[:, 1:] & (x[:-1] - since[:, :-1] >= _GROWS))
-        first = since[rows, last] + 1
-
-        def same(one: np.ndarray, other: np.ndarray) -> np.ndarray:
-            return (np.abs(one.astype(np.int16) - other) < _SAME).all(axis=1)
-
-        # The new stretch goes on from what was there, in the same colour, and ends there
-        old = picture[rows, first - 2].astype(np.int16)
-        good = (same(before[rows, first - 2], old) & same(picture[rows, first], old) & same(picture[rows, (first + last) // 2], old)
-                & same(picture[rows, last - 1], old) & ~same(picture[rows, last + 2], old))
-        ends: dict[int, list[tuple[int, int]]] = {}
-        for row, start, end in zip(rows[good].tolist(), first[good].tolist(), last[good].tolist()):
-            ends.setdefault(end, []).append((row, start))
-        found = []
-        for end, stretches in ends.items():
-            at = np.array([row for row, _ in stretches])
-            for group in np.split(np.arange(len(at)), np.flatnonzero(np.diff(at) > 1) + 1):
-                if len(group) > _THICK:
-                    continue  # the edge of something that moves
-                row, start = stretches[int(group[len(group) // 2])]
-                colour = picture[row, end - 1].astype(np.int16)
-                around = picture[[max(0, at[group[0]] - 2), min(len(picture) - 1, at[group[-1]] + 2)], end - 1].astype(np.int16)
-                if (np.abs(around - colour) < _SAME).all(axis=1).any():
-                    continue  # the background, where something thin has gone by
-                left = self._left_end(picture[row], colour, end - 1)
-                if left < start - 1 and abs(left - self._left_end(before[row], colour, start - 1)) <= 1:  # its other end stays where it is
-                    found.append((int(np.abs(picture[row, end + 2] - colour).sum()), row, left, end + 1 - left, end + 1 - start, colour))
-        best: dict[tuple[int, int], tuple[int, int, np.ndarray]] = {}
-        for _, row, left, length, grown, colour in sorted(found, key=lambda f: -f[0]):  # its upper and lower edge are often paler
-            if not any(abs(row - r) <= _THICK and abs(left - x) <= 3 for r, x in best):
-                best[row, left] = length, grown, colour
-        return best
-
-    @staticmethod
-    def _left_end(line: np.ndarray, colour: np.ndarray, at: int) -> int:
-        other = np.flatnonzero((np.abs(line[:at].astype(np.int16) - colour) >= _SAME).any(axis=1))
-        return int(other[-1]) + 1 if len(other) else 0
 
 
 def _pooled(x: np.ndarray, size: int) -> np.ndarray:
@@ -320,18 +108,18 @@ class Kinds:
         self._usual: dict[tuple[int, int], list] = {}  # how often it was seen, and the mean of its squares
         self._seen: dict[str, dict[tuple[int, int], list]] = {}  # of each kind: how often, the sum, and the sum of the squares
         self._times: dict[str, int] = {}
-        self._bars: set[tuple[float, float, float]] = set()
+        self._bars: set[tuple[float, ...]] = set()
 
-    def bar(self, left: float, right: float, row: float) -> None:
-        """Here was a bar, in shares of the picture. What changes there says nothing: a second bar comes along with whatever happens then."""
-        self._bars.add((round(left, 2), round(right, 2), round(row, 2)))
+    def bar(self, box: Box, rows: int, columns: int) -> None:
+        """Here was a bar in a picture of this size. What changes there says nothing: a second bar comes along with whatever happens then."""
+        self._bars.add(tuple(round(at / size, 2) for at, size in zip(box, (columns, rows, columns, rows))))
 
     def _free(self, rows: int, columns: int) -> np.ndarray:
         """The places where no bar was."""
         free = np.ones((rows, columns, 1), bool)
         edge = max(_MIXED) // 2  # so far it is mixed with the places around it. Further around it may be what the game is about
-        for left, right, row in self._bars:
-            free[max(0, int(row * rows) - edge) : int(row * rows) + edge + 1, max(0, int(left * columns) - edge) : int(right * columns) + edge + 1] = False
+        for left, top, right, bottom in self._bars:
+            free[max(0, int(top * rows) - edge) : int(bottom * rows) + edge + 1, max(0, int(left * columns) - edge) : int(right * columns) + edge + 1] = False
         return free
 
     def quiet(self, changes: Changes) -> None:
@@ -403,7 +191,7 @@ class Player:
 
     def __init__(self, keys: list[str], look: Callable[[], np.ndarray], press: Callable[[str], None], ask: Ask, alive: Callable[[], bool]) -> None:
         self._keys, self._look, self._press, self._ask, self._alive = keys, look, press, ask, alive
-        self._bars, self._kinds = Bars(), Kinds()
+        self._bars, self._kinds = Countdowns(), Kinds()
         self._places: deque[tuple[float, np.ndarray]] = deque()
         self._shown: deque[tuple[float, np.ndarray]] = deque()  # some whole pictures, for the questions
         self._picture: np.ndarray | None = None
@@ -442,9 +230,9 @@ class Player:
             while len(kept) > 1 and now - kept[1][0] > 1.2:
                 kept.popleft()
         for bar in self._bars.look(now, picture):
-            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked))
+            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked or Asked()))
             self._last_at = bar.full_at
-            self._kinds.bar(bar.left / picture.shape[1], (bar.left + bar.length) / picture.shape[1], bar.row / picture.shape[0])
+            self._kinds.bar(bar.box, *picture.shape[:2])
         self._ask_early(now)
         self._learn_usual(now)
         for moment in self._moments:
@@ -462,9 +250,9 @@ class Player:
     def _learn_usual(self, now: float) -> None:
         # Only while a game is going on, and not around a moment, which shows before it and some time later
         bars = self._bars.bars
-        if now - self._quiet_at < 0.1 or not self._bars.full or now - self._last_at < 0.5 or not bars and now - self._last_at > 3:
+        if now - self._quiet_at < 0.1 or not self._last_at or now - self._last_at < 0.5 or not bars and now - self._last_at > 3:
             return
-        if any(bar.due(now) > 0.65 * self._bars.full or bar.missing for bar in bars):
+        if any((bar.share(now) or 1.0) > 0.65 or bar.missing for bar in bars):
             return
         self._kinds.quiet(self._changes(now - _AFTER[1][1]))
         self._quiet_at = now
@@ -482,10 +270,11 @@ class Player:
         if all(self._kinds.times(key) >= _OFTEN for key in self._keys) and not self._unsure:
             return
         for bar in self._bars.bars:
-            asked = bar.asked
-            if asked.times == len(_ASK_AT) or self._bars.full and bar.due(now) < _ASK_AT[asked.times] * self._bars.full:
+            bar.asked = asked = bar.asked or Asked()
+            share = bar.share(now)
+            if asked.times == len(_ASK_AT) or share is not None and share < _ASK_AT[asked.times]:
                 continue
-            asked.times = asked.times + 1 if self._bars.full else len(_ASK_AT)  # how long the first one takes is not known yet
+            asked.times = asked.times + 1 if share is not None else len(_ASK_AT)  # how long the first one takes is not known yet
             if (answer := self._question([self._shown[-1][1]], self._keys)) is not None:
                 asked.told.append(answer)
             new = self._never_needed()

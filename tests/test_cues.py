@@ -11,9 +11,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from skydive_agent.actions import cues, risky, windows_executor, windows_rhythm
+from skydive_agent.actions import countdowns, cues, risky, windows_executor, windows_rhythm
 from skydive_agent.actions.cue_questions import Asker, Questions, key_in
-from skydive_agent.actions.cues import NOBODY_KNOWS, Asked, Bars, Moment, Player
+from skydive_agent.actions.countdowns import Countdowns
+from skydive_agent.actions.cues import NOBODY_KNOWS, Asked, Moment, Player
 from skydive_agent.actions.parser import command_lines, parse_action_line
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.agent.runtime import SkyDiveRuntime
@@ -23,21 +24,25 @@ from skydive_agent.types import ActionResult, ScreenFrame
 FPS = 40
 
 
-def bars_found(draw, seconds, size=(200, 320), old=lambda t: 0.0):
+TURNED = {"right": lambda p: p, "left": lambda p: p[:, ::-1], "down": lambda p: p.transpose(1, 0, 2), "up": lambda p: p.transpose(1, 0, 2)[::-1]}
+
+
+def bars_found(draw, seconds, size=(200, 320), old=lambda t: 0.0, way="right"):
     """`draw(picture, t)` paints one look, which comes `old(t)` seconds late. Returns when each bar was full."""
-    bars, full = Bars(), []
+    bars, full = Countdowns(), []
     for n in range(round(seconds * FPS)):
         picture = np.full((*size, 3), 30, np.uint8)
         draw(picture, n / FPS - old(n / FPS))
-        full += [round(bar.full_at, 2) for bar in bars.look(n / FPS, picture)]
+        full += [round(bar.full_at, 2) for bar in bars.look(n / FPS, TURNED[way](picture).copy())]
     return full
 
 
+@pytest.mark.parametrize("way", TURNED)
 @pytest.mark.parametrize("colour, back, thick, length, takes", [
     ((90, 220, 250), 30, 2, 104, 0.8), ((90, 220, 250), 30, 1, 60, 0.9), ((160, 60, 20), 240, 6, 200, 2.5), ((255, 255, 255), 90, 3, 150, 1.4),
 ])
 @pytest.mark.parametrize("then", ["gone", "stays", "drains in another colour"])
-def test_a_bar_is_full_at_the_right_time_however_it_looks(colour, back, thick, length, takes, then):
+def test_a_bar_is_full_at_the_right_time_however_it_looks(colour, back, thick, length, takes, then, way):
     def draw(picture, t):
         picture[:] = back
         if 1 <= t < 1 + takes or then == "stays" and 1 <= t < 3 + takes:
@@ -45,8 +50,32 @@ def test_a_bar_is_full_at_the_right_time_however_it_looks(colour, back, thick, l
         elif then.startswith("drains") and 0 <= t - 1 - takes < 1:
             picture[40:40 + thick, 70:70 + round(length * (2 + takes - t))] = (40, 130, 60)
 
-    full = bars_found(draw, 4 + takes)
+    full = bars_found(draw, 4 + takes, way=way)
     assert len(full) == 1 and abs(full[0] - 1 - takes) <= 0.06
+
+
+@pytest.mark.parametrize("way", TURNED)
+@pytest.mark.parametrize("rest", [None, (90, 90, 90)])  # what is seen where the bar was
+@pytest.mark.parametrize("thick, length, takes, red", [(2, 104, 0.9, 0), (14, 200, 1.6, 0), (5, 60, 1.2, 0.3)])
+def test_a_bar_that_runs_empty_is_done_when_nothing_is_left_of_it(thick, length, takes, red, rest, way):
+    def draw(picture, t):
+        left = 1 - (t % 2.5) / takes
+        if left > 0:
+            picture[40:40 + thick, 70:70 + length] = rest or 30
+            picture[40:40 + thick, 70:70 + round(length * left)] = (60, 60, 240) if left < red else (90, 220, 250)
+
+    assert bars_found(draw, 10, way=way) == pytest.approx([takes + 2.5 * n for n in range(4)], abs=0.07)
+
+
+def test_of_a_bar_with_its_rest_only_one_counts_and_what_goes_back_is_no_new_one():
+    """Its rest runs empty while it fills up, and after that it drains, as in the real game of 2027-01-02."""
+    def draw(picture, t):
+        now = t % 3
+        if now < 2:
+            picture[40:44, 70:190] = (90, 90, 90)
+            picture[40:44, 70:70 + round(120 * (now if now < 1 else 2 - now))] = (90, 220, 250) if now < 1 else (90, 250, 120)
+
+    assert bars_found(draw, 15) == pytest.approx([1, 4, 7, 10, 13], abs=0.05)
 
 
 def test_two_bars_at_once_are_told_apart_when_they_change_places():
@@ -62,11 +91,12 @@ def test_two_bars_at_once_are_told_apart_when_they_change_places():
 
 def test_two_bars_at_the_same_place_end_without_an_error():
     """As in a real game of 2027-01-02: one had just jumped to where the other one was last seen, and the whole game was lost."""
-    bars, colour = cues.Bars(), np.array((90, 220, 250), np.int16)
-    bars._all = [cues.Bar(30, 50, colour.copy(), [(0.0, 10.0), (0.2, length)], 0.2, length, 10.0) for length in (30.0, 40.0)]
+    bars, colour = Countdowns(), np.array((90, 220, 250), np.int16)
+    finder = bars._finders[0]
+    finder.all = [countdowns.Bar(30, 50, colour.copy(), [(0.0, 10.0), (0.2, length)], finder) for length in (30.0, 40.0)]
     for t in (0.3, 0.35, 0.4):
         bars.look(t, np.full((200, 320, 3), round(100 * t), np.uint8))
-    assert bars._all == []
+    assert finder.all == []
 
 
 def test_a_busy_pc_hides_no_bar():
@@ -93,8 +123,7 @@ def test_what_else_moves_is_no_bar():
         picture[100:140:8, 200:300:10] = rng.integers(0, 255, (5, 10, 3))  # flickers
         if t > 2:
             picture[170:173, 60:60 + min(120, round(900 * (t - 2)))] = (240, 240, 240)  # only comes into view
-        if 3 < t < 4:
-            picture[180:182, 60:60 + round(120 * (4 - t))] = (240, 90, 90)  # runs empty
+        picture[185:187, 60:60 + round(200 - 10 * t)] = (240, 90, 90)  # the time for the whole level
 
     assert bars_found(draw, 5) == []
 
@@ -113,7 +142,7 @@ def test_the_progress_of_the_game_is_no_bar_although_it_has_their_colour():
     """As in real games of 2027-01-02: a dot for each result cut it in two, each time it counted as full, and a wrong key was pressed."""
     wrong = blocked = 0
     for seed in range(8):
-        bars, rare, until = Bars(), random.Random(seed), 0.0
+        bars, rare, until = Countdowns(), random.Random(seed), 0.0
         for t in np.arange(0, 20, 1 / FPS):
             if t >= until:
                 until = t + rare.choice((0.01, 0.02, 0.05, 0.2, 0.25))  # a busy PC
@@ -199,7 +228,7 @@ def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
     """As in a real game of 2027-01-02, where such gaps hid every third bar, or showed its end 0.1 s late and more."""
     off = []
     for seed in range(6):
-        game, rare, bars, found = Shop("abcdbacdbcad"), random.Random(seed), Bars(), []
+        game, rare, bars, found = Shop("abcdbacdbcad"), random.Random(seed), Countdowns(), []
         shown, until = game.show(0.0), 0.0
         for n in range(round(game.ends * FPS)):
             if n / FPS >= until:
@@ -223,14 +252,14 @@ def test_that_a_second_bar_was_there_too_tells_nothing():
     def like_a_splash(known_bars):
         kinds = cues.Kinds()
         for bar in known_bars:
-            kinds.bar(*bar)
+            kinds.bar(bar, 100, 100)
         for _ in range(3):
             kinds.learn("splash", changes(splash, *bars))
             kinds.learn("pot", changes(pot))
         return {key: alike for alike, key in kinds.like(changes(pot, *bars))}["splash"]
 
     assert like_a_splash([]) > 0.5
-    assert like_a_splash([(0.25, 0.65, 0.04)]) < -0.9
+    assert like_a_splash([(25, 4, 65, 4)]) < -0.9
 
 
 def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
