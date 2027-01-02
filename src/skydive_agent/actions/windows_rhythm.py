@@ -287,6 +287,9 @@ def _by_hand(what: str, title: str) -> None:
 
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+    # At normal priority other programs held it up for 0.1 s and more. Set here, as the python.exe of a venv does not pass on what it was started with
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.SetPriorityClass(wintypes.HANDLE(-1), 0x8000)  # this process, ABOVE_NORMAL_PRIORITY_CLASS
     if len(sys.argv) == 3 and sys.argv[1] in ("track", "bridge"):
         with suppress(KeyboardInterrupt):
             _by_hand(*sys.argv[1:])
