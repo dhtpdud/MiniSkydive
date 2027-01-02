@@ -323,7 +323,8 @@ def translate_command_to_skydive(
     if verb == "drag":
         x1, y1 = _px(args["x1"], args["y1"])
         x2, y2 = _px(args["x2"], args["y2"])
-        return f"drag {x1} {y1} {x2} {y2}", {"x": x1, "y": y1, "display": display_id}
+        held = f" {ms}" if key_hold and (ms := hold_ms(args)) else ""
+        return f"drag {x1} {y1} {x2} {y2}{held}", {"x": x1, "y": y1, "display": display_id}
     if verb == "scroll":
         px, py = _px(args["x"], args["y"])
         dx = int(args.get("dx", 0))
@@ -352,7 +353,8 @@ def translate_command_to_skydive(
     if verb == "rhythm":
         (_, start), (_, line) = _px(0, args["from"]), _px(0, args["line"])
         lanes = " ".join(f"{key}={_px(x, 0)[0]}" for key, x in args["lanes"])
-        return f"rhythm {start} {line} {lanes} offset={int(args.get('offset') or 0)}", None
+        skip = " skip=#{:02x}{:02x}{:02x}".format(*args["skip"]) if "skip" in args else ""
+        return f"rhythm {start} {line} {lanes}{skip} offset={int(args.get('offset') or 0)}", None
     if verb == "wait":
         ms = max(0, min(10_000, int(args.get("ms", 200))))
         return f"wait {ms}", None
@@ -491,6 +493,10 @@ class _SkydiveWireExecutor:
         return app if app is not None and (frame is None or frame.bounds in (None, app.bounds)) else frame
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        if cmd.verb == "follow" and not cmd.args:  # the button must come up, whatever is asked or not allowed just then
+            if isinstance(local := self._local_executor(), win.WindowsExecutor):
+                await asyncio.to_thread(local.stop_following)
+            return ActionResult(command=cmd)
         if cmd.verb == "confirm":
             if self._runtime.cfg.agent.confirm_actions and self._session.mode != "dry-run" and not self._session.asks_first:
                 return ActionResult(command=cmd, ok=False, error=risky.NOT_ASKED)
@@ -511,7 +517,7 @@ class _SkydiveWireExecutor:
 
         Whether it does is seen at its turn, with its window in front. They are asked in between turns, so that other tasks go on."""
         session, runtime = self._session, self._runtime
-        words = self._words()
+        words = "" if cmd.ordered else self._words()  # those are for the next line of the reply
         declined = self._declined if self._declined and self._declined[0] == runtime.goal_at else None
         points = self._points(cmd, frame)
         risk: risky.Risk | None = None
@@ -535,7 +541,9 @@ class _SkydiveWireExecutor:
                 words = declined[1]
             if runtime._state == "early_acting":
                 return risky.WHILE_SPEAKING
-            risk, self._to_ask = now, (0.0, "")
+            risk = now
+            if not cmd.ordered:
+                self._to_ask = 0.0, ""
             return "not yet"
 
         async def do(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -551,7 +559,7 @@ class _SkydiveWireExecutor:
             return done
 
         done = await self._in_turn(cmd, frame, do)
-        if risk is None and not done.ok and done.error != risky.GONE and (again := self.unasked()):  # that is looked for once more
+        if risk is None and not done.ok and done.error != risky.GONE and not cmd.ordered and (again := self.unasked()):  # that is looked for once more
             return replace(done, error=f"{done.error or 'failed'}{again}")
         if risk is None or done.ok:
             return done
@@ -576,14 +584,26 @@ class _SkydiveWireExecutor:
         return [win.map_windows_coords(x, y, frame=shot, primary_bounds=win.get_windows_primary_bounds(), coord_space=self._runtime.cfg.agent.coord_space)
                 for x, y in risky.spots(cmd)]
 
-    def _refusal(self, cmd: ActionCommand, frame: ScreenFrame | None, check: Any) -> str | None:
-        """Why `cmd` must not go to the user's screen now, None = it may."""
+    def _may_press(self, cmd: ActionCommand, spot: tuple[int, int]) -> str | None:
+        """Why `follow` must not press there, where it has found its thing: that may have moved since anything was checked."""
+        def check() -> str | None:
+            risk = self._session.asks_first and risky.look(
+                cmd, [spot], self._session.typed, goal=(self._runtime._current_goal or "").partition(MARK)[0])
+            return risky.MOVED if risk and risk.what else None
+
+        crew = self._session.crew
+        if crew.shares() and crew.room._foreign((self._lead or crew.default).name, crew.room.desk.at(*spot)):
+            return "nothing was pressed: what looks like it is in a window that is not yours"
+        return self._refusal(cmd, [spot], check)
+
+    def _refusal(self, cmd: ActionCommand, points: list[tuple[int, int]], check: Any) -> str | None:
+        """Why `cmd` must not go to the user's screen now, None = it may. `points`: where its mouse goes."""
         asking = self._session.question is not None
-        if (asking or self._session.app_pid) and risky.is_ours(cmd, self._points(cmd, frame), asking=asking):
+        if (asking or self._session.app_pid) and risky.is_ours(cmd, points, asking=asking):
             return risky.OURS if asking else risky.OWN
         agents = self._runtime.agents
         if (cmd.verb not in ("move", "mouse_up") and agents is not None and (viewer := agents.screen.viewer)
-                and risky.in_picture_of(viewer, self._points(cmd, frame))):
+                and risky.in_picture_of(viewer, points)):
             return risky.THEIRS
         return check() if check is not None else None
 
@@ -651,7 +671,7 @@ class _SkydiveWireExecutor:
                         return ActionResult(command=cmd, ok=False, error=f"nothing was typed: {exc}")
                 if verb != "type":  # it may go to another window
                     self._alone.leave()
-        if self._session.on_windows and (why := await asyncio.to_thread(self._refusal, cmd, frame, check)):
+        if self._session.on_windows and (why := await asyncio.to_thread(lambda: self._refusal(cmd, self._points(cmd, frame), check))):
             return ActionResult(command=cmd, ok=False, error=why)
         self._session.undo.began(cmd, frame, self._lead, beside)
         if verb == "open_app":
@@ -670,7 +690,11 @@ class _SkydiveWireExecutor:
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
             return await self._open(cmd, frame)
 
-        if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
+        if verb == "follow" and self._session._resolved_target() != "windows":
+            return ActionResult(command=cmd, ok=False, error="this device cannot follow by itself: use `mouse_down`, `move` and `mouse_up`")
+        if verb not in ("follow", "type", "press", "hotkey", "wait", "done") and isinstance(local := self._local_executor(), win.WindowsExecutor):
+            await asyncio.to_thread(local.stop_following)  # the pointer is needed elsewhere, and the app itself may move it
+        if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up", "follow"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else self._seen(frame)
             if verb in ("stroke", "circle", "ellipse") and not is_android:
@@ -705,6 +729,9 @@ class _SkydiveWireExecutor:
                     )
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
+            if verb == "follow":  # it looks for what the model saw, so not in a later picture
+                use_frame = replace(frame, bounds=use_frame.bounds) if frame and use_frame and frame.bounds is None else frame or use_frame
+                self._local_executor().may_press = functools.partial(self._may_press, cmd)
             return await self._local_executor().execute(cmd, use_frame)
 
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
@@ -966,6 +993,8 @@ class SkydiveAppSession:
         )
         self.crew = TaskCrew(self, Lead("default", self.runtime))
         self.runtime.front_bounds = lambda: self.crew.front_bounds(self.crew.default)
+        self.runtime.played_goes_on = lambda: self.crew.speaks()
+        self.runtime.hears_played = lambda: self.live_on
         self.runtime.own_window = lambda: self.crew.window_of(self.crew.default)
         self.runtime.is_own = lambda window: self.crew.owns(self.crew.default, window)
         self.runtime.on_event(self._on_runtime_event)

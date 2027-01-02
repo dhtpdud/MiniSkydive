@@ -1011,7 +1011,7 @@ def _after_action(monkeypatch, tmp_path, timeline: list[tuple[float, Any]], *, l
         ImageDraw.Draw(im).rectangle((x, 4, x + 6, 10), fill=(130, 130, 130))
         return im
 
-    def thumbnail(_monitor) -> Image.Image:
+    def thumbnail(*_) -> Image.Image:
         im = screen().convert("L")
         time.sleep(0.02)
         return im
@@ -1085,7 +1085,7 @@ def _carry_out(monkeypatch, tmp_path, reply, *, changes=(), fails=(), after=0.05
     """What is done of `reply` (`cut`: which ran out of room), and how the model then sees that reply. A command in `changes` shows something else `after` seconds later."""
     shown: list[tuple[float, int]] = [(0.0, 240)]
 
-    def thumbnail(_monitor=None) -> Image.Image:
+    def thumbnail(*_) -> Image.Image:
         return Image.new("L", (320, 180), [shade for at, shade in shown if time.monotonic() >= at][-1])
 
     async def execute(cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -1175,13 +1175,14 @@ def test_deep_mode_still_waits_for_the_result_of_its_move(monkeypatch, tmp_path)
     assert ran == ["click 10 10"] and "NOT carried out" not in seen and time.monotonic() - t0 >= 0.7
 
 
-def test_several_commands_at_once_only_in_the_fast_mode_on_windows():
+def test_several_commands_at_once_only_on_windows():
     """Elsewhere nothing would notice between them that the screen has changed."""
-    assert "however many they are" in _FAST_OUTPUT and all("exactly one GUI command" in rule for rule in (_ONE_OUTPUT, _DEEP_OUTPUT))
+    assert all("however many they are" in rule for rule in (_FAST_OUTPUT, _DEEP_OUTPUT))
+    assert all("exactly one GUI command" in rule for rule in (_ONE_OUTPUT, _ONE_DEEP_OUTPUT))
     for target in ("macos", "windows", "linux", "android"):
         prompt = build_system_prompt(target)
-        assert ("EXACTLY ONE** executable" in prompt, "What is hard to undo" in prompt) == ((False, True) if target == "windows" else (True, False))
-        assert "you emit ONE GUI command in a reply" in prompt.partition("3. `[MODE: DEEP_ACTION]`")[2]
+        assert ("EXACTLY ONE** executable" in prompt, "ONE GUI command in a reply" in prompt, "What is hard to undo" in prompt) == (
+            (False, False, True) if target == "windows" else (True, True, False))
 
 
 def test_click_waits_in_full_when_the_screen_cannot_be_read(monkeypatch, tmp_path):
@@ -1593,7 +1594,7 @@ from PIL import Image
 
 from skydive_agent.actions.executor import DryRunExecutor
 from skydive_agent.agent.prompts import build_system_prompt
-from skydive_agent.agent.runtime import _DEEP_OUTPUT, _FAST_OUTPUT, _ONE_OUTPUT, SkyDiveRuntime
+from skydive_agent.agent.runtime import _DEEP_OUTPUT, _FAST_OUTPUT, _ONE_DEEP_OUTPUT, _ONE_OUTPUT, SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, ContextConfig, LLMConfig, VADConfig, load_config
 from skydive_agent.context.history_store import HistoryStore
@@ -1803,7 +1804,7 @@ def test_the_prompts_leave_real_time_games_to_the_fast_model():
         prompt = build_system_prompt(target)
         assert "Real-time games are yours" in prompt and "__KEY_HOLD__" not in prompt
         assert ("press KEY [MS]" in prompt) == (target == "windows")  # the others would only tap
-    assert all("real-time game up to 5 `press` lines" in rule for rule in (_FAST_OUTPUT, _DEEP_OUTPUT))
+    assert all("real-time game several lines of `press`, `drag` and `wait`" in rule for rule in (_FAST_OUTPUT, _DEEP_OUTPUT))
 
 
 def test_in_deep_mode_the_planner_picks_every_action_itself(tmp_path):
@@ -2176,3 +2177,26 @@ def test_the_planner_is_never_followed_halfway(tmp_path):
 
     res, ran, sent, errors = _run_with_a_limit(tmp_path / "b", [('click 1 2\ndone "ok"', "stop"), (half, "length")])
     assert res["status"] == "error" and errors == [CUT_OFF_ERROR] and len(sent) == 3 and ran == ["click 1 2", 'done "ok"']
+
+
+@pytest.mark.parametrize(("before", "line", "steers"), [
+    (["press w 900"], "click 5 5", True),
+    (["press w 900", "click 5 5"], "drag 1 1 9 9", True),
+    (["press w 900", "press pagedown"], "click 5 5", False),  # the page has moved since
+    (["press right 600"], "click 5 5", False),  # a slide show, a list, a text
+    (["press space 600"], "click 5 5", False),
+    (["press space 600"], "drag 1 1 9 9", True),
+    (["press w"], "click 5 5", False),
+    ([], "press right 400", True),
+    (["press w 900", "type \"a\""], "click 5 5", False),
+    (["click 5 5"], "press w 400", True),
+    (["click 5 5"], "press backspace 900", False),  # a text, and the click may have brought up a dialog
+    (["click 5 5"], "press delete 600", False),
+    (["press f5 300"], "click 5 5", False),
+    (["press alt 400"], "click 5 5", False),
+])
+def test_who_holds_a_key_steers_something(before, line, steers):
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.agent.runtime import _steers
+
+    assert _steers([parse_action_line(b) for b in before], parse_action_line(line)) is steers

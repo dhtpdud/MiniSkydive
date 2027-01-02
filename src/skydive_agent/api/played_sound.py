@@ -7,14 +7,16 @@ into the microphone and is heard by the app session. What plays on the AI's own 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import math
 import time
 from collections import deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Callable
 
+import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket
 
@@ -35,7 +37,11 @@ _WINDOW = 1024  # bytes: as much as the voice detection looks at at once, so tha
 _WINDOW_S = _WINDOW / 2 / _RATE
 _LONGEST_S = 10.0  # a film or a song may go on without a pause: then it is read in parts
 _KEPT_S = 30.0
+_CHANGED = 0.01  # share of the screen that makes it another picture. A clock, a caret or a small counter changes less
+_SPOKEN_S = 0.5  # so long after the first word it is shown who speaks: a name or a small face that comes up, or a frame around it
 _STILL_S = 0.25  # what was on the screen for less is a step of an animation, and nobody means that
+_SO_FAR_MS, _MORE_MS = 450, 150  # what has been said of a sentence is read for the first time after so long, and then again
+_FED_S = 1.0  # without any sound for so long, such as after headphones were pulled out, nobody is speaking any more
 _NEAR = 2  # so many pictures before and after the one that is meant: "the one before that"
 
 
@@ -43,32 +49,48 @@ class PlayedSpeech:
     """Cuts what is played into sentences, and keeps what was on the screen meanwhile."""
 
     def __init__(self, cfg: VADConfig) -> None:
-        self._vad = make_vad(replace(cfg, sample_rate=_RATE, streaming_partial=False))
+        self._vad = make_vad(replace(
+            cfg, sample_rate=_RATE, streaming_partial=True, partial_min_ms=_SO_FAR_MS, partial_interval_ms=_MORE_MS))
         self._noticed_s = math.ceil(cfg.start_ms / 1000 / _WINDOW_S) * _WINDOW_S  # so long speech goes on before it counts as such
         self._rest = bytearray()
         self._began = 0.0
+        self._fed_at = 0.0
+        self._so_far: bytes | None = None  # the sound of a sentence that goes on, if there is more of it
+        self._early: asyncio.Task[None] | None = None
         self._pictures: deque[ScreenFrame] = deque()
+        self._same: deque[ScreenFrame] = deque()  # the same pictures, with little in them that has changed since
+        self._small: np.ndarray | None = None  # the last of `_pictures`
 
     @property
     def goes_on(self) -> bool:
         """Whether somebody is speaking just now."""
-        return self._vad.in_speech
+        return self._vad.in_speech and time.monotonic() - self._fed_at < _FED_S
 
     def reset(self) -> None:
         self._vad.reset()
         self._rest.clear()
         self._pictures.clear()
+        self._same.clear()
 
-    def see(self, at: float, jpeg: bytes, bounds: tuple[int, int, int, int] | None = None) -> None:
-        """The screen, or the monitor with these bounds, looks like this from `at` on."""
+    def see(self, at: float, jpeg: bytes, bounds: tuple[int, int, int, int] | None = None) -> ScreenFrame | None:
+        """The screen, or the monitor with these bounds, looks like this from `at` on. Returns the picture if it is clearly another one."""
         with Image.open(io.BytesIO(jpeg)) as image:
             picture = ScreenFrame(jpeg, *image.size, ts=at, bounds=bounds)
-        self._pictures.append(picture)
-        while len(self._pictures) > 1 and self._pictures[1].ts < picture.ts - _KEPT_S:
-            self._pictures.popleft()
+            small = np.asarray(image.convert("L").resize((64, 36)), np.int16)
+        last = self._pictures[-1] if self._pictures else None
+        if last and last.bounds == bounds and np.mean(np.abs(small - self._small) >= 14) < _CHANGED:
+            self._same.append(picture)
+        else:
+            self._small = small
+            self._pictures.append(picture)
+        for kept in (self._pictures, self._same):
+            while len(kept) > 1 and kept[1].ts < picture.ts - _KEPT_S:
+                kept.popleft()
+        return picture if self._pictures[-1] is picture else None
 
     def hear(self, at: float, pcm: bytes) -> list[tuple[float, bytes]]:
         """This was played from `at` on. Returns the sentences that are over now: when each began, and its sound."""
+        self._so_far, self._fed_at = None, time.monotonic()
         self._rest += pcm
         end = at + len(pcm) / 2 / _RATE
         over = []
@@ -82,13 +104,28 @@ class PlayedSpeech:
             if self._vad.in_speech and now - self._began > _LONGEST_S:
                 events += self._vad.flush()
             over += [(self._began, ev.pcm) for ev in events if ev.kind == "speech_end"]
+            self._so_far = next((ev.pcm for ev in reversed(events) if ev.kind == "speech_partial"), None if over else self._so_far)
         return over
 
+    def read_early(self, words: Words, tell: Callable[[str, float], None]) -> None:
+        """Let `tell` know what has been said of the sentence that goes on. What comes while that is being recognized is left out."""
+        async def read(began: float, sound: bytes) -> None:
+            with contextlib.suppress(Exception):  # the whole sentence is read later, and that says what is wrong
+                if said := await words.read(sound):
+                    tell(said, began)
+
+        if self._so_far and (self._early is None or self._early.done()):
+            self._early = asyncio.create_task(read(self._began, self._so_far))
+
     def around(self, moment: float) -> list[ScreenFrame]:
-        """What was on the screen at that moment, with the pictures before and after it, oldest first."""
+        """What was on the screen when somebody began to speak at that moment, with the pictures before and after it, oldest first."""
         shown = list(self._pictures)
         then = sum(picture.ts <= moment for picture in shown) - 1  # -1: the first one came later
         still = [i for i, picture in enumerate(shown) if i == len(shown) - 1 or shown[i + 1].ts - picture.ts >= _STILL_S]
+        if then >= 0:
+            until = min(moment + _SPOKEN_S, shown[then + 1].ts if then + 1 < len(shown) else math.inf)
+            if same := [picture for picture in self._same if shown[then].ts < picture.ts < until]:
+                shown[then] = replace(same[-1], ts=min(same[-1].ts, moment))
         near = [*[i for i in still if i < then][-_NEAR:], *([then] if then >= 0 else []), *[i for i in still if i > then][:_NEAR]]
         return [shown[i] for i in near]
 
@@ -126,9 +163,14 @@ class Words:
         return " / ".join(reversed(readings.values()))
 
 
-async def sentences(speech: PlayedSpeech, words: Words, at: float, pcm: bytes) -> AsyncIterator[tuple[str, float, list[ScreenFrame]]]:
-    """This was played from `at` on. What was said in the sentences that are over now, when each began, and the screen around then."""
-    for began, sound in speech.hear(at, pcm):
+async def sentences(speech: PlayedSpeech, words: Words, at: float, pcm: bytes,
+                    overhears: Callable[[str, float], None] | None = None) -> AsyncIterator[tuple[str, float, list[ScreenFrame]]]:
+    """This was played from `at` on. What was said in the sentences that are over now, when each began, and the screen around then.
+    `overhears` is told of a sentence already while it goes on."""
+    over = speech.hear(at, pcm)
+    if overhears:
+        speech.read_early(words, overhears)
+    for began, sound in over:
         started = time.perf_counter()
         try:
             said = await words.read(sound)
@@ -155,11 +197,11 @@ async def serve(ws: WebSocket, session: SkydiveAppSession) -> None:
         while True:
             if asked != (wanted := session.live_on and session.crew.reads_played):  # muted, it hears nothing at all
                 asked = wanted
-                if asked:
-                    speech.reset()
+                speech.reset()
                 await ws.send_text(json.dumps({"listen": asked}))
             await asyncio.sleep(0.1)
 
+    session.crew.speaks = lambda: speech.goes_on
     asking = asyncio.create_task(ask())
     try:
         while (msg := await ws.receive())["type"] != "websocket.disconnect":
@@ -176,8 +218,9 @@ async def serve(ws: WebSocket, session: SkydiveAppSession) -> None:
             if kind == PICTURE:
                 speech.see(at, payload, bounds)
             elif kind == SOUND and len(payload) % 2 == 0:
-                async for said, began, pictures in sentences(speech, words, at, payload):
+                async for said, began, pictures in sentences(speech, words, at, payload, session.crew.overhears):
                     await session.crew.hear_played(said, began, pictures)
     finally:
+        speech.reset()
         asking.cancel()
         await asyncio.gather(asking, return_exceptions=True)

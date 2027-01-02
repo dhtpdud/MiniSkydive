@@ -113,7 +113,10 @@ class _Desk:
 
 
 class _Hands:
-    coord_space = "pixel"
+    coord_space, follows = "pixel", False
+
+    def stop_following(self):
+        self.follows = False
 
     def __init__(self, desk):
         self.desk, self.done, self.busy = desk, [], False
@@ -149,6 +152,34 @@ def _cmd(verb, **args):
 
 
 FRAME = ScreenFrame(b"", *SIZE)
+
+
+def test_to_let_go_stops_only_what_one_follows_itself():
+    async def run():
+        _desk, hands, room = _room()
+        hands.follows, room._busy, room._whose = True, True, "a"  # a has pressed just now, and its turn is not over
+        off = asyncio.create_task(room.act("b", _cmd("follow"), None))
+        await asyncio.sleep(0.05)
+        assert hands.follows
+        off.cancel()
+        room._whose = "b"
+        off = asyncio.create_task(room.act("b", _cmd("follow"), None))
+        await asyncio.sleep(0.05)
+        assert not hands.follows
+        off.cancel()
+        await asyncio.gather(off, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_a_helper_looks_for_a_way_only_where_there_was_something_to_learn(monkeypatch):
+    settled = []
+    monkeypatch.setattr(SkyDiveRuntime, "_settle_routes", lambda self, goal, *_: settled.append(goal))
+    for goal, used, ok in (("a page was read", False, True), ("its screen was used", True, True), ("something failed", False, False)):
+        helper = _Helper.__new__(_Helper)
+        helper._route_in_use, helper._hands = None, SimpleNamespace(used_screen=used)
+        helper._settle_routes(goal, "completed", [{"actions": [{"ok": ok}], "reflection": None}])
+    assert settled == ["its screen was used", "something failed"]
 
 
 def test_agents_act_one_at_a_time_each_in_its_own_window():
@@ -474,6 +505,54 @@ def _owner(tmp_path, plan, mode="normal"):
     rt = SkyDiveRuntime(cfg, llm=_LLM(plan), asr=MockASR(), executor=_Nothing())
     rt.update_frame(_jpeg(), *SIZE)
     return rt
+
+
+class _Learner(_LLM):
+    """Presses a few keys, and says afterwards how the thing is operated."""
+
+    def for_session(self, _sid, _cfg=None):
+        return _Learner(self.plan, self.said)
+
+    async def stream_fast_action(self, messages):
+        self.said.append("\n".join(str(m["content"]) for m in messages[1:]))
+        self.turn += 1
+        yield {1: 'open_url "example.com"', 2: "press e 1000", 3: "press s 1500", 4: "press space"}.get(self.turn, 'done "ok"') + "\n"
+
+    async def reflect_low_thinking(self, messages):
+        if "Write down the way that worked" in str(messages[-1]["content"]):
+            await asyncio.sleep(0.2)
+            return LLMCallResult(content=json.dumps({"task": "로봇 팔", "steps": "E first, or the claws never fit"}), elapsed_ms=1.0)
+        return await super().reflect_low_thinking(messages)
+
+
+@pytest.mark.parametrize("remembers", [True, False])
+def test_what_one_helper_had_to_find_out_the_next_one_is_told(tmp_path, monkeypatch, remembers):
+    monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
+    monkeypatch.setenv("SKYDIVE_TASK_ROUTES", str(tmp_path / "routes.jsonl"))
+    monkeypatch.setenv("SKYDIVE_NOTES_DIR", str(tmp_path / "notes"))
+
+    async def run():
+        rt, screen, got = _owner(tmp_path, ""), _Screen(), asyncio.Queue()
+        llm = rt.llm = _Learner("")
+        rt._keeps_routes = remembers
+        crew = rt.agents = AgentTeam(screen, _NoWeb(), rt, lambda *report: got.put(report))
+        await crew.order("로봇 팔을 움직여줘", ["로봇 팔을 움직인다"])
+        await asyncio.wait_for(got.get(), 20)
+        assert not (tmp_path / "routes.jsonl").exists()  # the report came first
+        while crew._leaving:
+            await asyncio.sleep(0.01)
+        assert not any("TASK ROUTES" in said for said in llm.said)
+        whole = max(llm.said, key=len)
+        assert whole.count("Nobody watches") == 1 and whole.count("Your job: ") >= 4  # what holds for every job is said once, the job each time
+        seen = len(llm.said)
+        await crew.order("로봇 팔을 또 움직여줘", ["로봇 팔을 또 움직인다"])
+        await asyncio.wait_for(got.get(), 20)
+        assert ("#1 로봇 팔: E first, or the claws never fit" in llm.said[seen]) == remembers
+        while crew._leaving:
+            await asyncio.sleep(0.01)
+        await rt.aclose()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("mode", ["normal", "deep"])

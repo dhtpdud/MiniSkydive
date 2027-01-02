@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Coroutine
@@ -36,6 +37,8 @@ _SPARE_S = 600.0  # a spare holds about 200 MB
 # request is stuck: on 2027-01-01, 99 % of 641 began to answer within 9 s, one took 47 s, one 196 s, and one said nothing in 60 s.
 # shortcut: a version that prints nothing while the model thinks is asked twice at high effort; the second time it may take as long as it needs
 _STUCK_S = 20.0
+# The first event of the reply itself. On 2027-01-02, 99.5 % of 2,887 requests had it within 3.3 s, the slowest within 7 s, and 2 never
+_BEGINS_S = 8.0
 
 # It is used to having tools, and `_pack` shows it the replies of both modes, the planner's JSON and the command lines
 _NO_TOOLS = (
@@ -70,18 +73,19 @@ def _pack(messages: list[dict[str, Any]]) -> bytes:
 
 
 async def _events(
-    proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool, patience: float | None = None
+    proc: asyncio.subprocess.Process, read_s: float | None, streaming: bool, patience: float | None = None, begins_s: float | None = None
 ) -> AsyncIterator[dict[str, Any]]:
     """The API's stream events, and last the CLI's own `result` or `control_response`.
 
     `patience`: instead of `read_s` for as long as nothing of the reply can have been used, so that it can be asked for again.
+    `begins_s`: the same until it begins.
     """
     patience = patience or read_s
     assert proc.stdout
-    spoke = False
+    spoke = begun = False
     while True:
         try:
-            line = await asyncio.wait_for(proc.stdout.readline(), patience)
+            line = await asyncio.wait_for(proc.stdout.readline(), patience if begun else begins_s or patience)
         except TimeoutError:
             raise httpx.ReadTimeout("Claude Code did not answer in time") from None
         if not line:
@@ -95,6 +99,7 @@ async def _events(
             raise httpx.RemoteProtocolError("Claude Code lost the connection in the middle of a reply")
         spoke = spoke or bool((event.get("delta") or {}).get("text"))
         if event:
+            begun = True
             if streaming and spoke:
                 patience = read_s
             yield event
@@ -138,6 +143,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         self._starting: set[Key] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._dir: tempfile.TemporaryDirectory[str] | None = None
+        self._begins_s = _BEGINS_S
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/models":
@@ -164,13 +170,16 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
         while True:
             patience = tries.pop(0)
             proc = await self._take(key)
-            events = _events(proc, read_s, body["stream"], patience)
+            events = _events(proc, read_s, body["stream"], patience, min(self._begins_s, patience) if tries and patience else None)
             try:
                 assert proc.stdin
                 with suppress(ConnectionError):  # it already gave up; what it printed says why
                     proc.stdin.write(_pack(body["messages"]))
                     await proc.stdin.drain()
+                sent = time.monotonic()
                 head = [await anext(events)]
+                if time.monotonic() - sent > _BEGINS_S:  # so this line is that slow, and the next one would only be sent twice as well
+                    self._begins_s = _STUCK_S
                 # Nothing can be carried out before its first words, so until then it may be asked again
                 while head[-1]["type"] != "result" and not (body["stream"] and (head[-1].get("delta") or {}).get("text")):
                     head.append(await anext(events))
@@ -179,7 +188,7 @@ class ClaudeCodeTransport(httpx.AsyncBaseTransport):
                 self.finish(proc, kill=True)
                 if not tries or not isinstance(exc, httpx.ReadTimeout):
                     raise
-                print(f"[CLAUDE CODE] Nothing for {patience:.0f} s, so it is asked again", flush=True)
+                print("[CLAUDE CODE] Nothing more has come, so it is asked again", flush=True)
         event = head[-1]
         if body["stream"] and len(head) > 1:
             return httpx.Response(200, stream=_Reply(self, proc, head, events))

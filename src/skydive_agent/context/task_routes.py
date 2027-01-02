@@ -17,7 +17,7 @@ from typing import Any, Callable
 from ..config import _default_user_data_dir
 
 _MAX_TASK_CHARS = 80
-_MAX_STEPS_CHARS = 300
+_MAX_STEPS_CHARS = 600
 
 
 def _path() -> Path:

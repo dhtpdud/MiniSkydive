@@ -7,15 +7,17 @@ That one opens when the first of them needs it, and stays closed otherwise.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 import io
 import re
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine
 from urllib.parse import urlsplit
 
 from PIL import Image
@@ -28,6 +30,7 @@ from ..agent_screen.browser import SIZE, BrowserError, HiddenBrowser, SiteRefuse
 from ..config import AppConfig, ModeProfile
 from ..context.history_store import HistoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+from .asking import Look, News
 from .runtime import _OVERLAY_VERBS, SkyDiveRuntime
 
 if TYPE_CHECKING:
@@ -72,7 +75,13 @@ class _Hands:
         self.notes: list[str] = []  # what the next picture does not show
         self.job = ""
         self.hear: Callable[[str, float, list[ScreenFrame]], None] = lambda *_: None  # what the programs there have said
+        self.passed: deque[ScreenFrame] = deque(maxlen=24)  # what the screen has looked like since the last step, one clearly unlike the other
+        self.changed_at = 0.0  # when it last changed at all
+        self.turned_at = 0.0  # when something new last came up
+        self.news = News()
         self._listening: asyncio.Task[None] | None = None
+        self.goes_on: Callable[[], bool] = lambda: False  # whether they are speaking just now
+        self.overhears: Callable[[], Callable[[str, float], None] | None] = lambda: None  # takes the words of a sentence that is not over
 
     @property
     def asks_first(self) -> bool:
@@ -97,15 +106,29 @@ class _Hands:
 
         try:
             speech = await asyncio.to_thread(PlayedSpeech, self._team._owner.cfg.vad)
+            self.goes_on = lambda: self._place == "screen" and speech.goes_on
             async for kind, at, data in self._team.screen.listen(self._name, hide_secrets=self._team.hide_secrets):
                 if kind == "picture":
-                    speech.see(at, data)
+                    self.changed_at = at
+                    if self.news.see(at, data):
+                        self.turned_at = at
+                    if (picture := speech.see(at, data)) and self._place == "screen":
+                        self.passed.append(picture)
                     continue
-                async for heard in sentences(speech, self._team.words, at, data):
+                async for heard in sentences(speech, self._team.words, at, data, self.overhears() if self._place == "screen" else None):
                     if self._place == "screen":
                         self.hear(*heard)
         except Exception as exc:  # it works on without hearing anything
             print(f"[PLAYED] {self._name} hears nothing: {exc}", flush=True)
+
+    @property
+    def on_screen(self) -> bool:
+        """Whether it works on the AI's own screen now, and not in the hidden browser, which nobody listens to."""
+        return self._place == "screen"
+
+    @property
+    def used_screen(self) -> bool:
+        return bool(self._apps)
 
     async def close(self) -> None:
         if self._listening is not None:
@@ -133,6 +156,7 @@ class _Hands:
         done = await self._team.screen.call(
             "act", takes_s=MAX_PLAY_S if cmd.verb == "rhythm" else 0.0, agent=self._name, verb=cmd.verb, args=cmd.args, raw=cmd.raw, coord_space=self._coord_space,
             width=frame.width if frame else 0, height=frame.height if frame else 0, job=self.job if self.asks_first else None,
+            **({"seen": base64.b64encode(frame.jpeg_bytes).decode("ascii")} if cmd.verb == "follow" and frame else {}),
         )
         return None if done.get("ok") else str(done.get("error"))
 
@@ -199,10 +223,13 @@ def config_of(owner: SkyDiveRuntime, mode: ModeProfile | None) -> AppConfig:
 class _Helper(SkyDiveRuntime):
     """The usual brain, but with its eyes and hands out of the user's sight."""
 
+    _misses_small = False
+
     def __init__(self, owner: SkyDiveRuntime, team: AgentTeam, name: str, mode: ModeProfile | None) -> None:
         cfg = config_of(owner, mode)
         cfg.agent.device_target = "windows"
         cfg.agent.read_controls = False  # those are the windows of the user's screen
+        cfg.context.keep_initial_frame = True  # `_ORDER` is only in the first message
         cfg.agent.post_action_settle_ms = max(_SETTLE_MS, cfg.agent.post_action_settle_ms)
         self._team = team
         # One level down, where the desktop's memory does not look for earlier sessions
@@ -219,10 +246,25 @@ class _Helper(SkyDiveRuntime):
         )
         self.share_budget(owner.budget)
         self._hands.hear = self.hear_played
+        self._hands.overhears = lambda: self.overhears
+        self.played_goes_on = lambda: self._hands.goes_on()
+        self.hears_played = lambda: self._hands.on_screen
 
     async def aclose(self) -> None:
         await self._hands.close()
         await super().aclose()
+
+    def _settle_routes(self, goal: str, status: str, steps: list[dict[str, Any]]) -> None:
+        """A page that was looked up without any trouble teaches nothing, and writing it down costs an answer."""
+        if self._route_in_use or self._hands.used_screen or any(not a["ok"] for s in steps for a in s["actions"]):
+            super()._settle_routes(goal, status, steps)
+
+    async def learn(self) -> None:
+        """Leave once it has written down how the job was done."""
+        await self._hands.close()
+        if self._route_tasks:
+            await asyncio.wait(self._route_tasks, timeout=60)
+        await self.aclose()
 
     async def _look(self, _seq: int = 0) -> ScreenFrame:
         frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
@@ -230,24 +272,59 @@ class _Helper(SkyDiveRuntime):
         self._hands.notes.clear()
         return frame
 
+    _MOTION_EDGE = 960  # as they come: what shows only for a moment may be small
+
+    def _drain_live_frames(self, *, label: str, min_ts: float | None = None) -> list[ScreenFrame]:
+        """After a `wait`, also what came up and went during it. It is not known any earlier, or it would end the `wait`."""
+        latest, passed = self._latest_frame, self._hands.passed
+        while passed and (latest is None or passed[0].ts <= latest.ts):  # one after it would be the last picture that the model gets, and is smaller
+            self._live_stream_frames.append(passed.popleft())
+        drained = super()._drain_live_frames(label=label, min_ts=min_ts)
+        self._latest_frame = latest or self._latest_frame  # positions count on the picture that it took itself
+        return drained
+
+    def _passed(self) -> list[ScreenFrame]:
+        return list(self._hands.passed)
+
+    def _changed_at(self) -> float:
+        return self._hands.changed_at
+
+    def _turned_at(self) -> float | None:
+        return self._hands.turned_at if self._hands.on_screen else None
+
+    def _turned(self, look: Look, settled: bool) -> float | None:
+        at = self._turned_at()
+        # What an order has done meanwhile is only told with the next step, so nobody is asked before that: it might be done twice
+        if at is None or not look.picture or self.standing.sees_to_it or self.standing.untold:
+            return None
+        since = look.picture.ts
+        if settled and (changed := self._changed_at()) > since:
+            at, since = changed, time.time() - (time.perf_counter() - self._acted_at)
+        return time.time() - at if at > look.picture.ts and self._hands.news.differs(look.picture.jpeg_bytes, since) else None
+
     async def work(self, job: str) -> dict:
         self._hands.job = job
+        self.job = job if self._team._owner._keeps_routes else None
         self._store_captured_frame(await self._look(), "initial")
         order = _ORDER.format(folder=self.history.session_dir.resolve(), apps=_APPS if self._team.apps else _NO_APPS)
+        self._told_once = order.removesuffix("Your job: ")
         return await self.submit_text(order + job, source="planner")
 
     # What the runtime would otherwise do on the user's own screen
     async def _wait_for_click_result(self, before: Image.Image | None = None) -> None:
-        await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+        await asyncio.sleep(self._acted_at + self.cfg.agent.post_action_settle_ms / 1000.0 - time.perf_counter())
 
     def _at_click(self, looked: Image.Image | None = None) -> None:
         return None
 
-    async def _glance(self) -> Image.Image | None:
+    async def _glance(self, mode: str = "L") -> Image.Image | None:
         with contextlib.suppress(Exception):
             frame = await self._hands.look(self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
-            return Image.open(io.BytesIO(frame.jpeg_bytes)).convert("L")
+            return Image.open(io.BytesIO(frame.jpeg_bytes)).convert(mode)
         return None
+
+    async def _look_closely(self) -> Image.Image | None:
+        return await self._glance("RGB")
 
     async def _capture_after_wait(self, label: str) -> ScreenFrame | None:
         frame, _fresh = await self._capture_post_action_frame(label, fresh_after=0.0)
@@ -519,10 +596,11 @@ class AgentTeam:
                 finally:
                     if helper is not None:
                         self.helpers.discard(helper)
-                        await helper.aclose()
-                    leaving = asyncio.create_task(self._leave(name))  # may have to wait for its turn, which Stop must not
-                    self._leaving.add(leaving)
-                    leaving.add_done_callback(self._leaving.discard)
+                        if helper._route_tasks:  # the report need not wait for that
+                            self._later(helper.learn())
+                        else:
+                            await helper.aclose()
+                    self._later(self._leave(name))  # may have to wait for its turn, which Stop must not
         except asyncio.CancelledError:
             if not job.dropped:
                 raise
@@ -534,6 +612,11 @@ class AgentTeam:
         # On one line, so that nothing a web page says can pass for an entry of its own in the history
         text = " ".join(" / ".join(dict.fromkeys(filter(None, said))).split())
         return f"({outcome}) {' '.join(job.text.split())} => {text[:4000] or 'no report'}"
+
+    def _later(self, work: Coroutine[Any, Any, None]) -> None:
+        leaving = asyncio.create_task(work)
+        self._leaving.add(leaving)
+        leaving.add_done_callback(self._leaving.discard)
 
     async def _leave(self, name: str) -> None:
         try:

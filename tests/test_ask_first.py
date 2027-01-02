@@ -774,6 +774,35 @@ def test_the_model_can_ask_about_anything_by_itself(app, pc):
     asyncio.run(run())
 
 
+def test_the_question_is_not_for_what_was_ordered_before(app, pc):
+    """`every` and `when` go on by themselves, and may come in between."""
+    async def run():
+        pc.at, pc.focus = control("button", "차단"), None
+        ordered = replace(parse_action_line("press a"), ordered=True)
+        await do(app, 'confirm "민수를 차단할까요?"')
+        assert (await app._wire_executor.execute(ordered, app.latest_app_frame)).ok and app.question is None
+        task, question = await asked(app)
+        assert question["question"] == "민수를 차단할까요?"
+        await client(app, "confirm.reply", confirm_id=question["confirm_id"], approved=False)
+        assert (await task).error == risky.NO
+
+    asyncio.run(run())
+
+
+def test_what_is_followed_is_let_go_without_a_question_and_looked_at_where_it_is_found(app, pc, monkeypatch):
+    let_go = []
+    monkeypatch.setattr(skydive_session.win.WindowsExecutor, "stop_following", lambda self: let_go.append(1))
+
+    async def run():
+        assert (await do(app, "follow off")).ok and let_go and app.ws.of("confirm.request") == [] and app.carried == []
+        cmd = parse_action_line("follow 50 50")
+        assert app._wire_executor._may_press(cmd, (5, 5)) == risky.MOVED  # the thing has gone to where "보내기" is
+        pc.at = control("image", "card")
+        assert app._wire_executor._may_press(cmd, (5, 5)) is None
+
+    asyncio.run(run())
+
+
 def test_what_the_model_asks_about_is_also_typed_or_opened(app, pc, monkeypatch):
     opened = []
 
@@ -1022,6 +1051,8 @@ def test_one_task_asks_while_another_goes_on(tmp_path, monkeypatch, pc):
         def click(lead, x):
             return asyncio.create_task(lead.runtime.executor.execute(parse_action_line(f"click {x} 100"), world.desk.picture()))
 
+        finds = leads[0].runtime.executor._may_press
+        assert "not yours" in finds(parse_action_line("follow 50 50"), (300, 100)) and finds(parse_action_line("follow 50 50"), (50, 250)) == risky.MOVED
         sending = click(leads[0], 100)
         await world.until(lambda: world.question is not None)
         for _ in range(3):

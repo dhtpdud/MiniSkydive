@@ -7,13 +7,14 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from skydive_agent.actions import rhythm, windows_executor
+from skydive_agent.actions import rhythm, windows_executor, windows_rhythm
 from skydive_agent.actions.parser import parse_action_line
-from skydive_agent.actions.rhythm import LaneReader, play_lanes
+from skydive_agent.actions.rhythm import LaneReader, like, play_lanes
 from skydive_agent.actions.windows_executor import WindowsExecutor
 from skydive_agent.agent.prompts import build_system_prompt
 from skydive_agent.api.skydive_session import translate_command_to_skydive
@@ -113,6 +114,198 @@ def test_a_hard_song_is_played_from_the_pixels_alone(lanes, per_s, speeds, scree
     assert len(errors) > 60
     usual = np.median(errors)  # how old the picture is, which `offset` can make up for
     assert abs(usual) < 0.01 and np.percentile(np.abs(errors - usual), 99) < 0.012
+
+
+class Duet(Song):
+    """A partner plays notes of his own colour, and lines across all lanes then ask for the same keys again."""
+
+    def __init__(self, notes, his, colour, lines, lanes, speed):
+        super().__init__(notes, lanes, [(0, speed)])
+        self.his, self.colour, self.lines = his, np.array(colour, float), lines
+
+    def draw(self, t):
+        img = super().draw(t)
+        here = self.way(t)
+        for lane, start, end in self.his if t >= 1.0 else ():
+            front, back = int(self.way(start) - here), int(self.way(end) - here)
+            if end > start and back + NOTE > 0:
+                img[max(0, front):back + NOTE, lane] = self.colour * 0.6
+            img[max(0, front):max(0, front + NOTE), lane] = self.colour
+        for line in self.lines if t >= 1.0 else ():
+            if 0 <= (y := int(self.way(line) - here)) < ROWS:
+                img[y:y + 3] = 250
+        return img
+
+
+class Words(Duet):
+    """A word of two strokes rises from every key that is hit."""
+
+    hits = ()
+
+    def draw(self, t):
+        img = super().draw(t)
+        for lane, since in self.hits:
+            if 0 <= t - since < 0.45:
+                low = int(90 + 180 * (t - since))
+                for stroke in (low, low + 22):
+                    img[stroke:stroke + 11, lane] = 250 - 500 * (t - since)
+        return img
+
+    def key(self, t, lane, press):
+        super().key(t, lane, press)
+        if press:
+            self.hits = [*self.hits, (lane, t)]
+
+
+def _played(song, reader, secs, lit=(0, 0, 0), uneven=None):
+    """Lane, press and release of all keys. `lit`: a held key also lights its whole lane, without fading out.
+
+    `uneven`: random numbers for pictures that are lost or come a little earlier or later than they say.
+    """
+    got, down, lost = [], {}, 0
+    for ms in range(secs * 1000):
+        if ms % 50 in (0, 17, 33) and uneven and ms > 2000:
+            if ms >= lost:
+                reader.see((ms + uneven.uniform(-4, 4)) / 1000, song.draw(ms / 1000))
+                lost = ms + uneven.choice([0, 30, 60, 120], p=[0.8, 0.1, 0.06, 0.04])
+        elif ms % 50 in (0, 17, 33):
+            picture = song.draw(ms / 1000)
+            for lane in down:
+                picture[:, lane] = np.maximum(picture[:, lane], lit)
+            reader.see(ms / 1000, picture)
+        for lane, press in reader.due(ms / 1000):
+            song.key(ms / 1000, lane, press)
+            if press:
+                down[lane] = ms / 1000
+            else:
+                got.append((lane, down.pop(lane), ms / 1000))
+    assert not down
+    return sorted(got)
+
+
+def _judge(got, want):
+    assert [lane for lane, *_ in got] == [lane for lane, *_ in want]
+    for (_, start, end), (_, press, up) in zip(want, got):
+        assert abs(press - start) < 0.03 and (end == start or abs(up - end) < 0.08)
+
+
+@pytest.mark.parametrize(
+    ("skip", "colour", "mine", "speed"),
+    [((255, 165, 0), (255, 180, 60), (0, 1, 3), 600), ((255, 255, 255), (235, 235, 235), (1, 2, 5), 1200)],
+)
+def test_a_partners_notes_are_not_played_but_repeated_when_lines_ask_for_them(skip, colour, mine, speed):
+    a, b, c = mine
+    phrase = [(2, 0, 0), (4, 0.5, 0.5), (0, 0.5, 0.5), (3, 0.75, 1.1), (4, 1.5, 1.5), (5, 1.75, 1.75)]  # the second and third at once
+    own = [(a, 2.6, 2.6), (b, 2.85, 3.3), (c, 3.5, 3.5), (a, 9.1, 9.1), (c, 9.5, 9.5)]
+    his = [(4, 2.6, 2.6), (c, 3.25, 3.25), *((lane, 4.5 + start, 4.5 + end) for lane, start, end in phrase), (b, 9.1, 9.1)]
+    asks = [6.7 + start for start in (0, 0.5, 0.75, 1.5, 1.75)]  # the bar lines of the song come all the time and ask for nothing
+    want = sorted(own + [(lane, 6.7 + start, 6.7 + end) for lane, start, end in phrase])
+
+    _judge(_played(Duet(own, his, colour, asks, 6, speed), LaneReader(6, ROWS, skip), 10), want)
+
+
+def _song_of_two(kind=Duet, speed=300):
+    """All notes and echoes of a longer duet, in which the partner also plays once between the player's notes and his phrase."""
+    phrase = [(2, 0, 0), (4, 0.3, 0.3), (0, 0.6, 1.0), (3, 1.2, 1.2), (4, 1.5, 1.5), (2, 1.7, 1.7)]
+    own, his, asks, want = [], [], [], []
+    for at in (2.6, 8.6):
+        own += [(lane, at + start, at + end) for lane, start, end in ((0, 0, 0), (1, 0.25, 0.7), (3, 0.9, 0.9))]
+        his += [(5, at + 1.3, at + 1.3), *((lane, at + 1.9 + start, at + 1.9 + end) for lane, start, end in phrase)]
+        asks += [at + 3.9 + start for _, start, _ in phrase]
+        want += [(lane, at + 3.9 + start, at + 3.9 + end) for lane, start, end in phrase]
+    return kind(own, his, (255, 180, 60), asks, 6, speed), sorted(own + want)
+
+
+def _wrong(got, want):
+    """How many keys were missed, and how many were pressed for nothing."""
+    left = list(got)
+    for lane, start, _ in want:
+        if hit := next((key for key in left if key[0] == lane and abs(key[1] - start) < 0.06), None):
+            left.remove(hit)
+    return len(want) - (len(got) - len(left)), len(left)
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_pictures_that_come_unevenly_do_not_put_a_duet_out_of_step(seed):
+    song, want = _song_of_two()
+    assert _wrong(_played(song, LaneReader(6, ROWS, (255, 165, 0)), 15, uneven=np.random.default_rng(seed)), want) == (0, 0)
+
+
+def test_words_that_rise_from_the_line_are_no_notes():
+    song, want = _song_of_two(Words, 350)
+    assert _wrong(_played(song, LaneReader(6, ROWS, (255, 165, 0)), 15), want) == (0, 0)
+
+
+def test_whose_a_note_is_shows_in_what_is_lit():
+    reader, lane = LaneReader(1, ROWS, (255, 165, 0)), np.full((880, 1, 3), 18.0)
+    film = lane + 10 * np.sin(np.arange(880) / 60)[:, None, None]
+    film[100:128] = (255, 180, 60)
+    assert reader._look(film, film - lane, 0, 100, 880) > 0.9  # its back was not found, as the lane behind it moves
+    long = lane.copy()
+    long[100:128], long[128:600] = 245, (115, 74, 0)
+    assert reader._look(long, long - lane, 0, 100, 600) > 0.9  # a white head, and a dim body in his colour
+
+
+def test_a_wrong_speed_is_found_out():
+    song, want = _song_of_two()
+    reader = LaneReader(6, ROWS, (255, 165, 0))
+    see = reader.see
+
+    def misled(now, strip):
+        if now < 1.7:  # as the menu that the song was started from may have it
+            reader.speed, reader._fit_at = 2400.0, now
+        see(now, strip)
+
+    reader.see = misled
+    late = [note for note in want if note[1] > 6]
+    got = [key for key in _played(song, reader, 15) if key[1] > 6]
+    assert _wrong(got, late) == (0, 0)
+
+
+def test_keys_come_up_in_an_even_light_and_dim_notes_beside_bright_ones_count():
+    bright = [(0, 2.6, 3.6), (3, 2.8, 2.8), (3, 3.2, 4.1), (0, 3.8, 3.8), (3, 4.3, 4.3)]  # the long ones are longer than the lanes
+    dim = [(1, 2.8, 2.8), (2, 3.2, 3.2), (1, 3.8, 3.8), (2, 4.3, 4.3)]
+    song = Duet(bright, dim, (70, 50, 120), (), 4, 1600)
+    _judge(_played(song, LaneReader(4, ROWS), 6, lit=(70, 106, 128)), sorted(bright + dim))
+
+
+def test_a_colour_is_known_by_its_name():
+    def called(colour, name, lane=(18, 18, 24)):
+        return like(np.array([colour]), name, np.array([lane])) > 0.5
+
+    orange, green, white, grey, black = (255, 165, 0), (0, 128, 0), (255, 255, 255), (128, 128, 128), (0, 0, 0)
+    assert all(called(c, orange) for c in [(255, 180, 60), (249, 115, 22), (150, 90, 20)])  # as games draw it, and dimmed
+    assert not any(called(c, orange) for c in [(234, 255, 60), (80, 200, 255), (240, 240, 240), (255, 60, 90)])
+    assert called((60, 220, 130), green) and not called((60, 200, 255), green)
+    assert called((240, 240, 245), white) and called((170, 168, 180), white)  # the dimmed body of a white note
+    assert not called((255, 210, 60), white) and not called((90, 90, 95), white)
+    assert called((120, 125, 130), grey) and not called((250, 250, 250), grey)
+    assert called((30, 30, 32), black, lane=(235, 235, 240)) and not called((200, 30, 32), black, lane=(235, 235, 240))
+
+
+@pytest.mark.parametrize(("start", "line"), [(100, 300), (300, 100)])
+def test_the_lanes_are_read_from_the_line_outwards_in_rgb(monkeypatch, start, line):
+    screen = np.zeros((400, 200, 4), np.uint8)
+    screen[line - 1 if line > start else line, 48:53] = (10, 20, 30, 0)  # BGR, next to the line in the first lane
+    got = {}
+
+    class Region:
+        hz = 60
+
+        def __init__(self, left, top, width, height):
+            self.read = lambda: screen[top:top + height, left:left + width]
+
+        def close(self):
+            got["closed"] = True
+
+    monkeypatch.setattr(windows_rhythm, "ScreenRegion", Region)
+    monkeypatch.setattr(windows_rhythm, "WindowsExecutor", SimpleNamespace)
+    monkeypatch.setattr(windows_rhythm, "get_windows_virtual_bounds", lambda: (0, 0, 200, 400))
+    monkeypatch.setattr(windows_rhythm, "play_lanes", lambda lanes, rows, look, *_a, **kw: got.update(kw, strip=look()))
+    for skip in ([255, 165, 0], None):  # the executor sends None when no colour was named
+        windows_rhythm._play_lanes({"xs": [50, 90], "vks": [1, 2], "from": start, "line": line, "offset": 0, "skip": skip}, lambda: True)
+        assert got["skip"] == (skip and tuple(skip)) and got.pop("closed")
+        assert got["strip"].shape == (200, 2, 3) and got["strip"][0, 0].tolist() == [30, 20, 10] and not got["strip"][1:].any()
 
 
 def test_playing_ends_with_every_key_up(monkeypatch):

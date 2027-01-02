@@ -93,6 +93,7 @@ elif ask.startswith("stuck once "):  # it starts to answer, and then nothing mor
     time.sleep(1.5)  # the second time it may take longer
     result("click 5 5\n")
 else:
+    time.sleep(3 if ask == "slow" else 0)
     say("click 5 5\n")
     if ask == "retry":
         out(type="system", subtype="api_retry")
@@ -302,6 +303,37 @@ def test_a_request_that_gets_stuck_is_asked_once_more(started, monkeypatch, tmp_
 
     asyncio.run(run())
     assert all(p.returncode is not None for p in started)
+
+
+def test_a_request_that_never_begins_is_asked_once_more_sooner(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_code, "_BEGINS_S", 3.0)
+
+    async def run():
+        llm, t0 = _llm(), time.perf_counter()
+        assert "".join(await _act(llm, _ask(f"stuck once {tmp_path / 'acting'}"))) == "click 5 5\n"
+        assert time.perf_counter() - t0 < 10 < claude_code._STUCK_S
+        slow = asyncio.create_task(_act(llm, _ask(f"stuck once {tmp_path / 'thinking'}")))
+        await asyncio.sleep(5.0)
+        assert not slow.done()  # it has begun, so it may think for longer
+        slow.cancel()
+        await asyncio.gather(slow, return_exceptions=True)
+        await llm.aclose()
+
+    asyncio.run(run())
+
+
+def test_where_every_request_begins_late_only_the_first_one_is_sent_twice(started, monkeypatch, capfd):
+    """Such as on a slow line, where the pictures alone take so long to send."""
+    monkeypatch.setattr(claude_code, "_BEGINS_S", 2.0)
+
+    async def run():
+        llm = _llm()
+        for again in (1, 0):
+            assert "".join(await _act(llm, _ask("slow"))) == "click 5 5\n"
+            assert capfd.readouterr().out.count("so it is asked again") == again
+        await llm.aclose()
+
+    asyncio.run(run())
 
 
 def test_the_next_request_finds_a_process_waiting(started, monkeypatch):

@@ -36,7 +36,7 @@ _REQUESTS, _COMMANDS, _LISTED = 200, 200, 40  # that are remembered, those of on
 _MOST_KEYS = 20  # for what one request has typed
 _TITLE_BAR = 100  # pixels, with a toolbar in it
 
-_NOTHING = _LOOKUP_VERBS | {"noop", "escalate", "standby", "say", "wait", "done", "confirm", "move", "move_old"}  # leaves nothing to take back
+_NOTHING = _LOOKUP_VERBS | {"noop", "escalate", "standby", "say", "wait", "done", "confirm", "move", "move_old", "when", "every", "habit"}  # leaves nothing to take back
 _BESIDE, _MANAGER = "beside", "manager"  # instead of the id of a task
 _BACK = {0xAD: "volume_mute", 0xAE: "volume_up", 0xAF: "volume_down", 0xB0: "media_prev", 0xB1: "media_next", 0xB3: "play_pause"}
 _ADDRESS_RE = re.compile(r"주소|검색|address|search|地址|搜索", re.IGNORECASE)
@@ -205,7 +205,8 @@ class Undo:
         last.at = time.monotonic()
         last.began = last.at if last.began == -math.inf else last.began
         last.did.append(did)
-        del last.did[:-_COMMANDS]
+        if len(last.did) > _COMMANDS:  # what an order does again and again must not push out what else was done
+            last.did.remove(next((d for d in last.did if d.cmd is not None and d.cmd.ordered), last.did[0]))
 
     @property
     def _in_hand(self) -> list[_Request | None]:
@@ -476,8 +477,14 @@ class Undo:
     async def _hand_over(self, text: str, request: _Request, done: list[str]) -> None:
         """What is left of `request` is for the AI. `done`: what is taken back already."""
         print(f"[UNDO] {len(request.did)} left for the AI", flush=True)
-        crew, left_out = self._session.crew, len(request.did) - _LISTED
-        lines = [f"- (and {left_out} or more before that)"] if left_out > 0 else []
+        crew = self._session.crew
+        counted: dict[tuple[Any, str], int] = {}  # what an order has done again and again is one line
+        for did in request.did:
+            key = (id(did.cmd) if did.cmd is not None and did.cmd.ordered else id(did), str(did))
+            counted[key] = counted.get(key, 0) + 1
+        listed = [f"{line} ({times} times)" if times > 1 else line for (_, line), times in counted.items()][-_LISTED:]
+        left_out = sum([*counted.values()][:-_LISTED])
+        lines = [f"- (and {left_out} or more before that)"] if left_out else []
         back = f"What came after that is taken back already: {' '.join(_SAID['en'][what] for what in done)}\n" if done else ""
         if request.tried and not done:
             back = "Somebody has begun to take it back before, so some of it may be back already.\n"
@@ -485,7 +492,7 @@ class Undo:
         self._given.append(request)
         given = await self._give(text, (_FOR_THE_MANAGER if crew.takes_requests else _FOR_THE_AI).format(
             said=text, request=request.text or "not known", ago=round((time.monotonic() - request.at) / 60), back=back,
-            did="\n".join([*lines, *map(str, request.did[-_LISTED:])]), task=f" (task {request.key})" if crew.knows(request.key) else ""))
+            did="\n".join([*lines, *listed]), task=f" (task {request.key})" if crew.knows(request.key) else ""))
         request.tried = given or tried
 
     async def _give(self, text: str, told: str, *, noted: bool = False) -> bool:

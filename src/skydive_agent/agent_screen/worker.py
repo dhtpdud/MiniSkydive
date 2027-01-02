@@ -308,6 +308,7 @@ class Room:
     def _step_up(self, agent: str | None) -> None:
         self._claim(self._last)  # what has come up since the last turn
         if self._keeper != agent:
+            self.hands.stop_following()
             self.desk.release_input(mouse=self._holds_button)
             self._holds_button, self._keeper = False, None
             self._menus_before = self._menus(agent)
@@ -336,7 +337,7 @@ class Room:
         if verb != "look" and self._free_window(front):
             self._owner[front] = agent
             self._pid.update((x.handle, x.pid) for x in self.desk.windows() if x.handle == front)
-        self._holds_button = verb == "mouse_down" or (self._holds_button and verb != "mouse_up")
+        self._holds_button = verb == "mouse_down" or self.hands.follows or (self._holds_button and verb not in ("mouse_up", "follow"))
         now = time.monotonic()
         if not (self._holds_button or self._menus(agent) - self._menus_before or self.desk.panel()):
             self._keeper = None
@@ -399,9 +400,16 @@ class Room:
 
     async def act(self, agent: str, cmd: ActionCommand, frame: ScreenFrame | None, job: str | None = None) -> str | None:
         """Do it. Returns what went wrong, None = nothing. `job`: given if nothing may be sent, paid or deleted without the user's yes."""
+        if cmd.verb == "follow" and not cmd.args:  # the button must come up at once. It is not this agent's if somebody else has the screen
+            if self._keeper not in (None, agent) or self._busy and self._whose != agent:
+                return None
+            await asyncio.to_thread(self.hands.stop_following)
         async with self.turn(agent):
             if refusal := await asyncio.to_thread(self._refusal, agent, cmd, frame):
                 return refusal
+            if cmd.verb == "follow":  # what it has found may have moved since
+                self.hands.may_press = lambda at: _NOT_YOURS if self._foreign(agent, self.desk.at(*at)) else (
+                    risky.NEEDS_YES if job is not None and risky.look(cmd, [at], self._typed, goal=job) else None)
             if job is not None and await asyncio.to_thread(self._risk, cmd, frame, job):
                 return risky.NEEDS_YES
             known, front = {x.handle for x in self.desk.windows()}, self.desk.foreground()
@@ -464,7 +472,8 @@ class Room:
 
         self._ears[agent] = PlayedSound(
             functools.partial(tell, "sound"), lambda at, shot: tell("picture", at, shot.jpeg_bytes),
-            lambda: self.desk.picture(max_edge=960, jpeg_quality=70, edit=functools.partial(self._cover, agent), hide_secrets=hide_secrets))
+            lambda: self.desk.picture(max_edge=960, jpeg_quality=70, edit=functools.partial(self._cover, agent), hide_secrets=hide_secrets),
+            closely=True)  # also in silence: a click or a `wait` is over early there because what comes up later is seen at once
 
     async def leave(self, agent: str) -> None:
         """The agent is done or stopped. Its windows stay open for the user and may be used by others."""
@@ -484,7 +493,7 @@ async def answer(room: Room, msg: dict[str, Any]) -> dict[str, Any]:
     """One request of the brain's `AgentScreen.call`."""
     try:
         if msg["op"] == "act":
-            frame = ScreenFrame(b"", msg["width"], msg["height"]) if msg["width"] else None
+            frame = ScreenFrame(base64.b64decode(msg.get("seen", "")), msg["width"], msg["height"]) if msg["width"] else None
             room.hands.coord_space = msg["coord_space"]
             error = await room.act(msg["agent"], ActionCommand(msg["verb"], msg["args"], msg["raw"]), frame, msg.get("job"))
             return {"id": msg["id"], "ok": error is None, "error": error}

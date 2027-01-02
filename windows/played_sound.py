@@ -27,7 +27,7 @@ _SECOND = 10_000_000  # of Windows' audio clock, which is the one of `time.perf_
 _LOOK_S = 0.1  # how often to look at the screen while something plays: a game may change it every 0.6 s
 _IDLE_LOOK_S = 1.0  # and while nothing has played for `_RECENT_S`
 _RECENT_S = 60.0
-_CHANGED = 0.01  # share of the screen that makes it another picture. A clock, a caret or a small counter changes less
+_CHANGED = 0.0013  # share of the screen that makes it worth keeping: 3 of the cells of `_small`, such as the face of who speaks now
 
 
 def silence() -> None:
@@ -66,10 +66,12 @@ class PlayedSound:
     """
 
     def __init__(self, on_sound: Callable[[float, bytes], None], on_picture: Callable[[float, ScreenFrame], None] | None = None,
-                 look: Callable[[], ScreenFrame] | None = None):
+                 look: Callable[[], ScreenFrame] | None = None, closely: bool = False):
+        """`closely`: look as often while nothing plays."""
         self.open = threading.Event()
         self._on_sound, self._on_picture, self._look = on_sound, on_picture, look
         self._stop = threading.Event()
+        self._closely = closely
         self._loud_at = -_RECENT_S  # when something was last heard
         self._epoch = time.time() - time.perf_counter()  # one for both, so that they keep their distance to the millisecond
         for run in (self._hear, self._watch) if look else (self._hear,):
@@ -132,7 +134,7 @@ class PlayedSound:
         seen = None
         at = -_IDLE_LOOK_S
         while not self._stop.is_set():
-            every = _LOOK_S if at - self._loud_at < _RECENT_S else _IDLE_LOOK_S
+            every = _LOOK_S if self._closely or at - self._loud_at < _RECENT_S else _IDLE_LOOK_S
             # In short pieces, so that it begins at once when something starts to play
             if (wait := at + every - time.perf_counter()) > 0:
                 self._stop.wait(min(wait, 0.05))

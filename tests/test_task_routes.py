@@ -10,14 +10,15 @@ import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
-from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.actions.executor import CallbackExecutor
+from skydive_agent.agent.runtime import SkyDiveRuntime, _mended
 from skydive_agent.api.server import create_app
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AgentConfig, AppConfig, VADConfig
 from skydive_agent.context import task_routes
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
-from skydive_agent.types import ScreenFrame
+from skydive_agent.types import ActionResult, ScreenFrame
 
 MB = 1024 * 1024
 GOAL = "야간 모드 켜줘"
@@ -137,6 +138,44 @@ def test_a_route_that_needed_replanning_is_corrected_in_place(tmp_path):
     asyncio.run(run())
 
 
+def test_a_route_is_kept_if_something_failed_but_nothing_was_found_that_helps(tmp_path):
+    async def run():
+        rt, llm = _use_route(tmp_path, route={**ROUTE, "steps": "worse"})
+        before = _saved()
+
+        async def execute(cmd, _shown):
+            return ActionResult(command=cmd, ok=cmd.raw != "click 90 90", error="nothing has come there")
+
+        rt.executor = CallbackExecutor(execute)
+        await _ask(rt)
+        assert not llm.asked and _saved() == before
+
+    asyncio.run(run())
+
+
+def test_who_writes_it_down_is_told_what_failed_and_what_was_done_until_it_worked(tmp_path):
+    def did(raw, ok=True, **args):
+        return {"raw": raw, "verb": raw.split()[0], "args": args, "ok": ok, "error": None}
+
+    tried = did("click 300 300", ok=False, x=300, y=300)
+    actions = [did("click 10 10", x=10, y=10), tried, did("click 40 40", x=40, y=40), tried, did("wait 500", ms=500),
+               did("click 700 90", x=700, y=90), did("click 306 298", x=306, y=298), did("click 900 90", ok=False, x=900, y=90)]
+    assert _mended(actions) == ["after `click 10 10`, `click 40 40`: `click 300 300` failed. Then `click 700 90`: the same worked"]
+
+    async def run():
+        rt, llm = _use_route(tmp_path, actions=["click 300 300\n", "click 700 90\n", "click 300 300\n", 'done "ok"\n'])
+        tries = iter([False, True, True])
+
+        async def execute(cmd, _shown):
+            return ActionResult(command=cmd, ok=cmd.verb == "done" or next(tries), error=None)
+
+        rt.executor = CallbackExecutor(execute)
+        await _ask(rt)
+        assert "Then `click 700 90`: the same worked" in llm.asked[0] and '{"difference": "...", "task"' in llm.asked[0]
+
+    asyncio.run(run())
+
+
 def test_a_route_that_only_loosely_fitted_is_not_overwritten_by_another_task(tmp_path):
     async def run():
         other = {"task": "밝기 낮추기", "steps": "설정 > 디스플레이 > 밝기"}
@@ -202,7 +241,7 @@ def test_a_network_error_is_not_the_routes_fault(tmp_path):
     _LLM(route={"task": None, "steps": ["설정"]}),
     _LLM(route="not json"),
     _LLM(route={"task": "정리", "steps": "run_bash del *"}),
-    _LLM(route={"task": "정리", "steps": "가" * 301}),
+    _LLM(route={"task": "정리", "steps": "가" * 601}),
 ])
 def test_nothing_is_learned_from_these(tmp_path, llm):
     result = asyncio.run(_ask(_runtime(tmp_path, llm)))
@@ -402,3 +441,37 @@ def test_the_size_setting_is_in_megabytes(tmp_path, monkeypatch):
     monkeypatch.setattr(task_routes, "save", lambda *a, max_bytes, **kw: limits.append(max_bytes) or save(*a, max_bytes=max_bytes, **kw))
     asyncio.run(_ask(_runtime(tmp_path, _LLM())))
     assert limits == [10 * MB] and _saved() == [LINE]
+
+
+def test_a_wait_that_words_have_ended_does_not_count_as_what_helped():
+    def did(raw, ok=True, error=None, **args):
+        return {"raw": raw, "verb": raw.split()[0], "args": args, "ok": ok, "error": error}
+
+    came = did("wait 3000 600 300", x=600, y=300, ms=3000)
+    failed, ended = {**came, "ok": False}, {**came, "error": "ended early: something has been said, and nothing has come there yet"}
+    press, other = did("press e", keys=["e"]), did("press f", keys=["f"])
+    assert _mended([failed, press, ended]) == [] and len(_mended([failed, press, came])) == 1
+    assert len(_mended([failed, press, ended, came])) == 1  # what it ended for was not what it waited for
+    assert _mended([failed, press, failed, other, came]) == ["after `press e`: `wait 3000 600 300` failed. Then `press f`: the same worked"]
+
+
+def test_what_an_order_types_is_not_written_down(tmp_path, routes_file):
+    llm = _LLM(['when "code" type "s3cret"\nclick 10 10\n', "click 90 90\n", "click 40 40\n", 'done "ok"\n'],
+               route={"task": "Sign in", "steps": "when asked, type s3cret"})
+    asyncio.run(_ask(_runtime(tmp_path, llm), "sign in"))
+    assert "Sign in" in routes_file.read_text("utf-8") and "s3cret" not in routes_file.read_text("utf-8")
+
+
+def test_what_an_order_types_is_typed_text_too():
+    from skydive_agent.agent.runtime import _typed_by
+
+    assert _typed_by("when", {"words": "code", "do": 'type "s3cret"'}) == _typed_by("every", {"ms": 500, "do": 'type "s3cret"'}) == "s3cret"
+    assert _typed_by("when", {"words": "code", "do": 'every 500 type "s3cret"'}) == "s3cret"
+    assert _typed_by("when", {"do": "off"}) == _typed_by("press", {"keys": ["a"]}) == ""
+
+
+def test_what_a_helper_has_learned_is_for_helpers(tmp_path):
+    """On a screen of its own it is not signed in, for instance."""
+    rt = _runtime(tmp_path, _LLM(WORK))
+    mine, rt.job = rt._routes_of, "look something up"
+    assert mine != rt._routes_of == "helper"

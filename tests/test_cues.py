@@ -552,7 +552,8 @@ def test_the_runtime_answers_only_while_the_command_runs():
             key = await asyncio.to_thread(_wait, Asker(cmd.args["ask"])([np.zeros((9, 16, 3), np.uint8)], ["b"])) if "ask" in cmd.args else None
             return ActionResult(command=cmd, error=key)
 
-    runtime = SimpleNamespace(llm=model, executor=Hands())
+    runtime = SimpleNamespace(llm=model, executor=Hands(), _hand=asyncio.Lock(), _follows=False)
+    runtime._execute = lambda cmd, frame: SkyDiveRuntime._execute(runtime, cmd, frame)
     cmd = parse_action_line('cues a="x" b="y" 5 5')
     done = asyncio.run(SkyDiveRuntime._carry_out(runtime, cmd, None))
     assert done.error == "b" and done.command is cmd and "ask" not in cmd.args  # the address is nobody else's business

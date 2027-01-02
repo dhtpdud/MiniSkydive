@@ -1323,3 +1323,19 @@ def test_a_manager_that_fails_leaves_it_to_be_taken_back_and_other_work_of_its_r
         await world.close()
 
     asyncio.run(run())
+
+
+@only_windows
+@pytest.mark.parametrize("line", ["press x", "scroll 5 5 0 300"])
+def test_what_repeats_by_itself_pushes_nothing_else_out_of_the_list(tmp_path, desk, monkeypatch, line):
+    async def run():
+        monkeypatch.setattr(undo, "_COMMANDS", 8)
+        session, llm, ask = _app(tmp_path, f'type "a report"\nevery 100 {line}\nwait 1500\ndone "ok"')
+        await ask("해 줘")
+        assert len(session.undo._requests[-1].did) == 8
+        await ask("되돌려")
+        listed = [text for text in _told(llm).splitlines() if text.startswith("- ")]
+        assert '- type "a report"' in listed and f"- {line} (7 times)" in listed
+        await session.runtime.aclose()
+
+    asyncio.run(run())

@@ -40,14 +40,24 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, math.ceil(cjk * 1.2 + other / 4.0) + 4)
 
 
+# What each request says anew. Kept from an old one, it would take the place of what was heard and done there
+_SAID_EACH_TIME = (
+    "[MODE", "Emit the next", "Return strict JSON", "Completed step:", "Timestamp:", "Screenshot resolution", "Step:", "Inspect the latest",
+    "Motion sequence", "This computer itself", "The images right after", "To wait for what it says", "Coordinates:", "Somebody is speaking",
+    # and of the standing orders what is ordered, but not what was done for them
+    "Your standing orders:", "- habit ", "- still ordered:", "- still repeated:", "- no `when` can act",
+)
+_GOAL_AGAIN = re.compile(r"^Goal: .*?(?=^(?:Screenshot resolution|Coordinates|This computer itself|Your standing orders|Step|Completed step)\b)", re.S | re.M)
+
+
 def _compact_turn_snippet(turn: "MemoryTurn") -> str:
     """Produce a single compact timestamped line summarizing one evicted turn (text only, no image bytes)."""
     ts_str = format_ts(turn.ts)
     # Strip verbose mode boilerplate so summary stays dense and informative
-    lines = [ln.strip() for ln in turn.text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in _GOAL_AGAIN.sub("", turn.text).splitlines() if ln.strip()]
     keep: list[str] = []
     for ln in lines:
-        if ln.startswith(("Emit the next", "Return strict JSON", "Completed step:", "Timestamp:")):
+        if ln.startswith(_SAID_EACH_TIME):
             continue
         keep.append(ln)
     body = " | ".join(keep) if keep else turn.text.strip()
@@ -226,6 +236,14 @@ class SharedKVCacheMemory32K:
             )
         )
         return self._maybe_block_evict()
+
+    def with_newer(self, frame: ScreenFrame, *, keep: bool = False) -> list[dict[str, Any]]:
+        """`messages()`, but the last of them, which is the user's, goes on with this picture. `keep`: from now on."""
+        last = self._turns[-1]
+        if keep:
+            last.extra_frames.append(frame)
+            return self.messages()
+        return [*self.messages()[:-1], self._format_message(last.role, last.text, [*last.all_frames(), frame])]
 
     def append_assistant(self, text: str, *, tag: str = "", ts: float | None = None) -> None:
         """Append an assistant reply directly after the user message it answered (pure append, no prefix mutation)."""

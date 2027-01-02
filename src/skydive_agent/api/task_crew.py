@@ -11,7 +11,7 @@ import functools
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..actions import uia
 from ..actions.executor import make_platform_executor
@@ -72,6 +72,7 @@ class TaskCrew:
     default: Lead
     room: Any = None  # who has which window on the user's screen, once there is a task
     manager: TaskManager | None = None
+    speaks: Callable[[], bool] = lambda: False  # whether the computer itself is speaking just now
     _outdated: bool = False  # the settings have changed since it was chosen
     _tasks: list[Task] = field(default_factory=list)
     _leads: list[Lead] = field(default_factory=list)  # besides the default agent, the oldest first
@@ -125,6 +126,17 @@ class TaskCrew:
     @property
     def reads_played(self) -> bool:
         return any(rt.reads_played for rt in self.runtimes)
+
+    @property
+    def overhears(self) -> Callable[[str, float], None] | None:
+        """What takes the words of a sentence that the computer has not finished yet. None = nobody needs them."""
+        takers = [take for lead in (self.default, *self._leads) if lead.runtime.reads_played and (take := lead.runtime.overhears)]
+
+        def tell(said: str, began: float) -> None:
+            for take in takers:
+                take(said, began)
+
+        return tell if takers else None
 
     async def hear_played(self, said: str, began: float, pictures: list[ScreenFrame]) -> None:
         """Let those at work read what the computer itself has said, each with its own part of the screen."""
@@ -274,6 +286,8 @@ class TaskCrew:
         rt.agents.card = lambda: (task := self.task_of(lead)) and task.id
         rt.rules, rt.shares_screen = TASKS_PROMPT + LEAD_PROMPT, self.shares
         rt.front_bounds = functools.partial(self.front_bounds, lead)
+        rt.played_goes_on = lambda: self.speaks()
+        rt.hears_played = lambda: s.live_on
         rt.own_window, rt.is_own = functools.partial(self.window_of, lead), functools.partial(self.owns, lead)
         rt.app_control = owner.app_control
         rt.ask_user = owner.ask_user and functools.partial(s.ask_user, lead)
