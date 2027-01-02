@@ -60,7 +60,7 @@ _NEW = -0.65  # less alike than that it is none of the known ones
 _SAID = 0.2  # how much more alike a kind is taken to be because the model names it
 _OFTEN = 2  # times a key was needed: then the picture alone tells it
 _LATE = 0.8  # of the time a bar takes: what is pressed later than that after the moment would count for nothing, or for something else
-MAX_QUESTIONS = 100  # in one game
+MAX_QUESTIONS = 150  # in one game. About 50 moments with 5 keys took up to 100 before the last ones came
 _ASK_AT = (0.3, 0.45)  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
 _AROUND = (-0.3, -0.03, 0.25)  # the pictures from which the model tells what has happened
 
