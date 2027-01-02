@@ -268,7 +268,7 @@ class Player:
         return [key for key in self._keys if not self._kinds.times(key)]
 
     def _ask_early(self, now: float) -> None:
-        if all(self._kinds.times(key) >= _OFTEN for key in self._keys) and not self._unsure:
+        if len(self._keys) == 1 or all(self._kinds.times(key) >= _OFTEN for key in self._keys) and not self._unsure:
             return
         for bar in self._bars.bars:
             bar.asked = asked = bar.asked or Asked()
@@ -284,6 +284,10 @@ class Player:
 
     def _step(self, moment: Moment, now: float) -> None:
         since = now - moment.at
+        if len(self._keys) == 1:  # there is nothing to tell apart: only the time counts
+            self._hit(moment, self._keys[0], "the only key")
+            moment.done = True
+            return
         if moment.after is None and self._places[-1][0] > moment.compared and since <= _AFTER[-1][1] + 0.1:
             moment.compared = self._places[-1][0]
             moment.like = self._kinds.like(self._changes(moment.at)) or moment.like

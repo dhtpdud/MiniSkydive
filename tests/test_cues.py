@@ -345,6 +345,13 @@ def test_a_model_that_is_wrong_about_the_future_spoils_nothing_for_later():
     assert [key for at, key in pressed if at > game.moments[7][0]] == [kind for _, kind in game.moments[7:]]
 
 
+def test_an_only_key_is_pressed_right_at_the_moment_without_asking():
+    game = Shop("aaaaaa")
+    pressed, asked = _played(game, lambda right, early: right, keys="a")
+    assert len(pressed) == 6 and not asked
+    assert all(abs(at - moment) < 0.1 for (at, _), (moment, _) in zip(pressed, game.moments))
+
+
 def test_nothing_is_pressed_while_nobody_knows():
     assert _played(Shop("abcab"), lambda right, early: NOBODY_KNOWS)[0] == []
 
@@ -355,7 +362,7 @@ def test_it_ends_when_no_more_bars_come_and_says_when_there_were_none(monkeypatc
     game, pressed = Shop("abab"), []
     Player(["a", "b"], lambda: game.show(now.at - 1000), pressed.append, lambda pictures, keys: lambda: "a", lambda: True).play()
     assert pressed and game.ends + 15 < now.at - 1000 < game.ends + 21
-    with pytest.raises(RuntimeError, match="no bar that fills up was seen"):
+    with pytest.raises(RuntimeError, match="no bar that fills up or runs empty and no closing ring was seen"):
         Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda *_: None, lambda: True).play()
     until = now.at + 3
     Player(["a"], lambda: np.zeros((100, 100, 3), np.uint8), pressed.append, lambda *_: None, lambda: now.at < until).play()  # the user took over
