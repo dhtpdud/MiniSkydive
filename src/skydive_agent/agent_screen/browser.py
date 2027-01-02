@@ -25,6 +25,7 @@ from typing import Any
 
 from PIL import Image
 
+from ..actions.parser import hold_ms
 from ..actions.risky import spots
 from ..actions.windows_executor import map_windows_coords, resolve_windows_vk
 from ..types import ActionCommand, ScreenFrame
@@ -426,6 +427,7 @@ class HiddenBrowser:
             await mouse("mousePressed", start, clickCount=1)
             for n in range(1, 15):
                 await mouse("mouseMoved", {k: round(start[k] + (end[k] - start[k]) * n / 14) for k in start}, buttons=1)
+            await asyncio.sleep(hold_ms(args) / 1000.0)
             await mouse("mouseReleased", end, clickCount=1)
         elif verb == "scroll":
             await mouse("mouseWheel", at(), "none", deltaX=int(args.get("dx", 0)), deltaY=int(args.get("dy", 0)))

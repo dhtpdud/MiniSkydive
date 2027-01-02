@@ -49,6 +49,7 @@ class ActionCommand:
     raw: str
     emitted_at: float = field(default_factory=time.time)
     on: Any = field(default=None, compare=False, repr=False)  # the `uia.Control` that was at the place of a click a moment ago
+    ordered: bool = field(default=False, compare=False, repr=False)  # beforehand, by `when` or `every`: it is not the next line of a reply
 
 
 @dataclass(frozen=True)

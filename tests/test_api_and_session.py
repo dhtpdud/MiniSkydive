@@ -464,6 +464,8 @@ def test_macos_helpers_and_skydive_command_translation():
     held = ActionCommand("press", {"keys": ["right"], "ms": 9999}, "press right 9999")
     assert translate_command_to_skydive(held, frame)[0] == "press right"  # a client that would not understand the time
     assert translate_command_to_skydive(held, frame, key_hold=True)[0] == "press right 3000"
+    pulled = parse_action_line("drag 0 0 250 500 900")
+    assert [translate_command_to_skydive(pulled, frame, key_hold=k)[0] for k in (False, True)] == ["drag 0 0 200 250", "drag 0 0 200 250 900"]
 
     # 24kHz -> 16kHz downsampling length check
     pcm24 = _speech_pcm24k(0.1)

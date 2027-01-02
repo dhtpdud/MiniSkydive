@@ -13,7 +13,7 @@ from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, ContextConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
-from skydive_agent.context.memory import SharedKVCacheMemory32K
+from skydive_agent.context.memory import MemoryTurn, SharedKVCacheMemory32K, _compact_turn_snippet
 from skydive_agent.llm.client import LLMCallResult
 from skydive_agent.types import ScreenFrame
 
@@ -955,3 +955,39 @@ def test_folders_deleted_while_it_runs_come_back(tmp_path, gone):
     assert "still here" in store.read_tail()
     if sys.platform != "win32":
         assert store.session_dir.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_newer_picture_stays_only_if_the_request_with_it_counts():
+    memory = SharedKVCacheMemory32K("SYSTEM")
+    memory.append_user("look", frame=ScreenFrame(b"old", 8, 8, seq=1))
+    before = memory.messages()
+    asked = memory.with_newer(ScreenFrame(b"new", 8, 8, seq=2))
+    assert asked[:-1] == before[:-1] and str(asked[-1]).count("'type': 'image_url'") == 2
+    assert memory.messages() == before
+    assert memory.with_newer(ScreenFrame(b"new", 8, 8, seq=2), keep=True) == asked == memory.messages()
+
+
+def test_what_is_left_of_a_forgotten_step_is_what_was_heard_and_done():
+    text = ('[MODE: DEEP_ACTION]\nTimestamp: 2027-01-02 12:04:56.009\nGoal: Write down the orders.\n\n- Only once.\nScreenshot resolution: 1280x720 pixels.\n'
+            'This computer itself has just said this, at the times given.\n- began at 12:04:52: "Make mine a slice of cake."\nStep: 51\n'
+            "Previous action: click 640 523 -> OK\nInspect the latest screenshot and stream updates.")
+    left = _compact_turn_snippet(MemoryTurn("user", text, ts=0.0))
+    assert left.endswith('(user): - began at 12:04:52: "Make mine a slice of cake." | Previous action: click 640 523 -> OK')
+    assert "Goal: now" in _compact_turn_snippet(MemoryTurn("user", "Goal: now", ts=0.0))  # nothing else is known of it
+    text = ('[MODE: DEEP_ACTION]\nGoal: Sort them.\nThis computer itself has just said this, at the times given.\n- began at 12:04:52: "Stop!"\n'
+            'Your standing orders:\n- for "stop" (12:04:52) `press space` has ALREADY been done, so do not do it again\n'
+            '- habit 572 400 708 488: when the thing there looks as it did\n- still ordered: when "stop" press space\nStep: 51\n')  # without a picture
+    left = _compact_turn_snippet(MemoryTurn("user", text, ts=0.0))
+    assert left.endswith('- began at 12:04:52: "Stop!" | - for "stop" (12:04:52) `press space` has ALREADY been done, so do not do it again')
+
+
+def test_what_came_first_stays_although_something_stands_before_it():
+    """Such as the ways that worked before, which are shown before the first message."""
+    memory = SharedKVCacheMemory32K("SYSTEM", ContextConfig(max_tokens=3000, keep_initial_frame=True))
+    memory.append_user("[TASK ROUTES]", tag="task_routes", pinned=True)
+    memory.append_assistant("Understood")
+    memory.append_user("Nobody watches", pinned=True)
+    for i in range(60):
+        memory.append_assistant(f"click {i} {i}")
+        memory.append_user(f"Step: {i} " + "word " * 100)
+    assert memory.stats()["evicted_turns"] and "Nobody watches" in str(memory.messages())

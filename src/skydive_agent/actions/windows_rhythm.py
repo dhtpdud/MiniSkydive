@@ -115,10 +115,11 @@ def _play_lanes(song: dict[str, Any], alive: Callable[[], bool]) -> None:
         play_lanes(
             len(xs),
             rows,
-            lambda: region.read()[::order][:, columns, :3].mean(axis=2),
+            lambda: region.read()[::order][:, columns, 2::-1].mean(axis=2),  # the screen gives BGR
             lambda keys: hands._send_inputs([hands._vk_input(vks[lane], up=not press) for lane, press in keys]),
             alive,
             lead_s=_lead_s(region, song),
+            skip=tuple(song["skip"]) if song.get("skip") else None,
         )
     finally:
         region.close()
@@ -137,8 +138,9 @@ def _inside(window: int) -> tuple[wintypes.POINT, tuple[int, int]]:
 class _Window:
     """What a window shows, or a part of it that is looked at again and again. Places are pixels in it."""
 
-    def __init__(self, window: int) -> None:
-        self.corner, self.size = _inside(window)
+    def __init__(self, window: int, area: tuple[int, int, int, int] | None = None) -> None:
+        """`area`: that rectangle of the screen instead (left, top, width, height)."""
+        self.corner, self.size = (wintypes.POINT(*area[:2]), area[2:]) if area else _inside(window)
         self._box: Box | None = None
         self._region: ScreenRegion | None = None
 

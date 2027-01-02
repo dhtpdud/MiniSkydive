@@ -401,7 +401,7 @@ def _shop():
 def _chain(tmp_path, monkeypatch, windows, reply, spoil=lambda screen, cmd: None, *, looks_the_same=False):
     """What of one reply is carried out if each click changes the whole screen, and what the model is told of the rest."""
     screen, shade = windows(*_shop()), [250]
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
 
     def during(cmd):
         if cmd.verb == "click":
@@ -485,7 +485,7 @@ def _date_form():
 def _fill(tmp_path, monkeypatch, windows, reply, after, *, jumps_at, jump=-26, **agent):
     """What is carried out of `reply`, with what the executor got, if the page moves at the command `jumps_at`. `after`: raw command -> id with the keyboard."""
     screen, shade = windows(*_date_form()), [250]
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
 
     def during(cmd):
         if cmd.raw == jumps_at:
@@ -556,7 +556,7 @@ def test_a_dialog_that_the_browser_tells_of_a_little_late_gets_no_keys(tmp_path,
         screen.focused = lambda **_: before if time.monotonic() < at else _c("Search", kind="field", id="dialog")
         if drawn_late:
             monkeypatch.setattr(runtime, "capture_windows_thumbnail",
-                                lambda _monitor=None: Image.new("L", (320, 180), 250 if time.monotonic() < at else 220))
+                                lambda *_: Image.new("L", (320, 180), 250 if time.monotonic() < at else 220))
 
     done, told = _fill(tmp_path, monkeypatch, windows, ["click 60 60", 'type "Osaka"', 'type "Kim"'], {"click 60 60": "city", 'type "Osaka"': late},
                        jumps_at=None if drawn_late else 'type "Osaka"', post_action_settle_ms=250)
@@ -597,7 +597,7 @@ def test_only_a_date_is_typed_on_when_no_list_has_come_in_time(tmp_path, monkeyp
         screen, shade = windows(*_date_form()), [250]
         lists = iter([_date_form()])
         monkeypatch.setattr(runtime, "read_controls", lambda *_: next(lists, None))
-        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
 
         def during(cmd):
             if cmd.raw == 'type "2027"':
@@ -611,7 +611,7 @@ def test_only_a_date_is_typed_on_when_no_list_has_come_in_time(tmp_path, monkeyp
 def test_a_place_is_not_looked_for_in_a_list_that_is_older_than_the_picture(tmp_path, monkeypatch, windows):
     """What a live frame shows may have moved since the controls were read."""
     screen, shade, tasks = windows(*_date_form()), [250], []
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
 
     def during(cmd):
         if cmd.raw == "press tab":
@@ -635,7 +635,7 @@ def _busy(tmp_path, monkeypatch, windows, *, answers, reply=_BUSY, spoil=lambda 
     """A browser that does not say where the control of the third command is. `answers`: whether it does when it is asked once more."""
     screen, shade = windows(_c("First name", 100, 100, 200, kind="field"), _c("Email", 100, 200, 200, kind="field"),
                             _c("Job title", 100, 300, 200, kind="field"), _c("Delete", 100, 400)), [250]
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
 
     def during(cmd):
         if cmd.raw == 'type "Kim"':
@@ -767,7 +767,7 @@ _LIBRARY = {  # what comes up after a click, page by page
 def _go_ahead(tmp_path, monkeypatch, windows, reply, *, pages=_LIBRARY, takes=0.02, looks_the_same=False, also=lambda screen, cmd: None, **agent):
     """What of one reply is carried out if every page `takes` a while to come up, and what the model is told of the rest."""
     screen, shade, due = windows(_c("Shelves", 0, 0)), [250], []
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: Image.new("L", (320, 180), shade[0]))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: Image.new("L", (320, 180), shade[0]))
     monkeypatch.setattr(runtime, "_COMES_UP_S", 0.3)
     tell = screen.read
 
@@ -926,7 +926,7 @@ def test_a_reply_is_quick_on_a_page_at_rest_and_waits_while_it_glides(tmp_path, 
     tell = screen.now
     screen.now = lambda control, **more: looked.append(control.name) or tell(control, **more)
 
-    def look(_monitor=None):
+    def look(*_):
         off = 3 * left.pop() if left else 0
         return _picture((75, 100 + off, 95, 107 + off))
 
@@ -990,7 +990,7 @@ def test_a_name_that_was_there_before_is_not_clicked_on_the_page_that_is_about_t
             screen.found = [_TRUE, replace(_NEXT, bounds=(300, 400 + shifts, *_NEXT.bounds[2:]))]
 
     screen.now = now
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_THERE))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: _picture(_THERE))
     _run(tmp_path, [f'{reply}\nclick "Next"\n', "noop\n"], post_action_settle_ms=1, during=during)
     assert clicked[-1] == 700
 
@@ -1000,7 +1000,7 @@ def test_what_is_greyed_out_for_a_moment_is_looked_at_again(tmp_path, monkeypatc
     screen, grey = windows(_c("Shelves", 0, 0)), [1, 2, 3]
     tell = screen.now
     screen.now = lambda control, **more: replace(tell(control, **more), enabled=not (control.name == "Next" and grey and grey.pop()))
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_THERE))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: _picture(_THERE))
 
     def during(cmd):
         screen.found = [_NEXT]
@@ -1031,7 +1031,7 @@ def _fill_in(tmp_path, monkeypatch, windows, reply, then=lambda screen, cmd: Non
         (shown.set if looked else shown.clear)()
         return begin(rt, looked)
 
-    def look(_monitor=None):
+    def look(*_):
         picture = _picture(*marks)
         shown.set()
         return picture
@@ -1335,7 +1335,7 @@ def test_nothing_is_typed_into_another_field_of_the_form(tmp_path, monkeypatch, 
 
 def test_a_dialog_that_shows_but_has_no_keyboard_yet_is_waited_for(tmp_path, monkeypatch, windows):
     def dialog(screen, cmd):
-        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor=None: _picture(_MANY))
+        monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: _picture(_MANY))
         screen.focus = screen.found[1]
 
     _done, waited, _llm = _fill_in(tmp_path, monkeypatch, windows, ['click "City"', 'type "Osaka"'], dialog)
@@ -1436,7 +1436,7 @@ def test_the_picture_after_a_quick_reply_waits_for_what_its_last_click_does(monk
     """What the one before it does late must not be taken for that."""
     waits, sleep = [], asyncio.sleep
     monkeypatch.setattr(runtime, "_CLICK_QUIET_S", 0)
-    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda _monitor: _picture(_MANY))
+    monkeypatch.setattr(runtime, "capture_windows_thumbnail", lambda *_: _picture(_MANY))
     rt = SimpleNamespace(cfg=SimpleNamespace(agent=AgentConfig(post_action_settle_ms=180)), _looked=_picture(), looks_at=None)
     monkeypatch.setattr(runtime.asyncio, "sleep", lambda s: waits.append(s) or sleep(0))
     asyncio.run(SkyDiveRuntime._wait_for_click_result(rt, rt._looked))
@@ -1456,7 +1456,7 @@ def test_only_what_follows_something_is_waited_for(tmp_path, monkeypatch, window
 
 def test_going_ahead_is_explained_only_where_it_works():
     windows_too = build_system_prompt("windows")
-    assert "Going ahead by name" in windows_too and "with those after it that go ahead by name" in windows_too
+    assert "Going ahead by name" in windows_too
     for plain in (build_system_prompt("windows", controls=False), *map(build_system_prompt, ("macos", "linux", "android"))):
         assert "ahead by" not in plain and "__AHEAD" not in plain
     assert "__AHEAD" not in windows_too

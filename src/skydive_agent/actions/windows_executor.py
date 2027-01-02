@@ -904,6 +904,7 @@ def _grab_display(bounds: tuple[int, int, int, int], shrink: int = 1) -> Image.I
 
 
 _OVERLAY_PROP = "MiniSkydiveOverlay"
+_CHECKED_PX = 8  # `follow` has found its thing where it was named, and that place has been checked already
 _MAX_SKIPPED_WINDOWS = 24  # MagSetWindowFilterList refuses a longer list
 _overlay_affinity = 0
 
@@ -1059,8 +1060,8 @@ def _display(bounds: tuple[int, int, int, int] | None) -> tuple[int, int, int, i
     return bounds if bounds and any(m.bounds == bounds for m in get_windows_monitors()) else get_windows_primary_bounds()
 
 
-def capture_windows_thumbnail(bounds: tuple[int, int, int, int] | None = None) -> Image.Image:
-    """Quarter-size grayscale copy of a display (None = the primary one), to notice changes: much cheaper than a screenshot.
+def capture_windows_thumbnail(bounds: tuple[int, int, int, int] | None = None, mode: str = "L") -> Image.Image:
+    """Quarter-size copy of a display, grayscale unless `mode` is "RGB" (None = the primary one), to notice changes: much cheaper than a screenshot.
 
     Without our own captions and drawings: one that appears just then is not the result of a click.
     """
@@ -1070,8 +1071,8 @@ def capture_windows_thumbnail(bounds: tuple[int, int, int, int] | None = None) -
     bounds = _display(bounds)
     whole = _grab_without_overlays(bounds)
     if whole is None:
-        return _grab_display(bounds, shrink=4).convert("L")
-    return whole.resize((whole.width // 4, whole.height // 4), Image.Resampling.NEAREST).convert("L")
+        return _grab_display(bounds, shrink=4).convert(mode)
+    return whole.resize((whole.width // 4, whole.height // 4), Image.Resampling.NEAREST).convert(mode)
 
 
 def capture_windows_screen(
@@ -1391,11 +1392,73 @@ class WindowsExecutor:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
         self._running: set[threading.Event] = set()
+        self._following: tuple[threading.Event, threading.Thread] | None = None
+        self.may_press: Callable[[tuple[int, int]], str | None] | None = None  # why `follow` must not press at a point of the desktop
 
     def let_go(self) -> None:
         """End a `press KEY MS` or `rhythm` that is still going on. All its keys come up."""
         for let_go in list(self._running):
             let_go.set()
+
+    @property
+    def follows(self) -> bool:
+        """Whether a `follow` holds the mouse button now."""
+        return self._following is not None and self._following[1].is_alive()
+
+    def stop_following(self) -> None:
+        if self._following is not None:
+            (stop, hand), self._following = self._following, None
+            stop.set()
+            hand.join(2.0)
+
+    def _follow(self, spot: tuple[int, int], frame: ScreenFrame | None, bounds: tuple[int, int, int, int], let_go: threading.Event) -> None:
+        """Press what the screenshot shows at `spot`, wherever it is now, and keep the pointer on it. Returns once it is pressed."""
+        import numpy as np
+
+        from .follow import follow
+        from .windows_rhythm import _Pen, _Window
+
+        if frame is None or not frame.jpeg_bytes:
+            raise RuntimeError("there is no screenshot that shows what to follow")
+        seen = np.asarray(Image.open(io.BytesIO(frame.jpeg_bytes)).convert("RGB"))[..., ::-1]
+        x, y, width, height = bounds
+        place = ((spot[0] - x) * seen.shape[1] / width, (spot[1] - y) * seen.shape[0] / height)
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        front = user32.GetForegroundWindow()
+        stop, pressed, wrong, may_press = threading.Event(), threading.Event(), list[str](), self.may_press
+
+        class Pen(_Pen):
+            def down(self, x: float, y: float) -> None:
+                at = round(bounds[0] + x), round(bounds[1] + y)
+                if may_press and max(abs(at[0] - spot[0]), abs(at[1] - spot[1])) > _CHECKED_PX and (why := may_press(at)):
+                    raise RuntimeError(why)
+                if not alive():  # that look may have taken a while
+                    raise RuntimeError("stopped before it was pressed")
+                super().down(x, y)
+                pressed.set()
+
+        def alive() -> bool:
+            return not stop.is_set() and threading.main_thread().is_alive() and user32.GetForegroundWindow() in (front, 0)
+
+        def run() -> None:
+            screen = _Window(front, bounds)
+            try:
+                follow(screen.look, Pen(screen.corner), seen, place, alive)
+            except Exception as exc:
+                # shortcut: once it is pressed, nobody is told that it was lost; the next screenshot shows it
+                wrong.append(str(exc))
+            finally:
+                screen.close()
+
+        hand = threading.Thread(target=run, name="follow")
+        self._following = (stop, hand)
+        hand.start()
+        while hand.is_alive() and not pressed.wait(0.01):
+            if let_go.is_set():
+                self.stop_following()
+        if not pressed.is_set():
+            self._following = None
+            raise RuntimeError(wrong[0] if wrong else "stopped before it was pressed")
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -1522,6 +1585,7 @@ class WindowsExecutor:
                 "from": point(0, args["from"])[1],
                 "line": point(0, args["line"])[1],
                 "vks": vks,
+                "skip": args.get("skip"),
             }
         if getattr(sys, "frozen", False):  # A one-file build has no Python to start
             from .windows_rhythm import play
@@ -1569,6 +1633,15 @@ class WindowsExecutor:
             allowed, reason = check_windows_uipi_target(tx, ty)
             if not allowed:
                 raise WindowsUIPIError(reason)
+
+        if verb not in ("type", "press", "hotkey", "wait"):
+            self.stop_following()  # there is only one pointer
+        if verb == "follow":
+            if cmd.args:
+                px, py = _pt(cmd.args["x"], cmd.args["y"])
+                _guard_uipi(px, py)
+                self._follow((px, py), frame, (frame and frame.bounds) or pbounds, let_go)
+            return
 
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
@@ -1628,6 +1701,7 @@ class WindowsExecutor:
                     ax, ay = normalize_to_win32_absolute(ix, iy, vbounds)
                     self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                     time.sleep(0.01)
+                let_go.wait(hold_ms(cmd.args) / 1000.0)
             finally:
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return

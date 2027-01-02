@@ -800,6 +800,17 @@ def test_strict_win32_gdi_capture_sendinput_and_esc_monitor(monkeypatch):
             assert cmd is not None, raw
             res = await ex.execute(cmd, ref_frame)
             assert res.ok, f"{raw} failed: {res.error}"
+        sent = list(fake.sent_inputs)
+        fake.sent_inputs.clear()
+        began = time.perf_counter()
+        slow = asyncio.create_task(ex.execute(parse_action_line("drag 40 40 280 140 3000ms"), ref_frame))  # what it pulls comes along slowly
+        await asyncio.sleep(0.6)
+        flags = [e["flags"] for e in fake.sent_inputs]
+        assert flags[1] & MOUSEEVENTF_LEFTDOWN and len(flags) > 10 and not any(f & MOUSEEVENTF_LEFTUP for f in flags)
+        ex.let_go()  # Stop
+        await slow
+        assert fake.sent_inputs[-1]["flags"] & MOUSEEVENTF_LEFTUP and time.perf_counter() - began < 2
+        fake.sent_inputs[:] = sent
 
     asyncio.run(run_actions())
 
@@ -2191,3 +2202,62 @@ def test_what_is_said_last_is_kept_while_the_backend_does_not_listen():
     for n in range(5):
         _keep_newest(sounds, bytes([n]))
     assert [sounds.get_nowait() for _ in range(sounds.qsize())] == [b"\2", b"\3", b"\4"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_follow_holds_the_button_until_the_pointer_is_needed_elsewhere(monkeypatch):
+    from skydive_agent.actions import follow, windows_executor
+
+    log, seen = [], []
+
+    def hold(look, pen, picture, spot, alive):
+        seen.append((picture.shape, spot))
+        if spot[0] > 90:
+            raise RuntimeError("it is not on the screen")
+        pen.down(5, 6)
+        while alive():
+            time.sleep(0.005)
+        pen.up()
+
+    hands = windows_executor.WindowsExecutor
+    monkeypatch.setattr(follow, "follow", hold)
+    monkeypatch.setattr(windows_executor, "check_windows_uipi_target", lambda *_: (True, ""))
+    monkeypatch.setattr(windows_executor, "get_windows_primary_bounds", lambda: (0, 0, 200, 100))
+    monkeypatch.setattr(hands, "_move_abs", lambda self, x, y: log.append((x, y)))
+    monkeypatch.setattr(hands, "_mouse_input", lambda self, flags, *_: {2: "down", 4: "up"}[flags])
+    monkeypatch.setattr(hands, "_vk_input", lambda self, vk, up=False: "key")
+    monkeypatch.setattr(hands, "_send_inputs", lambda self, items: log.extend(items))
+    picture = io.BytesIO()
+    Image.new("RGB", (100, 50)).save(picture, "JPEG")
+    frame, mouse = ScreenFrame(picture.getvalue(), 100, 50), hands()
+
+    async def do(line):
+        return await mouse.execute(parse_action_line(line), frame)
+
+    async def run():
+        assert (await do("follow 20 10")).ok and mouse.follows
+        assert seen[0][0] == (50, 100, 3) and seen[0][1] == pytest.approx((20, 10), abs=0.5)
+        assert (await do("press a")).ok and mouse.follows  # the keys are free
+        assert (await do("wait 1")).ok and mouse.follows  # to wait takes no hand
+        assert (await do("click 50 25")).ok and not mouse.follows
+        assert [x for x in log if x in ("down", "up")] == ["down", "up", "down", "up"]
+        assert (await do("follow 20 10")).ok and (await do("follow off")).ok and not mouse.follows and log[-1] == "up"
+        failed = await do("follow 95 10")
+        assert not failed.ok and failed.error == "it is not on the screen" and not mouse.follows
+        asked, pressed = [], log.count("down")
+        mouse.may_press = lambda at: asked.append(at) or "that is a button now"
+        failed = await do("follow 20 10")  # found at 5 6, elsewhere than named
+        assert not failed.ok and failed.error == "that is a button now" and asked == [(5, 6)] and log.count("down") == pressed
+        assert (await do("follow 3 3")).ok and len(asked) == 1  # found where it was named, and that has been looked at already
+        assert (await do("follow off")).ok
+        pressed = log.count("down")
+        mouse.may_press = lambda at: mouse._following[0].set()  # the user stops it while Windows is asked what is there
+        failed = await do("follow 20 10")
+        assert not failed.ok and failed.error == "stopped before it was pressed" and log.count("down") == pressed
+
+    asyncio.run(run())
+
+
+def test_follow_is_a_place_or_off_and_no_sentence():
+    assert parse_action_line("follow 20 10").args == {"x": 20, "y": 10} and parse_action_line("follow off").args == {}
+    assert parse_action_line("follow me, please") is None and parse_action_line("follow") is None

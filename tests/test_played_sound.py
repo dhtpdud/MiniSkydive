@@ -70,6 +70,31 @@ def test_every_sentence_has_the_moment_it_began():
     assert [began - T for began in later] == pytest.approx([61.0, 62.3], abs=0.033)
 
 
+def test_a_sentence_is_read_already_while_it_goes_on():
+    """In the order in which it is told: after how many seconds what was heard of the sentence that began then."""
+    class Ears:
+        def get_ready(self):
+            pass
+
+        async def read(self, pcm):
+            return f"{len(pcm) / 2 / RATE:.1f}"
+
+    async def run():
+        speech, told, now = PlayedSpeech(VAD), [], 0.0
+        sound = _sound((1.0, False), (1.2, True), (0.6, False))
+        for at in range(0, len(sound), 320):
+            now = at / 2 / RATE
+            async for said, began, _pictures in played_sound.sentences(
+                    speech, Ears(), T + now, sound[at:at + 320], lambda said, began: told.append((now, began - T, float(said)))):
+                told.append(("over", began - T, float(said)))
+            await asyncio.sleep(0)
+        return told
+
+    *early, (over, began, _) = asyncio.run(run())
+    assert over == "over" and len(early) >= 5 and {round(b, 3) for _, b, _ in early} == {round(began, 3)}
+    assert early[0][0] < 1.6 and all(0 < now - began < said + 0.2 for now, began, said in early)
+
+
 def test_speech_without_a_pause_is_read_in_parts():
     speech = PlayedSpeech(VAD)
     over = speech.hear(T, _sound((25.0, True)))
@@ -87,6 +112,24 @@ def test_the_picture_that_was_shown_when_the_word_began():
     for i in range(5):
         speech.see(T + 4.3 + i * 0.1, _picture(i * 40 + 20).jpeg_bytes)
     assert [p.ts - T for p in speech.around(T + 4.9)] == pytest.approx([2.9, 3.6, 4.7])
+
+
+def test_who_speaks_is_in_the_picture_however_small_they_come_up():
+    def screen(face: bool) -> bytes:
+        image = Image.new("RGB", (1280, 720), (20, 60, 70))
+        if face:
+            image.paste((230, 200, 180), (610, 190, 660, 235))
+        out = io.BytesIO()
+        image.save(out, "JPEG")
+        return out.getvalue()
+
+    speech, shown = PlayedSpeech(VAD), {at: screen(at == 5.1) for at in (0.0, 5.1, 7.2)}
+    speech.see(T - 3, _picture(200).jpeg_bytes)
+    for at, jpeg in shown.items():
+        speech.see(T + at, jpeg)
+    for began, face in ((4.0, 0.0), (5.0, 5.1), (5.2, 5.1), (9.0, 7.2)):  # the name of a caller comes up a moment after the first word
+        before, then = speech.around(T + began)
+        assert then.jpeg_bytes == shown[face] and then.ts <= T + began and before.ts == T - 3
 
 
 class _LLM:
@@ -161,6 +204,60 @@ def test_what_is_said_ends_a_wait_but_a_movement_no_longer_does(tmp_path):
     asyncio.run(rt.submit_text("play the game", wait=True))
     assert '"Now!"' in llm.texts[2]
     assert 0.45 < began[1] - began[0] < 1.2
+
+
+def test_what_is_said_meanwhile_holds_back_the_rest_of_a_reply(tmp_path):
+    def before(step):
+        if step == 1:
+            asyncio.get_running_loop().call_later(0.1, lambda: rt.hear_played("No, stop!", T, []))
+
+    llm = _LLM(["click 5 5\nwait 2000\nclick 6 6\n"], before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+    asyncio.run(rt.submit_text("play the game", wait=True))
+    done = str([m["content"] for m in rt.memory.messages() if m["role"] == "assistant"])
+    assert '"No, stop!"' in llm.texts[1] and "`click 6 6` and the lines after it were NOT carried out: something has been said" in done
+
+
+@pytest.mark.parametrize("to_it", [False, True], ids=["played", "said by the user"])
+def test_words_older_than_what_it_does_neither_stop_it_halfway_nor_hide_what_comes_of_it(tmp_path, to_it):
+    """It had read them on the screen already, or it reads them next. What the user says is heeded at once."""
+    asked: list[float] = []
+
+    def before(step):
+        asked.append(time.monotonic())
+        if step == 1:
+            rt.hear("Not that!") if to_it else rt.hear_played("Move the sun to the left.", T, [])
+
+    llm = _LLM(["click 5 5\nwait 300\nclick 6 6\nwait 2500\n"], before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+    asyncio.run(rt.submit_text("do what your partner says", wait=True))
+    done = str([m["content"] for m in rt.memory.messages() if m["role"] == "assistant"])
+    assert ("NOT carried out: something has been said" in done) == to_it
+    assert asked[1] - asked[0] < 0.3 if to_it else '"Move the sun to the left."' in llm.texts[1] and 1.25 < asked[1] - asked[0] < 1.8
+
+
+def test_where_the_screen_is_watched_all_the_time_older_words_do_not_make_it_wait_for_rest(tmp_path):
+    """What comes up later than that is noticed while the model is at work."""
+    asked: list[float] = []
+
+    def before(step):
+        asked.append(time.time())
+        if step == 1:
+            rt.hear_played("Move the sun to the left.", T, [])
+
+    llm = _LLM(["click 5 5\nwait 300\nclick 6 6\nwait 2500\n"], before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+    rt._turned_at, rt._turned = lambda: asked[0] + 0.5 if asked and time.time() >= asked[0] + 0.5 else 0.0, lambda look, settled: None
+    asyncio.run(rt.submit_text("do what your partner says", wait=True))
+    assert '"Move the sun to the left."' in llm.texts[1] and 0.65 < asked[1] - asked[0] < 1.0
+
+
+def test_who_acts_is_told_that_somebody_is_just_speaking(tmp_path):
+    llm = _LLM(["click 5 5\n"])
+    rt = _runtime(tmp_path, llm, mode="deep")
+    rt.played_goes_on = lambda: len(llm.texts) == 0
+    asyncio.run(rt.submit_text("play the game", wait=True))
+    assert ["is speaking on this computer just now" in text for text in llm.texts] == [True, False]
 
 
 @pytest.mark.parametrize(("longest_burst", "asked_at"), [(24, 13), (8, 12)])
@@ -249,7 +346,8 @@ def test_from_the_app_to_the_running_task(tmp_path):
 class _Ears:
     """In place of `windows.played_sound.PlayedSound`."""
 
-    def __init__(self, on_sound, on_picture, look):
+    def __init__(self, on_sound, on_picture, look, *, closely):
+        assert closely  # a wait ends early there, so what comes up later must be seen at once
         self.on_sound, self.on_picture, self.look, self.closed = on_sound, on_picture, look, False
 
     def close(self):
@@ -266,9 +364,10 @@ def test_a_helper_reads_what_is_said_on_the_ais_own_screen(tmp_path, monkeypatch
     monkeypatch.setattr("skydive_agent.agent.team._SETTLE_MS", 0)
 
     def play(ears):
+        began = time.time() - 2.1
         for i in range(3):
-            ears.on_picture(T + 0.7 * i, _picture(40 * i))
-        ears.on_sound(T, _sound((1.0, False), (0.6, True), (0.5, False)))
+            ears.on_picture(began + 0.7 * i, _picture(40 * i))
+        ears.on_sound(began, _sound((1.0, False), (0.6, True), (0.5, False)))
 
     async def run():
         import uvicorn
@@ -307,6 +406,8 @@ def test_a_helper_reads_what_is_said_on_the_ais_own_screen(tmp_path, monkeypatch
         told = [(text, shades) for text, shades in zip(llm.texts, llm.shades) if '"That one!"' in text]
         assert len(told) == 1 and "(on the screen at that moment: image 2)" in told[0][0] and "NOT the user" in told[0][0]
         assert told[0][1][:3] == pytest.approx([0, 40, 80], abs=3)
+        # What passed while it waited, and last the picture that it took itself: the others are smaller, so a place read off them would be wrong
+        assert "Motion sequence attached" in told[0][0] and told[0][1][3:] == pytest.approx([0, 40, 80, 255], abs=3)
         for _ in range(100):
             if heard[0].closed:
                 break
@@ -353,7 +454,9 @@ def test_silence_follows_when_the_output_stops_reporting():
 
 
 @windows_only
-def test_only_another_picture_is_delivered_with_the_time_it_came():
+@pytest.mark.parametrize("silent", [False, True])
+def test_only_another_picture_is_delivered_with_the_time_it_came(silent):
+    """`silent`: on the AI's own screen also while nothing plays."""
     from windows import played_sound as client
 
     began = time.perf_counter()
@@ -363,9 +466,73 @@ def test_only_another_picture_is_delivered_with_the_time_it_came():
         return _picture(40 * int((time.perf_counter() - began) / 0.35), ts=0.0)
 
     source = client.PlayedSound.__new__(client.PlayedSound)
-    source._stop, source._loud_at, source._epoch, source._look = threading.Event(), began, 0.0, look
+    source._stop, source._loud_at, source._epoch, source._look = threading.Event(), began - 600 * silent, 0.0, look
+    source._closely = silent
     source._on_picture = lambda at, picture: seen.append((at - began, _shade(picture)))
     threading.Timer(1.3, source._stop.set).start()
     source._watch()
     assert [shade for _at, shade in seen] == pytest.approx([0, 40, 80, 120], abs=3)
     assert all(-0.01 <= at - 0.35 * i < 0.2 for i, (at, _shade_) in enumerate(seen))
+
+
+def test_nobody_speaks_any_more_once_no_sound_comes(monkeypatch):
+    """Headphones pulled out in the middle of a word: what listens gets nothing more, not even silence."""
+    speech = PlayedSpeech(VAD)
+    speech.hear(T, _sound((0.5, False), (0.8, True)))
+    assert speech.goes_on
+    now = time.monotonic()
+    monkeypatch.setattr(played_sound.time, "monotonic", lambda: now + 1.5)
+    assert not speech.goes_on
+
+
+def test_words_from_before_the_last_command_do_not_end_a_wait_for_a_place(tmp_path):
+    """They are read with the next picture. Words that come while it waits do end it, and that is no success."""
+    asked: list[float] = []
+
+    def before(step):
+        asked.append(time.monotonic())
+        if step == 1:
+            rt.hear_played("Move the sun to the left.", T, [])
+        if step == 2:
+            asyncio.get_running_loop().call_later(0.2, lambda: rt.hear_played("Stop!", T, []))
+
+    llm = _LLM(["click 5 5\nwait 700 300 300\n", "wait 5000 300 300\n"], before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+
+    async def glance(mode="L"):
+        return Image.new("L", (320, 180), 90).convert(mode)
+
+    rt._glance = glance
+    asyncio.run(rt.submit_text("do what your partner says", wait=True))
+    assert asked[1] - asked[0] > 0.65 and asked[2] - asked[1] < 1.5
+    assert "ended early: something has been said, and nothing has come there yet" in llm.texts[2]
+
+
+@pytest.mark.parametrize(("end", "replies"), [
+    ('done "ok"', 1),
+    ('say "Saved."\ndone "ok"', 2),  # it may have to say something else now, but is not asked that again and again
+])
+def test_a_task_that_is_done_is_not_held_up_by_what_is_played(tmp_path, end, replies):
+    def before(step):
+        asyncio.get_running_loop().call_later(0.1, lambda: rt.hear_played("And now the news.", T + step, []))
+
+    said, llm = [], _LLM([f"click 5 5\nwait 1500\n{end}\n"] * 6, before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+    rt.on_event(lambda ev: said.append(ev.data["text"]) if ev.type == "assistant.reply" else None)
+    assert asyncio.run(rt.submit_text("close the window", wait=True))["status"] == "completed"
+    assert len(llm.texts) == replies and said == ["Saved."] * (replies > 1)
+
+
+def test_what_it_waited_for_has_not_come_because_somebody_sings(tmp_path):
+    def before(step):
+        asyncio.get_running_loop().call_later(0.2, lambda: rt.hear_played("And now the news.", T + step, []))
+
+    llm = _LLM(['wait 3000 300 300 green\ndone "It is green now"\n'], before)
+    rt = _runtime(tmp_path, llm, mode="deep")
+
+    async def glance(mode="L"):
+        return Image.new("L", (320, 180), 90).convert(mode)
+
+    rt._glance = glance
+    asyncio.run(rt.submit_text("tell me when it is green", wait=True))
+    assert len(llm.texts) == 2

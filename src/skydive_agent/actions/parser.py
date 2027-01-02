@@ -64,6 +64,9 @@ _INK_COLORS = {
 }
 
 
+_MORE_COLOURS = {"amber": "#ffb547", "sky": "#38bdf8", "mint": "#34d399", "ink": "#162235", "peach": "#ffcba4", "emerald": "#10b981", "rose": "#f472b6",
+                 "cream": "#fff5dc"}  # that are no names of CSS
+
 # ` key=value` at the end of a line, where the value may be quoted (`font="Malgun Gothic"`).
 _OPTION_TAIL_RE = re.compile(r"""(?:^|\s+)([A-Za-z_]+)=("[^"]*"|'[^']*'|[^\s"']+)$""")
 
@@ -72,6 +75,15 @@ _OPTION_TAIL_RE = re.compile(r"""(?:^|\s+)([A-Za-z_]+)=("[^"]*"|'[^']*'|[^\s"']+
 _BARE_FONT_RE = re.compile(r"""\bfont=([^"'=\s][^"'=]*?)(?=(?:\s+[A-Za-z_]+=[^"']*)?$)""")
 # Options written before the text: `size=40 "text"`
 _LEADING_OPTIONS_RE = re.compile(r"""((?:[A-Za-z_]+=(?:"[^"]*"|'[^']*'|[^\s"']+)\s+)+)((["']).*\3)""", re.DOTALL)
+
+
+def named_colour(name: str) -> list[int] | None:
+    """Red, green and blue of a colour that CSS or the ink on the screen knows, None = it is none."""
+    name = "".join(name.lower().split())
+    try:
+        return list(ImageColor.getrgb(_MORE_COLOURS.get(name, name))[:3])
+    except ValueError:
+        return None
 
 
 def _ink_color(value: str) -> str | None:
@@ -118,7 +130,7 @@ def hold_ms(args: dict) -> int:
 
 
 def _parse_rhythm(text: str, line: str) -> ActionCommand:
-    """`rhythm FROM_Y LINE_Y KEY=X ... [offset=MS]` or `rhythm osu "TITLE [DIFFICULTY]" [offset=MS]`"""
+    """`rhythm FROM_Y LINE_Y KEY=X ... [skip=COLOUR] [offset=MS]` or `rhythm osu "TITLE [DIFFICULTY]" [offset=MS]`"""
     words = text.split()
     if words[0].lower() == "osu":
         late = re.search(r"\s+offset=(\S+)$", text)
@@ -126,16 +138,18 @@ def _parse_rhythm(text: str, line: str) -> ActionCommand:
         if not name:
             raise ValueError("rhythm osu needs the name of the map")
         return ActionCommand(verb="rhythm", args={"map": name, "offset": _offset(late[1]) if late else 0}, raw=line)
-    offset, lanes = 0, []
-    for word in words[2:]:
+    offset, lanes, skip = 0, [], {}
+    for word in re.sub(r"(\bskip=[a-z]+) +(?=[a-z]+( |$))", r"\1", " ".join(words[2:]), flags=re.IGNORECASE).split():  # skip=light blue
         key, _, value = word.rpartition("=")
         if key.lower() == "offset":
             offset = _offset(value)
+        elif key.lower() == "skip":
+            skip = {"skip": named_colour(value) or value}  # who plays is told that there is no such colour
         else:
             lanes.append([key.lower(), _clamp(value)])
     if not lanes or not all(key for key, _ in lanes):
         raise ValueError("rhythm needs KEY=X for every lane")
-    return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset}, raw=line)
+    return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset, **skip}, raw=line)
 
 
 def _offset(raw: str) -> int:
@@ -352,6 +366,21 @@ def names_control(cmd: ActionCommand) -> bool:
     return cmd.verb in ("click", "double_click", "right_click") and not {"x", "y"} <= cmd.args.keys()
 
 
+def _parse_standing(verb: str, rest: str, line: str) -> ActionCommand | None:
+    """`every MS COMMAND`, `when "WORDS" COMMAND`, `habit X1 Y1 X2 Y2`, or `off` instead. "When it is done, ..." is a sentence."""
+    if _strip_inline_comment(rest).strip().lower() == "off":
+        return ActionCommand(verb=verb, args={"do": "off"}, raw=line)
+    if verb == "every":
+        rest = re.sub(r"^(\d+)\s*s\b", r"\g<1>000", rest)  # `every 2s`
+    if verb == "habit":
+        m = re.fullmatch(r"(\d+)[\s,]+(\d+)[\s,]+(\d+)[\s,]+(\d+)", _strip_inline_comment(rest).strip())
+        return ActionCommand(verb=verb, args={k: int(n) for k, n in zip(("x1", "y1", "x2", "y2"), m.groups())}, raw=line) if m else None
+    if not (m := re.fullmatch(r"(\d+)\s*(?:ms)?\s*[:,]?\s+(.+)" if verb == "every" else r"""["'](.+?)["']\s*[:,]?\s+(.+)""", rest, re.IGNORECASE)):
+        return None
+    given = {"ms": max(100, int(m[1]))} if verb == "every" else {"words": m[1]}
+    return ActionCommand(verb=verb, args={**given, "do": m[2].strip()}, raw=line)
+
+
 def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
@@ -391,6 +420,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return None
     if first_verb in ("track", "bridge"):  # Alone in its line: "Track the cup" is a sentence. They play by themselves, as `rhythm` does
         return None if _strip_inline_comment(parts[1] if len(parts) == 2 else "") else ActionCommand(verb="rhythm", args={first_verb: True}, raw=line)
+    if first_verb in ("every", "when", "habit") and len(parts) == 2:
+        return _parse_standing(first_verb, parts[1], line)
     if first_verb == "tune":  # `tune KEY` or `tune KEY X Y`, nothing else: "Tune the guitar" is a sentence
         m = re.fullmatch(r"(\S+)(?:\s+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?))?", _strip_inline_comment(parts[1] if len(parts) == 2 else ""))
         where = {"x": _clamp(m[2]), "y": _clamp(m[3])} if m and m[2] else {}
@@ -451,8 +482,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
 
     try:
         tokens = shlex.split(line)
-    except ValueError:
-        return None
+    except ValueError:  # an apostrophe in a remark behind it
+        if first_verb not in ("wait", "follow"):
+            return None
+        tokens = line.split()
     if not tokens:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
@@ -466,9 +499,10 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if verb == "drag" and len(rest) >= 4:
             x1, y1 = _parse_xy(rest[0], rest[1])
             x2, y2 = _parse_xy(rest[2], rest[3])
+            held = {"ms": int(ms[1])} if len(rest) > 4 and (ms := re.fullmatch(r"(\d{1,6})(?:ms)?", rest[4].lower())) else {}
             return ActionCommand(
                 verb="drag",
-                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2} | held,
                 raw=line,
             )
         if verb in ("stroke", "polyline", "path", "draw_path") and len(rest) >= 2:
@@ -506,7 +540,9 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                     args={"cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle": angle, "segments": segs},
                     raw=line,
                 )
-        if verb in ("mouse_down", "mouse_up") and len(rest) >= 2:
+        if verb == "follow" and [word.lower() for word in rest[:1]] == ["off"]:
+            return ActionCommand(verb=verb, args={}, raw=line)
+        if verb in ("mouse_down", "mouse_up", "follow") and len(rest) >= 2:
             x, y = _parse_xy(rest[0], rest[1])
             return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
         if verb == "scroll" and len(rest) >= 4:
@@ -531,7 +567,14 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         if verb == "monitor" and len(rest) == 1:
             return ActionCommand(verb="monitor", args={"number": int(rest[0])}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
+            ms = max(0, int(round(float(rest[0]))))
+            args = {"ms": min(10_000, ms)}
+            if m := re.fullmatch(r"[(\[]?([\d.]+)[\s,]+([\d.]+)[\s,)\]]*(.*)", " ".join(rest[1:])):
+                args["x"], args["y"] = _parse_xy(m[1], m[2])
+                args["ms"] = min(60_000, ms)  # nothing is missed meanwhile, as it ends by itself
+                if name := re.sub(r"(?:^|\s)#(?![0-9a-fA-F]{3,8}\b).*", "", m[3]).strip():
+                    args["colour"] = named_colour(name) or name  # who waits is told that there is no such colour
+            return ActionCommand(verb="wait", args=args, raw=line)
         if verb in ("noop", "standby", "hand_over"):
             return ActionCommand(verb=verb, args={}, raw=line)
         if verb in ("escalate", "plan"):
@@ -550,23 +593,25 @@ _DSML_BLOCK_INVOKE_RE = re.compile(
     re.DOTALL,
 )
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]\w*)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
     re.DOTALL,
 )
 
 
 # `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
 _NOTHING_ELSE_RE = re.compile(
-    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?|tune\s+\S+(?:\s+[\d.]+\s+[\d.]+)?"
+    r"(?:every|when|follow)\s+off|wait\s+\d+(?:\s+[\d.]+){2}\s+#?\w+"
+    r"|(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?|tune\s+\S+(?:\s+[\d.]+\s+[\d.]+)?"
     r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSRT]\d+|#\d+(?:\s+[a-z]+(?=\s+["']))?|\w+=\S+))*""",
     re.IGNORECASE,
 )
+_ORDERED_RE = re.compile(r"""^(?:(?:every\s+\d+(?:ms)?|when\s+"[^"]+")\s+){1,2}(?=[a-z_]+\s+\S)""", re.IGNORECASE)
 
 
 def command_lines(text: str) -> list[ActionCommand]:
     """The commands in `text`, if it is nothing else but them."""
     lines = [line for line in text.splitlines() if line.strip() and not line.strip().startswith("```")]
-    commands = [parse_action_line(line) if _NOTHING_ELSE_RE.fullmatch(_clean_line(line)) else None for line in lines]
+    commands = [parse_action_line(line) if _NOTHING_ELSE_RE.fullmatch(_ORDERED_RE.sub("", _clean_line(line))) else None for line in lines]
     return [] if None in commands else commands  # type: ignore[return-value]
 
 
@@ -596,8 +641,8 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
         what = " ".join(named[key].split()).replace('"', "'")
         numbered = re.fullmatch(r"#\d+", what) or key not in ("name", "text") and re.match(r"#?\d", what)
         return f"{v} " + (f"#{what.lstrip('#')}" if numbered else f'"{what}"') + f" {params.get('button', '')}"
-    if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
-        return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
+    if v in ("drag", "habit") and all(k in params for k in ("x1", "y1", "x2", "y2")):
+        return f"{v} {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
     if v == "scroll" and "x" in params and "y" in params:
         return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
     if v in ("type", "say", "open_app", "open_url", "done", "escalate", "remember", "forget", "unschedule", "open_skill", "find_old", "move_old", "background", "confirm"):
@@ -616,7 +661,15 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
             return f"{v} {val} {params.get('ms', '')}"
     if v == "wait":
         val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
-        return f"wait {val}"
+        return f"wait {val}" + (f" {params['x']} {params['y']} {params.get('colour') or params.get('color') or ''}" if {"x", "y"} <= params.keys() else "")
+    if v == "follow":
+        return f"follow {params['x']} {params['y']}" if {"x", "y"} <= params.keys() else f"follow {' '.join(params.values())}"
+    if v == "habit" and params:
+        return f"habit {' '.join(params.values())}"
+    if v in ("when", "every") and params:
+        do = params.get("command") or params.get("do") or [*params.values()][-1]
+        first = next((p for p in params.values() if p != do), "")
+        return f"{v} off" if do == "off" else f'when "{first}" {do}' if v == "when" else f"every {first} {do}"
     if v == "monitor" and params:
         return f"monitor {next(iter(params.values()))}"
     if v in ("clear", "standby", "hand_over", "track", "bridge"):

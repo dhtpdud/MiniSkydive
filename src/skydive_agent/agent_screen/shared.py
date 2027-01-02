@@ -269,7 +269,7 @@ class UsersRoom(Room):
     """With one task on it, the screen is used as if this were not here."""
 
     def __init__(self, desk: Any, coord_space: str) -> None:
-        super().__init__(desk, SimpleNamespace(coord_space=coord_space))
+        super().__init__(desk, SimpleNamespace(coord_space=coord_space, follows=False, stop_following=lambda: None))  # the session has the real ones
         self.leads: set[str] = set()
         self.arranging = False  # the task manager opens and moves windows
         self._opens = asyncio.Lock()

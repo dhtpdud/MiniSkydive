@@ -27,6 +27,7 @@ OURS = "the user is being asked something in MiniSkydive's own window there, whi
 OWN = "MiniSkydive's own window is there, which only the user can use: go on in another place or window, or `say` what they would have to do in it"
 ASK_AGAIN = "; the user has NOT been asked: give `confirm` again on the line before it"
 NEEDS_YES = "this sends, pays or deletes something, which needs the user's yes: do not do it in another way, report it instead"
+MOVED = "nothing was pressed: a button that sends, pays or deletes something stands there now. `click` it if that is meant"
 NOT_ASKED = "nobody can be asked here: `say` what you would do, and `done`"
 REFUSALS = (NO, NOBODY, SOMETHING_ELSE, CHANGED)
 GONE = "nothing was clicked: something else has just come up there"
@@ -36,7 +37,7 @@ THEIRS = (
 )
 
 _ENTER, _SPACE, _DELETE, _SHIFT, _CTRL, _ALT, _WIN = 0x0D, 0x20, 0x2E, 0x10, 0x11, 0x12, 0x5B
-_CLICKS = ("click", "double_click", "mouse_down", "drag", "stroke")
+_CLICKS = ("click", "double_click", "mouse_down", "drag", "stroke", "follow")
 _KEYS = ("press", "hotkey", "type")
 ACTING = frozenset({*_CLICKS, *_KEYS, "right_click", "open_url", "rhythm"})
 _PRESSED = ("button", "menuitem", "link", "item", "text")  # "text": a button that a page or an app has only drawn
