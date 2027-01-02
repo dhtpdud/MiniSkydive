@@ -175,7 +175,8 @@ class Bars:
             done = {run: bar.base - (run[1] - run[0]) if self.empties else run[1] - run[0] for run in there}
             near = [r for r in there if abs(r[0] - bar.left) <= 2 and bar.length - 3 <= done[r] <= due + late + 3]
             if not near:
-                near = [r for r in there if max(bar.length, due - late) - 2 <= done[r] <= due + late / 2 + 3
+                unsure = (now - bar.at) * bar.speed / 4  # the longer it was not seen
+                near = [r for r in there if max(bar.length, due - late) - 2 <= done[r] <= due + late / 2 + 3 + unsure
                         and not any(abs(r[0] - b[0]) <= 2 and abs(r[1] - b[1]) <= 2 for b in bar.beside)]
                 if not near and not frozen and whole and due < 0.9 * whole and self._turned(bar, picture[bar.row], now):
                     continue
@@ -253,7 +254,7 @@ class Bars:
                 # It grows as fast as before, and began only now: it was not there all the time
                 speed, lately = abs(is_ - was[1]) / (now - was[0]), grown / (now - then)
                 steady = 0.6 * lately < speed < 1.8 * lately
-                if steady and self.empties and was[2] < _LONGEST_S * speed:
+                if steady and self.empties and _LEAST <= was[2] < _LONGEST_S * speed:
                     found.append(Bar(row, left, colour, [(was[0], was[2] - was[1]), (now, was[2] - is_)], self, was[2]))
                 elif steady and not self.empties and is_ < 6 * _PAIR_S * speed:
                     found.append(Bar(row, left, colour, [(was[0], was[1]), (now, is_)], self))
@@ -295,12 +296,16 @@ def _growing(picture: np.ndarray, before: np.ndarray, new: np.ndarray) -> dict[t
             thick = next(to - from_ for from_, to in _runs((np.abs(across - colour) < _SAME).all(axis=1)) if from_ <= min(row, _THICK) < to)
             if thick <= _THICK:  # or it is the background, where something thin has gone by
                 found.append((int(np.abs(picture[row, end + 2] - colour).sum()), row, left, end + 1 - left, end + 1 - start, colour))
-    best: dict[tuple[int, int], tuple[int, int, np.ndarray]] = {}
-    # Its upper and lower edge are often paler, and shorter if it is round
-    for _, row, left, length, grown, colour in sorted(found, key=lambda f: (-(f[3] // 3), -f[0])):
-        if not any(abs(row - r) <= _THICK and left < x + long and x < left + length for (r, x), (long, *_) in best.items()):
-            best[row, left] = length, grown, colour
-    return best
+    best: list[list[tuple[int, int, int, int, int, np.ndarray]]] = []  # for each bar its longest row, and the clearest of those about as long
+    # Its upper and lower edge are often paler, and shorter if it is round, or a little longer if it shines
+    for one in sorted(found, key=lambda f: (-f[3], -f[0])):
+        clear, row, left, length, *_ = one
+        of = next((b for b in best if abs(row - b[0][1]) <= _THICK and left < b[0][2] + b[0][3] and b[0][2] < left + length), None)
+        if of is None:
+            best.append([one, one])
+        elif clear > of[1][0] and length >= 0.85 * of[0][3] - 2:
+            of[1] = one
+    return {(row, left): (length, grown, colour) for _, (_, row, left, length, grown, colour) in best}
 
 
 def _left_end(line: np.ndarray, colour: np.ndarray, at: int) -> int:
@@ -587,7 +592,8 @@ class Countdowns:
         for c in range(3):
             new |= np.maximum(picture[..., c], before[..., c]) - np.minimum(picture[..., c], before[..., c]) > _SAME
         new[:, :_SHORTEST] = new[:, -_SHORTEST:] = new[:_SHORTEST] = new[-_SHORTEST:] = False
-        # Where the rest of a bar is seen too, that one runs empty while the bar fills up. Of such two the one counts that did so before.
+        # Where the rest of a bar is seen too, that one runs empty while the bar fills up. Of such two the one counts that did so before,
+        # or else the bar itself, as round ends make the rest longer.
         # And what has just filled up often goes back again: that is no new one either
         for finder in sorted(self._only or self._finders, key=lambda f: -self._told[f]):
             for bar in finder.find(now, picture, then, before, new):
@@ -596,8 +602,13 @@ class Countdowns:
                         other.all = [b for b in other.all if not _touch(b.box, bar.box)]
                     finder.all.append(bar)
                     continue
-                twin = any(other.of is not finder and _touch(bar.box, other.box) for other in self._all())
-                if not twin and not any(_goes_back(bar, done) for done in self._done):
+                if any(_goes_back(bar, done) for done in self._done):
+                    continue
+                twins = [other for other in self._all() if other.of is not finder and _touch(bar.box, other.box)]
+                if all(other.of.empties and not finder.empties and self._told[other.of] <= self._told[finder] for other in twins):
+                    for other in twins:
+                        other.of.all.remove(other)
+                        bar.asked = bar.asked or other.asked
                     finder.all.append(bar)
 
     def _all(self) -> list[Bar]:

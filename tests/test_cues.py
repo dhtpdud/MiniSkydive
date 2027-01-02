@@ -81,6 +81,51 @@ def test_a_bar_that_moves_aside_for_a_second_one_goes_on_there():
     assert bars_found(draw, 12) == pytest.approx([1, 4, 7, 7.7, 10, 10.7], abs=0.05)
 
 
+def test_the_clear_row_of_a_shining_bar_is_followed_not_its_edge():
+    """From a real game: the pale row beneath it was two pixels longer, and its colour like that of no other bar."""
+    def draw(picture, t):
+        now = t % 2
+        if now < 1:
+            picture[40:43, 72:72 + round(100 * now)] = (150, 220, 250)
+            picture[43, 70:74 + round(100 * now)] = (70, 90, 110)
+
+    bars = Countdowns()
+    for n in range(round(0.8 * FPS)):
+        picture = np.full((200, 320, 3), 30, np.uint8)
+        draw(picture, n / FPS)
+        bars.look(n / FPS, picture)
+    assert [bar.looks.tolist() for bar in bars.bars] == [[150, 220, 250]]
+    assert bars_found(draw, 6) == pytest.approx([1, 3, 5], abs=0.05)
+
+
+def test_a_bar_counts_rather_than_its_rest_that_was_found_first():
+    """Round ends make the rest longer, so that one would end later."""
+    def draw(picture, t):
+        now = t % 2
+        if now < 1:
+            picture[40:44, 62:178] = (60, 60, 160)
+            if now > 0.3:  # the rest is clear before the bar itself can be seen
+                picture[40:44, 70:70 + round(100 * now)] = (90, 220, 250)
+            else:
+                picture[40:44, 62:70 + round(100 * now)] = 30
+
+    assert bars_found(draw, 6) == pytest.approx([1, 3, 5], abs=0.05)
+
+
+def test_a_bar_that_jumps_while_no_picture_came_goes_on():
+    bars, full = Countdowns(), []
+    for n in range(4 * FPS):
+        picture, t = np.full((200, 320, 3), 30, np.uint8), n / FPS
+        now = t % 2
+        if now < 1:
+            left = 40 if t > 2.6 else 120
+            # its first lengths came a little early, so it seems slower than it is
+            picture[40:44, left:left + round(max(100 * now, 12 + 76 * now if now < 0.5 else 0))] = (90, 220, 250)
+        if not 2.55 < t < 2.85:  # the PC was busy
+            full += bars.look(t, picture)
+    assert [bar.full_at for bar in full] == pytest.approx([1, 3], abs=0.05)
+
+
 def test_once_it_is_known_what_counts_nothing_else_is_in_its_way():
     bars, full = Countdowns(), []
     other = bars._finders[4]
