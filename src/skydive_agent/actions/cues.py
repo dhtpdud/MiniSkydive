@@ -474,7 +474,7 @@ class Player:
                 return
             moment.changes = self._changes(moment.at)
             (alike, key), (other, _) = [*moment.like, (-1.0, ""), (-1.0, "")][:2]
-            if alike >= _SURE[0] and alike - other >= _SURE[1] and not self._learning():
+            if alike >= _SURE[0] and alike - other >= _SURE[1] and self._kinds.times(key) >= _OFTEN:
                 self._learn(moment, key)
                 return
             moment.after = self._question([min(self._shown, key=lambda p: abs(p[0] - moment.at - at))[1] for at in _AROUND])
@@ -493,23 +493,25 @@ class Player:
 
     def _decide(self, moment: Moment, since: float) -> None:
         (alike, key), (other, _) = [*moment.like, (-1.0, ""), (-1.0, "")][:2]
-        if alike >= _SURE[0] and alike - other >= _SURE[1]:
+        # With only one known kind, nothing tells what belongs to it and what happens at every moment
+        told_apart = len(moment.like) > 1
+        if told_apart and alike >= _SURE[0] and alike - other >= _SURE[1]:
             self._hit(moment, key, f"like {alike:.2f}")
+        elif since < _LOOKS_S:
             return
-        if since < _LOOKS_S or not moment.like and self._kinds.known:
-            return
-        if alike >= _RATHER[0] and alike - other >= _RATHER[1]:
+        elif told_apart and alike >= _RATHER[0] and alike - other >= _RATHER[1]:
             self._hit(moment, key, f"rather like {alike:.2f}")
-            return
-        told = [answer() for answer in moment.told]
-        if told and told[-1] is None and since < _PATIENCE * moment.took or not told and since < _AFTER[-2][1]:
-            return
-        said = next((answer for answer in reversed(told) if answer in self._keys), "")
-        if said and not self._kinds.times(said):
-            self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
-        elif moment.like:
-            alike, key = max((alike + _SAID * (key == said), key) for alike, key in moment.like)
-            self._hit(moment, key, f"most like {alike:.2f}, told {said}")
+        else:
+            told = [answer() for answer in moment.told]
+            late = since >= _PATIENCE * moment.took
+            if not late and (told and told[-1] is None or self._kinds.known and not moment.like) or since < _AFTER[-2][1] and not told:
+                return
+            said = next((answer for answer in reversed(told) if answer in self._keys), "")
+            if said and not (moment.like and self._kinds.times(said)):
+                self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
+            elif moment.like:
+                alike, key = max((alike + _SAID * (key == said), key) for alike, key in moment.like)
+                self._hit(moment, key, f"most like {alike:.2f}, told {said}")
 
     def _hit(self, moment: Moment, key: str, why: str) -> None:
         self._press(key)

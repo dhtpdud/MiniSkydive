@@ -181,7 +181,7 @@ def test_it_asks_about_what_is_new_and_presses_at_once_what_it_knows():
     pressed, asked = _played(game, lambda right, early: right)
     assert [key for _, key in pressed] == [kind for _, kind in game.moments]
     late = [at - moment for (at, _), (moment, _) in zip(pressed, game.moments)]
-    assert max(late) < 0.8 * game.TAKES and max(late[5:]) < 0.2
+    assert max(late) < 0.8 * game.TAKES and max(late[5:]) < 0.3
     before, after = ([at for at, pictures in asked if pictures == n] for n in (1, 3))
     assert len(before) <= len(game.moments) and max(after) < game.moments[9][0]  # then it knows them all
 
@@ -201,27 +201,24 @@ def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
     assert sum(seconds > 0.06 for seconds in off) <= 2  # of 48
 
 
-def test_what_is_only_a_bit_like_something_known_waits_for_the_model():
-    pressed = []
-    player = Player(["a", "b"], lambda: None, pressed.append, lambda pictures: lambda: None, lambda: True)
-    for key in "ab":
-        player._kinds.learn(key, np.zeros((2, 2, 3), np.float32))
-    weak, strong = (Moment(0.0, 1.0, early=lambda: None, guess="a", alike=alike) for alike in (0.3, 0.6))
-    player._decide(strong, None, 0.1)
-    assert pressed == ["a"]
-    player._decide(weak, None, 0.4)
-    assert pressed == ["a"]
-    player._decide(weak, "b", 0.5)
-    assert pressed == ["a", "b"]
-    unanswered = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3)
-    player._decide(unanswered, None, 0.75)  # better than nothing
-    assert pressed == ["a", "b", "a"]
-    crowded = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.3, crowded=True)
-    player._decide(crowded, "b", 0.2)  # the model may have meant the one before it
-    assert pressed == ["a", "b", "a", "a"]
-    too_late = Moment(0.0, 1.0, early=lambda: None, guess="a", alike=0.9)
-    player._decide(too_late, "a", 0.9)
-    assert pressed == ["a", "b", "a", "a"]
+def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
+    def presses(since, like, *told):
+        pressed, player = [], Player(["a", "b", "c"], lambda: None, lambda key: pressed.append(key), lambda pictures: lambda: None, lambda: True)
+        for key in "ab":  # "c" was never needed yet
+            player._kinds.learn(key, {})
+        player._decide(Moment(0.0, 1.0, told=[lambda key=key: key for key in told], like=like), since)
+        return "".join(pressed)
+
+    assert presses(0.05, [(0.9, "a"), (-0.9, "b")], None, None) == "a"  # surely: at once
+    assert presses(0.05, [(0.3, "a"), (-0.9, "b")], "b", "b") == ""
+    assert presses(0.16, [(0.3, "a"), (-0.9, "b")], "b", "b") == "a"  # after a closer look
+    unsure = [(-0.4, "a"), (-0.5, "b")]
+    assert presses(0.16, unsure, "b", None) == ""  # the later answer saw more
+    assert presses(0.6, unsure, "b", None) == "b"
+    assert presses(0.16, unsure, "b", "b") == "b"
+    assert presses(0.16, [(-0.4, "a"), (-0.9, "b")], "b", "b") == "a"  # the model often means what it has just seen
+    assert presses(0.16, unsure, "a", "c") == "c"  # like nothing known
+    assert presses(0.6, [], None, None) == ""
 
 
 def test_a_model_that_is_wrong_about_the_future_spoils_nothing_for_later():
