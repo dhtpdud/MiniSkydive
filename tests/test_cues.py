@@ -201,6 +201,29 @@ def test_a_busy_pc_shows_few_pictures_and_the_moments_are_known_all_the_same():
     assert sum(seconds > 0.06 for seconds in off) <= 2  # of 48
 
 
+def test_that_a_second_bar_was_there_too_tells_nothing():
+    """As in a real game of 2027-01-02: each splash so far had come while two bars showed, and then whatever came with two bars was taken for one."""
+    def changes(*where):
+        change = np.zeros((45, 80, 14), np.float32)
+        for row, column in where:
+            change[row : row + 4, column : column + 4] = 60
+        return {pair: change for pair in cues._PAIRS}
+
+    bars, splash, pot = [(2, 20), (2, 30), (2, 40), (2, 50)], (35, 20), (20, 40)
+
+    def like_a_splash(known_bars):
+        kinds = cues.Kinds()
+        for bar in known_bars:
+            kinds.bar(*bar)
+        for _ in range(3):
+            kinds.learn("splash", changes(splash, *bars))
+            kinds.learn("pot", changes(pot))
+        return {key: alike for alike, key in kinds.like(changes(pot, *bars))}["splash"]
+
+    assert like_a_splash([]) > 0.5
+    assert like_a_splash([(0.2, 0.0, 0.7, 0.1)]) < -0.9
+
+
 def test_how_it_decides_between_what_it_sees_and_what_the_model_says():
     def presses(since, like, *told, new=None, never="c"):
         pressed, player = [], Player(["a", "b", *never], lambda: None, lambda key: pressed.append(key), lambda pictures, keys: lambda: None, lambda: True)

@@ -49,6 +49,7 @@ _CLEARLY = 3.0  # times more than usual
 _ENOUGH = 4.0  # one place alone may not decide more than this
 _USUAL_OF = 120  # quiet times, each 0.1 s apart
 _BESIDE = 12  # what changes often at one place may do so this many places beside it: what goes on in a picture mostly moves sideways
+_FRAME = 0.3  # of a full bar's length: so far around a bar its label and its frame reach, which say as little as the bar itself
 _OTHERS = 2.0  # what also changes at the moments of other kinds counts so much more than what changes anyway
 
 # --- which key. How much alike: 1 is just like the known ones, 0 and less like none of them
@@ -320,6 +321,19 @@ class Kinds:
         self._usual: dict[tuple[int, int], list] = {}  # how often it was seen, and the mean of its squares
         self._seen: dict[str, dict[tuple[int, int], list]] = {}  # of each kind: how often, the sum, and the sum of the squares
         self._times: dict[str, int] = {}
+        self._bars: set[tuple[float, float, float, float]] = set()
+
+    def bar(self, left: float, top: float, right: float, bottom: float) -> None:
+        """Here was a bar, in shares of the picture. What changes there says nothing: a second bar comes along with whatever happens then."""
+        self._bars.add((round(left, 2), round(top, 2), round(right, 2), round(bottom, 2)))
+
+    def _free(self, rows: int, columns: int) -> np.ndarray:
+        """The places where no bar was."""
+        free = np.ones((rows, columns, 1), bool)
+        edge = max(_MIXED) // 2  # so far it is mixed with the places around it
+        for left, top, right, bottom in self._bars:
+            free[max(0, int(top * rows) - edge) : max(0, int(bottom * rows) + edge + 1), max(0, int(left * columns) - edge) : max(0, int(right * columns) + edge + 1)] = False
+        return free
 
     def quiet(self, changes: Changes) -> None:
         """This changed while nothing happened."""
@@ -346,6 +360,7 @@ class Kinds:
         if not any(after >= len(_BEFORE) for after, _ in changes):
             return []  # nothing yet from after the moment
         found = {key: np.zeros((2, len(_MIXED))) for key in self._seen}
+        free = self._free(*next(iter(changes.values())).shape[:2])
         for pair, change in changes.items():
             quiet = self._usual.get(pair) or self._usual.get((len(_BEFORE) + 1, pair[1]))  # the later spans are like the second one
             usual = (np.maximum(quiet[1], _around(quiet[1])) if quiet else 0.0) + _ANYWAY
@@ -356,7 +371,7 @@ class Kinds:
                 then = total / times
                 # How much likelier it is that this is such a moment again than that it is a quiet one
                 most = then**2 / (2 * spread)
-                clear = most * times > _CLEARLY**2 / 2
+                clear = (most * times > _CLEARLY**2 / 2) & free
                 fits = np.where(clear, then * change / spread - most, 0)
                 most = np.where(clear, most, 0)
                 for n in range(len(_MIXED)):
@@ -395,6 +410,7 @@ class Player:
         self._picture: np.ndarray | None = None
         self._moments: list[Moment] = []
         self._questions = 0
+        self._unsure: set[str] = set()  # those that were not recognised when they came last
         self._quiet_at = 0.0
         self._last_at = 0.0  # when the last moment was
         self.presses = 0
@@ -429,6 +445,8 @@ class Player:
         for bar in self._bars.look(now, picture):
             self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.asked))
             self._last_at = bar.full_at
+            (height, width), around = picture.shape[:2], _FRAME * bar.length
+            self._kinds.bar((bar.left - around) / width, (bar.row - around) / height, (bar.left + bar.length + around) / width, (bar.row + around) / height)
         self._ask_early(now)
         self._learn_usual(now)
         for moment in self._moments:
@@ -463,7 +481,7 @@ class Player:
         return [key for key in self._keys if not self._kinds.times(key)]
 
     def _ask_early(self, now: float) -> None:
-        if all(self._kinds.times(key) >= _OFTEN for key in self._keys):
+        if all(self._kinds.times(key) >= _OFTEN for key in self._keys) and not self._unsure:
             return
         for bar in self._bars.bars:
             asked = bar.asked
@@ -542,6 +560,8 @@ class Player:
         self.log.append((moment.at, key, why))
 
     def _learn(self, moment: Moment, key: str) -> None:
+        recognised = moment.like and moment.like[0][1] == key and moment.like[0][0] >= _RATHER[0]
+        (self._unsure.discard if recognised else self._unsure.add)(key)
         self._kinds.learn(key, moment.changes)
         if moment.pressed != key:
             self.log.append((moment.at, None, f"it was {key}"))
