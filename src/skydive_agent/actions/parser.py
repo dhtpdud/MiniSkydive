@@ -138,6 +138,19 @@ def _parse_rhythm(text: str, line: str) -> ActionCommand:
     return ActionCommand(verb="rhythm", args={"from": _clamp(words[0]), "line": _clamp(words[1]), "lanes": lanes, "offset": offset}, raw=line)
 
 
+_CUES = r"""cues((?:\s+[^\s="]+="[^"]*")+)(?:\s+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?))?"""
+
+
+def _parse_cues(text: str, line: str) -> ActionCommand | None:
+    """`cues KEY="what happens" ... [X Y]`. `ask=` at the end comes from the app itself: where the player may ask what it sees"""
+    m = re.fullmatch(_CUES + r"(?:\s+ask=(\d+:\w+))?", text, re.IGNORECASE)
+    if not m:
+        return None
+    cues = [[key.lower(), what.strip()] for key, what in re.findall(r'([^\s="]+)="([^"]*)"', m[1])]
+    return ActionCommand(verb="rhythm", args={
+        "cues": cues, **({"x": _clamp(m[2]), "y": _clamp(m[3])} if m[2] else {}), **({"ask": m[4]} if m[4] else {})}, raw=line)
+
+
 def _offset(raw: str) -> int:
     return max(-500, min(500, int(float(raw))))
 
@@ -395,6 +408,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         m = re.fullmatch(r"(\S+)(?:\s+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?))?", _strip_inline_comment(parts[1] if len(parts) == 2 else ""))
         where = {"x": _clamp(m[2]), "y": _clamp(m[3])} if m and m[2] else {}
         return ActionCommand(verb="rhythm", args={"tune": m[1].lower(), **where}, raw=line) if m else None
+    if first_verb == "cues":
+        return _parse_cues(_strip_inline_comment(line), line)
     if first_verb in ("circle", "ellipse") and len(parts) == 2 and "=" in parts[1]:
         try:
             if (sampled := _sample_overlay_shape(first_verb, parts[1], line)) is not None:
@@ -557,8 +572,8 @@ _DSML_PARAM_RE = re.compile(
 
 # `parse_action_line` is lenient: "Press Enter to submit" and "Type your answer in the box" are commands to it
 _NOTHING_ELSE_RE = re.compile(
-    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?|tune\s+\S+(?:\s+[\d.]+\s+[\d.]+)?"
-    r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSRT]\d+|#\d+(?:\s+[a-z]+(?=\s+["']))?|\w+=\S+))*""",
+    r"(?:press|hotkey)\s+\S+(?:\s+\d+(?:ms)?)?|tune\s+\S+(?:\s+[\d.]+\s+[\d.]+)?|" + _CUES
+    + r"""|[a-z_]+(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[-\d.,()]+(?:ms)?|left|right|middle|skill|[MSRT]\d+|#\d+(?:\s+[a-z]+(?=\s+["']))?|\w+=\S+))*""",
     re.IGNORECASE,
 )
 
