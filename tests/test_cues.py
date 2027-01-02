@@ -98,18 +98,20 @@ def test_the_clear_row_of_a_shining_bar_is_followed_not_its_edge():
     assert bars_found(draw, 6) == pytest.approx([1, 3, 5], abs=0.05)
 
 
-def test_a_bar_counts_rather_than_its_rest_that_was_found_first():
-    """Round ends make the rest longer, so that one would end later."""
+def test_the_ground_on_which_a_bar_fills_up_is_no_bar_that_runs_empty():
+    """From a real game: it was taken for one where a word stood above it, and it ends later than the bar."""
     def draw(picture, t):
-        now = t % 2
-        if now < 1:
-            picture[40:44, 62:178] = (60, 60, 160)
-            if now > 0.3:  # the rest is clear before the bar itself can be seen
-                picture[40:44, 70:70 + round(100 * now)] = (90, 220, 250)
-            else:
-                picture[40:44, 62:70 + round(100 * now)] = 30
+        picture[20:60, 50:190] = (20, 15, 10)
+        picture[28:46, 100:130] = (90, 220, 250)  # the word
+        picture[48:51, 70:70 + round(100 * (t % 2))] = (90, 220, 250)
 
-    assert bars_found(draw, 6) == pytest.approx([1, 3, 5], abs=0.05)
+    bars = Countdowns()
+    bars._finders = [finder for finder in bars._finders if finder.empties]  # as if the bar itself had not been seen yet
+    for n in range(FPS):
+        picture = np.full((200, 320, 3), 60, np.uint8)
+        draw(picture, n / FPS)
+        bars.look(n / FPS, picture)
+        assert not bars.bars
 
 
 def test_a_bar_that_jumps_while_no_picture_came_goes_on():
@@ -174,6 +176,20 @@ def test_two_rings_at_once_and_what_opens_is_no_cue():
         ring(picture, 150, 60, 5 + 40 * (t % 1))  # a wave that goes out
 
     assert bars_found(draw, 8.5) == pytest.approx([n + at for n in (0, 3, 6) for at in (1.2, 1.6, 2)], abs=0.07)
+
+
+def test_a_bar_that_fills_up_in_a_ring_does_not_take_its_place():
+    bars, full, followed = Countdowns(), [], []
+    for n in range(2 * FPS):
+        picture, t = np.full((200, 320, 3), 30, np.uint8), n / FPS
+        if t < 1.5:
+            ring(picture, 100, 160, 80 - 40 * t)
+        if t > 0.5:
+            picture[98:102, 145:145 + round(25 * (t - 0.5))] = (90, 220, 250)
+        full += bars.look(t, picture)
+        followed.append(any(isinstance(bar, countdowns.Ring) for bar in bars.bars))
+    assert all(followed[round(0.45 * FPS):round(1.4 * FPS)])
+    assert [bar.full_at for bar in full if isinstance(bar, countdowns.Ring)] == pytest.approx([1.5], abs=0.06)
 
 
 def test_what_happens_in_a_ring_is_seen():

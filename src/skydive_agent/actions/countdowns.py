@@ -292,9 +292,10 @@ def _growing(picture: np.ndarray, before: np.ndarray, new: np.ndarray) -> dict[t
             left = _left_end(picture[row], colour, end - 1)
             if left >= start - 1 or abs(left - _left_end(before[row], colour, start - 1)) > 1:
                 continue  # its other end does not stay where it is
-            across = picture[max(0, row - _THICK) : row + _THICK + 1, start - 2].astype(np.int16)
-            thick = next(to - from_ for from_, to in _runs((np.abs(across - colour) < _SAME).all(axis=1)) if from_ <= min(row, _THICK) < to)
-            if thick <= _THICK:  # or it is the background, where something thin has gone by
+            across = picture[max(0, row - _THICK) : row + _THICK + 1, [left + (end - left) * n // 10 for n in (1, 3, 5, 7, 9)]].astype(np.int16)
+            alike = (np.abs(across - colour) < _SAME).all(axis=2)
+            thin = [next(to - from_ for from_, to in _runs(at) if from_ <= min(row, _THICK) < to) <= _THICK for at in alike.T]
+            if sum(thin) > 2:  # or it is the background, where something thin has gone by. There may be a word above it in some places
                 found.append((int(np.abs(picture[row, end + 2] - colour).sum()), row, left, end + 1 - left, end + 1 - start, colour))
     best: list[list[tuple[int, int, int, int, int, np.ndarray]]] = []  # for each bar its longest row, and the clearest of those about as long
     # Its upper and lower edge are often paler, and shorter if it is round, or a little longer if it shines
@@ -592,8 +593,7 @@ class Countdowns:
         for c in range(3):
             new |= np.maximum(picture[..., c], before[..., c]) - np.minimum(picture[..., c], before[..., c]) > _SAME
         new[:, :_SHORTEST] = new[:, -_SHORTEST:] = new[:_SHORTEST] = new[-_SHORTEST:] = False
-        # Where the rest of a bar is seen too, that one runs empty while the bar fills up. Of such two the one counts that did so before,
-        # or else the bar itself, as round ends make the rest longer.
+        # Where the rest of a bar is seen too, that one runs empty while the bar fills up. Of such two the one counts that did so before.
         # And what has just filled up often goes back again: that is no new one either
         for finder in sorted(self._only or self._finders, key=lambda f: -self._told[f]):
             for bar in finder.find(now, picture, then, before, new):
@@ -602,13 +602,8 @@ class Countdowns:
                         other.all = [b for b in other.all if not _touch(b.box, bar.box)]
                     finder.all.append(bar)
                     continue
-                if any(_goes_back(bar, done) for done in self._done):
-                    continue
-                twins = [other for other in self._all() if other.of is not finder and _touch(bar.box, other.box)]
-                if all(other.of.empties and not finder.empties and self._told[other.of] <= self._told[finder] for other in twins):
-                    for other in twins:
-                        other.of.all.remove(other)
-                        bar.asked = bar.asked or other.asked
+                twin = any(other.of is not finder and _touch(bar.box, other.box) for other in self._all())
+                if not twin and not any(_goes_back(bar, done) for done in self._done):
                     finder.all.append(bar)
 
     def _all(self) -> list[Bar]:
