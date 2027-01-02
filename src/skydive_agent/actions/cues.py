@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -35,20 +35,32 @@ _NEARLY = 0.8  # of its full length
 _SLOW = 0.4  # of the usual speed: what grows slower than that is no bar for one moment, but for instance the progress of the game
 
 # --- what happens. Times are seconds from the moment
-_BEFORE = (-0.4, -0.03)
-_AFTER = (0.02, 0.11)
-_ACROSS = 150  # places across the picture at which it is compared
-_NOISE = 4.0  # of 255: what every place changes by anyway
-_LIKE = 0.2  # how much alike it must be to a known kind ...
-_CLEARER = 0.1  # ... and how much more than to any other
-_RATHER_LIKE = 0.5  # so much alike is sure, and pressed at once
-_VERY_LIKE = 0.7  # ... but so much while some keys have not been needed yet, as what is new can look a bit like something known
-_KEEPS = 6  # of each kind, the last ones
-_SURE = 2  # times that a kind was seen, before nobody is asked about it any more
-MAX_QUESTIONS = 100  # in one game: one or two for each moment
-_EARLY = 0.15  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
-_LATE = 0.8  # of the same time: what is pressed later than that after the moment would count for nothing, or for something else
-_WAITS = 0.55  # of the same time: so long the model may still answer, when it is not sure here. A late key is worth more than a wrong one
+_BEFORE = ((-0.5, -0.35), (-0.33, -0.18), (-0.14, -0.02))
+_AFTER = ((0.01, 0.06), (0.06, 0.11), (0.11, 0.16), (0.16, 0.22), (0.22, 0.3))
+_SPANS = _BEFORE + _AFTER
+# What is compared: how each span differs from earlier ones. What only stands there, or is different in every level, says nothing
+_PAIRS = ((1, 0), (2, 1), (2, 0), *((after, before) for after in range(3, len(_SPANS)) for before in (2, 0)))
+_ACROSS = 80  # places across the picture at which it is compared
+_WIDE = 960  # pixels across are enough to see edges
+_EVERY_S = 0.035  # so often at most a picture is worked out for it
+_MIXED = (1, 4)  # times each place is mixed with those around it: small things are lost by it, and the same thing is never at quite the same place
+_ANYWAY = np.array(([6.0] * 3 + [2.0] * 4) * len(_MIXED), np.float32) ** 2  # every place changes by so much anyway: 3 colours, edges in 4 directions
+_CLEARLY = 3.0  # times more than usual
+_ENOUGH = 4.0  # one place alone may not decide more than this
+_USUAL_OF = 120  # quiet times, each 0.1 s apart
+_BESIDE = 12  # what changes often at one place may do so this many places beside it: what goes on in a picture mostly moves sideways
+_OTHERS = 2.0  # what also changes at the moments of other kinds counts so much more than what changes anyway
+
+# --- which key. How much alike: 1 is just like the known ones, 0 and less like none of them
+_SURE = (0.5, 0.3)  # so much alike, and so much more than any other: pressed at once
+_RATHER = (-0.1, 0.3)  # ... and this after a closer look. What was never seen before is mostly at -0.9
+_LOOKS_S = 0.15  # so long after the moment it is looked at more closely before a key is pressed that is not sure
+_PATIENCE = 0.55  # of the time a bar takes: so long after the moment the better one of two answers is waited for
+_SAID = 0.2  # how much more alike a kind is taken to be because the model names it
+_OFTEN = 2  # times a key was needed: then the picture alone tells it
+_LATE = 0.8  # of the time a bar takes: what is pressed later than that after the moment would count for nothing, or for something else
+MAX_QUESTIONS = 100  # in one game
+_ASK_AT = (0.15, 0.45)  # of the time a bar takes: then the model is asked what is about to happen, as its answer takes a second or more
 _AROUND = (-0.3, -0.03, 0.25)  # the pictures from which the model tells what has happened
 
 
@@ -65,7 +77,8 @@ class Bar:
     speed: float = 0.0
     missing: int = 0
     full_at: float = 0.0
-    asked: bool = False
+    asked: int = 0  # times
+    told: list[Callable[[], str | None]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._fit()
@@ -252,64 +265,112 @@ class Bars:
         return int(other[-1]) + 1 if len(other) else 0
 
 
-def _blur(x: np.ndarray, times: int) -> np.ndarray:
-    for _ in range(times):
-        for axis in (-3, -2):
-            x = (np.roll(x, 1, axis) + 2 * x + np.roll(x, -1, axis)) / 4
-    return x
+def _pooled(x: np.ndarray, size: int) -> np.ndarray:
+    rows, columns = x.shape[0] // size, x.shape[1] // size
+    lines = np.add.reduce(x[: rows * size, : columns * size].reshape(rows, size, -1), axis=1, dtype=np.int32)
+    return np.add.reduce(lines.reshape(rows, columns, size), axis=2).astype(np.float32) / size**2
+
+
+def places(picture: np.ndarray) -> np.ndarray:
+    """What the picture shows at each of some places: the colour, and how strong the edges are in 4 directions, which tells thin things too."""
+    thin = -(-picture.shape[1] // _WIDE)
+    picture = picture[::thin, ::thin]
+    size = max(1, round(picture.shape[1] / _ACROSS))
+    grey = picture[..., 1].astype(np.int16)
+    here, right, below, across = grey[:-1, :-1], grey[:-1, 1:], grey[1:, :-1], grey[1:, 1:]
+    edges = (np.abs(one - other) for one, other in ((here, right), (here, below), (here, across), (right, below)))
+    shown = np.stack([*(_pooled(picture[:-1, :-1, c], size) for c in range(3)), *(_pooled(edge, size) for edge in edges)], axis=2)
+    both = []
+    for times in range(1, max(_MIXED) + 1):
+        for axis in (0, 1):
+            shown = (np.roll(shown, 1, axis) + 2 * shown + np.roll(shown, -1, axis)) / 4
+        if times in _MIXED:
+            both.append(shown)
+    return np.concatenate(both, axis=2)
+
+
+def _around(x: np.ndarray) -> np.ndarray:
+    """The mean of the places beside each place."""
+    rows = np.pad(x, ((1, 1), (_BESIDE + 1, _BESIDE), (0, 0)), mode="edge")
+    rows = (rows[:-2] + rows[1:-1] + rows[2:]) / 3
+    sums = np.cumsum(rows, axis=1, dtype=np.float64)
+    return ((sums[:, 2 * _BESIDE + 1 :] - sums[:, : -2 * _BESIDE - 1]) / (2 * _BESIDE + 1)).astype(np.float32)
+
+
+Changes = dict[tuple[int, int], np.ndarray]
 
 
 class Kinds:
-    """Remembers what changed at earlier moments. Places that change all the time count little, those that do so at the moments much."""
+    """Remembers what changed at earlier moments, and tells which of them a new one is like.
+
+    Every place has its say alone, so what else goes on at the same time does not hide what it looks for. Only those places count that
+    changed clearly more than they usually do. What also changes at the moments of other kinds counts as usual.
+    """
 
     def __init__(self) -> None:
-        self._seen: list[tuple[str, np.ndarray]] = []
-        self._noise: deque[np.ndarray] = deque(maxlen=120)
+        self._usual: dict[tuple[int, int], list] = {}  # how often it was seen, and the mean of its squares
+        self._seen: dict[str, dict[tuple[int, int], list]] = {}  # of each kind: how often, the sum, and the sum of the squares
+        self._times: dict[str, int] = {}
 
-    def quiet(self, change: np.ndarray) -> None:
+    def quiet(self, changes: Changes) -> None:
         """This changed while nothing happened."""
-        self._noise.append(change ** 2)
+        for pair, change in changes.items():
+            had = self._usual.setdefault(pair, [0, np.zeros_like(change)])
+            had[0] = min(had[0] + 1, _USUAL_OF)
+            had[1] += (change**2 - had[1]) / had[0]
 
-    def learn(self, key: str, change: np.ndarray) -> None:
-        same = [n for n, (k, _) in enumerate(self._seen) if k == key]
-        if len(same) >= _KEEPS:
-            del self._seen[same[0]]
-        self._seen.append((key, change))
+    def learn(self, key: str, changes: Changes) -> None:
+        self._times[key] = self.times(key) + 1
+        for pair, change in changes.items():
+            had = self._seen.setdefault(key, {}).setdefault(pair, [0, 0.0, 0.0])
+            had[:] = had[0] + 1, had[1] + change, had[2] + change**2
 
     def times(self, key: str) -> int:
-        return sum(k == key for k, _ in self._seen)
+        return self._times.get(key, 0)
 
-    def like(self, change: np.ndarray) -> list[tuple[float, str]]:
-        """How much alike it is to each known kind, the most alike first."""
-        if not self._seen:
-            return []
-        noise = np.sqrt(np.mean(self._noise, axis=0)) if self._noise else 0.0
-        z = np.clip(np.stack([c for _, c in self._seen] + [change]) / (noise + _NOISE), -8, 8)
-        where = _blur((z ** 2).sum(axis=3, keepdims=True), 3).mean(axis=0)
-        z = (z * np.sqrt(np.clip(where / (np.median(where) + 1e-6) - 1.3, 0, None))).reshape(len(z), -1)
-        z /= np.linalg.norm(z, axis=1, keepdims=True) + 1e-6
-        known = {}
-        for key in {k for k, _ in self._seen}:
-            mean = z[[i for i, (k, _) in enumerate(self._seen) if k == key]].mean(axis=0)
-            known[key] = float(z[-1] @ mean / (np.linalg.norm(mean) + 1e-6))
-        return sorted(((alike, key) for key, alike in known.items()), reverse=True)
+    @property
+    def known(self) -> bool:
+        return bool(self._seen)
+
+    def like(self, changes: Changes) -> list[tuple[float, str]]:
+        """How much alike it is to each known kind, the most alike first: 1 is just like it, 0 and less is not like it."""
+        if not any(after >= len(_BEFORE) for after, _ in changes):
+            return []  # nothing yet from after the moment
+        found = {key: np.zeros((2, len(_MIXED))) for key in self._seen}
+        for pair, change in changes.items():
+            quiet = self._usual.get(pair) or self._usual.get((len(_BEFORE) + 1, pair[1]))  # the later spans are like the second one
+            usual = (np.maximum(quiet[1], _around(quiet[1])) if quiet else 0.0) + _ANYWAY
+            known = {key: seen[pair] for key, seen in self._seen.items() if pair in seen}
+            for key, (times, total, _) in known.items():
+                others = [had for other, had in known.items() if other != key]
+                spread = usual + sum(had[2] for had in others) * (_OTHERS / (sum(had[0] for had in others) + 1))
+                then = total / times
+                # How much likelier it is that this is such a moment again than that it is a quiet one
+                most = then**2 / (2 * spread)
+                clear = most * times > _CLEARLY**2 / 2
+                fits = np.where(clear, then * change / spread - most, 0)
+                most = np.where(clear, most, 0)
+                for n in range(len(_MIXED)):
+                    best = np.minimum(most[..., 7 * n : 7 * n + 7].sum(axis=2), _ENOUGH)
+                    found[key][:, n] += np.clip(fits[..., 7 * n : 7 * n + 7].sum(axis=2), -_ENOUGH, best).sum(), best.sum()
+        alike = {key: fits[most > _ENOUGH] / most[most > _ENOUGH] for key, (fits, most) in found.items()}
+        return sorted(((float(each.mean()), key) for key, each in alike.items() if len(each)), reverse=True)
 
 
 @dataclass
 class Moment:
     at: float
     took: float  # how long its bar took to fill up
-    early: Callable[[], str | None] | None = None
-    crowded: bool = False  # another one came just before, and the model may have meant that one
+    told: list[Callable[[], str | None]] = field(default_factory=list)  # what the model says was about to happen. The later one saw more
     after: Callable[[], str | None] | None = None
-    change: np.ndarray | None = None
-    guess: str | None = None
-    alike: float = 0.0
+    like: list[tuple[float, str]] = field(default_factory=list)
+    compared: float = 0.0  # when
+    changes: Changes = field(default_factory=dict)  # all of them, once it is over
     pressed: str | None = None
     done: bool = False
 
 
-# Asks the model about one picture, what is about to happen, or about three, what has happened in them. What it returns tells the key
+# Asks the model about one picture, which key is about to fit, or about three, which one has just fitted. What it returns tells the key
 # once it is known, and until then None
 Ask = Callable[[list[np.ndarray]], Callable[[], "str | None"]]
 
@@ -320,11 +381,10 @@ class Player:
     def __init__(self, keys: list[str], look: Callable[[], np.ndarray], press: Callable[[str], None], ask: Ask, alive: Callable[[], bool]) -> None:
         self._keys, self._look, self._press, self._ask, self._alive = keys, look, press, ask, alive
         self._bars, self._kinds = Bars(), Kinds()
-        self._small: deque[tuple[float, np.ndarray]] = deque()
+        self._places: deque[tuple[float, np.ndarray]] = deque()
         self._shown: deque[tuple[float, np.ndarray]] = deque()  # some whole pictures, for the questions
         self._picture: np.ndarray | None = None
         self._moments: list[Moment] = []
-        self._early: list[tuple[Bar, Callable[[], str | None]]] = []
         self._questions = 0
         self._quiet_at = 0.0
         self._last_at = 0.0  # when the last moment was
@@ -345,52 +405,44 @@ class Player:
 
     def see(self, now: float, shown: np.ndarray) -> None:
         picture = shown[::_STEP, ::_STEP].copy()
-        # On a busy PC the same picture is there again, and says nothing about this moment
-        if self._picture is None or not np.array_equal(picture, self._picture):
-            self._picture = picture
-            pool = max(1, round(picture.shape[1] / _ACROSS))
-            rows, columns = picture.shape[0] // pool, picture.shape[1] // pool
-            part = picture[: rows * pool, : columns * pool]
-            self._small.append((now, part.reshape(rows, pool, columns, pool, 3).mean(axis=(1, 3), dtype=np.float32)))
-            if not self._shown or now - self._shown[-1][0] > 0.04:
-                thin = -(-shown.shape[1] // _SHARP)
-                self._shown.append((now, shown[::thin, ::thin].copy()))
-        for kept in (self._small, self._shown):
-            while len(kept) > 1 and now - kept[1][0] > 1.0:
+        # On a busy PC the same picture is there again, and says nothing about this moment. After a while it does: nothing moves
+        new = self._picture is None or not np.array_equal(picture, self._picture)
+        if new and (not self._places or now - self._places[-1][0] >= _EVERY_S):
+            self._places.append((now, places(picture)))
+            thin = -(-shown.shape[1] // _SHARP)
+            self._shown.append((now, shown[::thin, ::thin].copy()))
+        elif not new and now - self._places[-1][0] >= _FROZEN_S:
+            self._places.append((now, self._places[-1][1]))
+        self._picture = picture
+        for kept in (self._places, self._shown):
+            while len(kept) > 1 and now - kept[1][0] > 1.2:
                 kept.popleft()
         for bar in self._bars.look(now, picture):
-            early = next((answer for b, answer in self._early if b is bar), None)
-            self._early = [e for e in self._early if e[0] is not bar]
-            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, early, crowded=bar.began < self._last_at))
+            self._moments.append(Moment(bar.full_at, bar.full_at - bar.began, bar.told))
             self._last_at = bar.full_at
         self._ask_early(now)
-        self._learn_noise(now)
+        self._learn_usual(now)
         for moment in self._moments:
             self._step(moment, now)
         self._moments = [m for m in self._moments if not m.done]
 
-    def _change(self, at: float, now: float) -> np.ndarray | None:
-        """What a moment has changed. None as long as no picture shows it."""
-        before = [(t, p) for t, p in self._small if t <= at + _BEFORE[1]]
-        after = [(t, p) for t, p in self._small if t >= at + _AFTER[0]]
-        if not after and now - at > _FROZEN_S:  # nothing moves there
-            after = [self._small[-1]]
-        if not before or not after:
-            return None
-        before = [p for t, p in before if t >= at + _BEFORE[0]] or [before[-1][1]]
-        after = [p for t, p in after if t <= at + _AFTER[1] + 0.02] or [after[0][1]]
-        return np.mean(after, axis=0) - np.mean(before, axis=0)
+    def _changes(self, at: float) -> Changes:
+        """What a moment has changed, as far as it was seen yet."""
+        spans = []
+        for start, end in _SPANS:
+            there = [shown for seen, shown in self._places if at + start <= seen <= at + end]
+            spans.append(np.mean(there, axis=0) if there else None)
+        return {(one, other): spans[one] - spans[other] for one, other in _PAIRS if spans[one] is not None and spans[other] is not None}
 
-    def _learn_noise(self, now: float) -> None:
-        at = now - _AFTER[1]
-        # Only while a game is going on, and not around a moment, which shows some time later
-        if now - self._quiet_at < 0.1 or not self._bars.full or not self._bars.bars:
+    def _learn_usual(self, now: float) -> None:
+        # Only while a game is going on, and not around a moment, which shows before it and some time later
+        bars = self._bars.bars
+        if now - self._quiet_at < 0.1 or not self._bars.full or now - self._last_at < 0.5 or not bars and now - self._last_at > 3:
             return
-        if any(b.due(now) > 0.7 * self._bars.full or b.missing for b in self._bars.bars) or any(at - m.at < 0.3 for m in self._moments):
+        if any(bar.due(now) > 0.65 * self._bars.full or bar.missing for bar in bars):
             return
-        if (change := self._change(at, now)) is not None:
-            self._kinds.quiet(change)
-            self._quiet_at = now
+        self._kinds.quiet(self._changes(now - _AFTER[1][1]))
+        self._quiet_at = now
 
     def _question(self, pictures: list[np.ndarray]) -> Callable[[], str | None] | None:
         if self._questions >= MAX_QUESTIONS:
@@ -398,41 +450,32 @@ class Player:
         self._questions += 1
         return self._ask(pictures)
 
-    def _unknown(self) -> bool:
-        """Whether something may still come that nobody has seen yet. Once nobody can be asked any more, what is known has to do."""
-        return self._questions < MAX_QUESTIONS and any(not self._kinds.times(key) for key in self._keys)
+    def _learning(self) -> bool:
+        return any(self._kinds.times(key) < _OFTEN for key in self._keys)
 
     def _ask_early(self, now: float) -> None:
-        bars = self._bars.bars
-        if len(bars) != 1 or bars[0].asked:  # of two, nobody could tell which one is meant
+        if not self._learning():
             return
-        bar = bars[0]
-        if not self._bars.full or bar.due(now) >= _EARLY * self._bars.full:
-            bar.asked = True
-            if (answer := self._question([self._shown[-1][1]])) is not None:
-                self._early.append((bar, answer))
+        for bar in self._bars.bars:
+            if bar.asked < len(_ASK_AT) and (not self._bars.full or bar.due(now) >= _ASK_AT[bar.asked] * self._bars.full):
+                bar.asked += 1
+                if (answer := self._question([self._shown[-1][1]])) is not None:
+                    bar.told.append(answer)
 
     def _step(self, moment: Moment, now: float) -> None:
         since = now - moment.at
-        if since < _AFTER[1]:
-            return
-        if moment.change is None:
-            moment.change = self._change(moment.at, now)
-            if moment.change is not None:
-                self._compare(moment)
-        early = moment.early() if moment.early else None
-        if moment.pressed is None:
-            self._decide(moment, early, since / moment.took)
-        if moment.change is None:
-            moment.done = since > moment.took
-            return
+        if moment.after is None and self._places[-1][0] > moment.compared and since <= _AFTER[-1][1] + 0.1:
+            moment.compared = self._places[-1][0]
+            moment.like = self._kinds.like(self._changes(moment.at)) or moment.like
+        if moment.pressed is None and since / moment.took <= _LATE:
+            self._decide(moment, since)
         if moment.after is None:
-            if since < _AROUND[-1] or self._shown[-1][0] < moment.at + _AROUND[-1] / 2 and since < _AROUND[-1] + _FROZEN_S:
+            if since < _AFTER[-1][1]:
                 return
-            sure = moment.alike >= _RATHER_LIKE and moment.guess and self._kinds.times(moment.guess) >= _SURE and not self._unknown()
-            if moment.guess is not None and (moment.guess == early or sure and early not in self._keys):
-                self._kinds.learn(moment.guess, moment.change)
-                moment.done = True
+            moment.changes = self._changes(moment.at)
+            (alike, key), (other, _) = [*moment.like, (-1.0, ""), (-1.0, "")][:2]
+            if alike >= _SURE[0] and alike - other >= _SURE[1] and not self._learning():
+                self._learn(moment, key)
                 return
             moment.after = self._question([min(self._shown, key=lambda p: abs(p[0] - moment.at - at))[1] for at in _AROUND])
             if moment.after is None:
@@ -440,38 +483,42 @@ class Player:
             return
         answer = moment.after()
         if answer is None:
-            moment.done = now - moment.at > 15.0
-            return
-        if answer != NOBODY_KNOWS:
-            self._kinds.learn(answer, moment.change)
-            if moment.pressed is None and now - moment.at < _LATE * moment.took:
+            moment.done = since > 15.0
+        elif answer == NOBODY_KNOWS:
+            moment.done = True
+        else:
+            if moment.pressed is None and since / moment.took <= _LATE:
                 self._hit(moment, answer, "told after")
-        if moment.pressed is None:
-            self.log.append((moment.at, None, f"not pressed: {answer}"))
-        moment.done = True
+            self._learn(moment, answer)
 
-    def _compare(self, moment: Moment) -> None:
-        assert moment.change is not None
-        (moment.alike, key), (other, _) = [*self._kinds.like(moment.change), (0.0, ""), (0.0, "")][:2]
-        if moment.alike >= _LIKE and moment.alike - other >= _CLEARER:
-            moment.guess = key
-
-    def _decide(self, moment: Moment, told: str | None, late: float) -> None:
-        """`told`: what the model said before. `late`: since the moment, as a part of the time that its bar took."""
-        if late > _LATE:
+    def _decide(self, moment: Moment, since: float) -> None:
+        (alike, key), (other, _) = [*moment.like, (-1.0, ""), (-1.0, "")][:2]
+        if alike >= _SURE[0] and alike - other >= _SURE[1]:
+            self._hit(moment, key, f"like {alike:.2f}")
             return
-        perhaps, sure = (_RATHER_LIKE, _VERY_LIKE) if self._unknown() else (_LIKE, _RATHER_LIKE)
-        if moment.guess and moment.alike >= sure:
-            self._hit(moment, moment.guess, f"like {moment.alike:.2f}")
-        elif told in self._keys and not moment.crowded:
-            self._hit(moment, told, f"told before, looks like {moment.guess} {moment.alike:.2f}")
-        elif moment.guess and moment.alike >= perhaps and (late > _WAITS or moment.early is None or told):
-            self._hit(moment, moment.guess, f"perhaps like {moment.alike:.2f}")
-        elif told in self._keys and late > _WAITS:
-            self._hit(moment, told, "told before, if that one was meant")
+        if since < _LOOKS_S or not moment.like and self._kinds.known:
+            return
+        if alike >= _RATHER[0] and alike - other >= _RATHER[1]:
+            self._hit(moment, key, f"rather like {alike:.2f}")
+            return
+        told = [answer() for answer in moment.told]
+        if told and told[-1] is None and since < _PATIENCE * moment.took or not told and since < _AFTER[-2][1]:
+            return
+        said = next((answer for answer in reversed(told) if answer in self._keys), "")
+        if said and not self._kinds.times(said):
+            self._hit(moment, said, f"told before, and like nothing known ({key} {alike:.2f})")
+        elif moment.like:
+            alike, key = max((alike + _SAID * (key == said), key) for alike, key in moment.like)
+            self._hit(moment, key, f"most like {alike:.2f}, told {said}")
 
     def _hit(self, moment: Moment, key: str, why: str) -> None:
         self._press(key)
         moment.pressed = key
         self.presses += 1
         self.log.append((moment.at, key, why))
+
+    def _learn(self, moment: Moment, key: str) -> None:
+        self._kinds.learn(key, moment.changes)
+        if moment.pressed != key:
+            self.log.append((moment.at, None, f"it was {key}"))
+        moment.done = True
